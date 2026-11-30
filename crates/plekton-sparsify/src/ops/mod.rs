@@ -11,12 +11,36 @@ pub mod degree_aware;
 pub mod sampled;
 pub mod threshold;
 
+use std::cmp::Ordering;
+
+/// Descending score order with `NaN` ranked last (never above finite scores).
+#[must_use]
+pub fn cmp_score_desc(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => b.total_cmp(&a),
+    }
+}
+
+/// Ascending score order with `NaN` ranked last (never preferred over finite scores).
+#[must_use]
+pub fn cmp_score_asc(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.total_cmp(&b),
+    }
+}
+
 /// Indices `0..scores.len()` sorted by **descending** score.
 ///
-/// Ties break by ascending index so the ordering is fully deterministic (and
-/// `f64::total_cmp` gives a total order even in the presence of `NaN`).
+/// Ties break by ascending index so the ordering is fully deterministic; `NaN`
+/// scores rank after all finite scores.
 pub fn indices_by_score_desc(scores: &[f64]) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..scores.len()).collect();
-    indices.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    indices.sort_by(|&a, &b| cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b)));
     indices
 }

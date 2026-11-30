@@ -67,7 +67,7 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
     }
 
     // Per-node degree — accumulated from the canonical undirected edge list.
-    let mut degree = vec![0u64; n_nodes];
+    let mut degree = vec![0usize; n_nodes];
     #[allow(
         clippy::suboptimal_flops,
         reason = "exact IEEE rounding is preserved intentionally without fused mul_add"
@@ -77,7 +77,7 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
         degree[target] += 1;
     }
 
-    let edge_count = f64::from(u32::try_from(edges.len()).unwrap_or(u32::MAX));
+    let edge_count = crate::count_to_f64(edges.len());
 
     // Newman (2002) formula for undirected graphs:
     //   j_i, k_i               = degrees at each end of edge i
@@ -97,8 +97,8 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
         reason = "exact IEEE rounding is preserved intentionally without fused mul_add"
     )]
     for &(source, target) in edges {
-        let degree_source = f64::from(u32::try_from(degree[source]).unwrap_or(u32::MAX));
-        let degree_target = f64::from(u32::try_from(degree[target]).unwrap_or(u32::MAX));
+        let degree_source = crate::count_to_f64(degree[source]);
+        let degree_target = crate::count_to_f64(degree[target]);
         sum_degree_product += degree_source * degree_target;
         let degree_sum = degree_source + degree_target;
         sum_half_degree += degree_sum / 2.0;

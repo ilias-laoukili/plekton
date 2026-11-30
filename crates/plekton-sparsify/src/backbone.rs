@@ -42,17 +42,23 @@ use crate::{SparsifyError, SparsifyResult};
 /// are `1.0`.
 #[must_use]
 pub fn proximity_to_distance(scores: &[f64], is_distance_metric: bool) -> Vec<f64> {
-    let s_max = scores.iter().copied().fold(0.0_f64, f64::max);
+    let s_max = scores
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite())
+        .fold(0.0_f64, f64::max);
     if s_max <= 0.0 {
         return vec![1.0; scores.len()];
     }
     scores
         .iter()
         .map(|&s| {
-            if is_distance_metric {
-                s / s_max
+            if !s.is_finite() {
+                1.0
+            } else if is_distance_metric {
+                s.max(0.0) / s_max
             } else {
-                1.0 - s / s_max
+                (1.0 - s / s_max).max(0.0)
             }
         })
         .collect()
@@ -66,7 +72,9 @@ pub fn proximity_to_distance(scores: &[f64], is_distance_metric: bool) -> Vec<f6
 /// its endpoints. Self-loops are always dropped.
 ///
 /// # Errors
-/// Returns [`SparsifyError::LengthMismatch`] if `distances.len() != edges.len()`.
+/// - [`SparsifyError::LengthMismatch`] if `distances.len() != edges.len()`.
+/// - [`SparsifyError::InvalidTolerance`] if `epsilon` is negative or non-finite.
+/// - [`SparsifyError::InvalidDistance`] if any entry in `distances` is negative or non-finite.
 pub fn metric_backbone(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -78,6 +86,14 @@ pub fn metric_backbone(
             scores: distances.len(),
             edges: edges.len(),
         });
+    }
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err(SparsifyError::InvalidTolerance(epsilon));
+    }
+    for &weight in distances {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(SparsifyError::InvalidDistance(weight));
+        }
     }
 
     // Weighted adjacency for Dijkstra; and edge indices grouped by canonical
@@ -99,7 +115,11 @@ pub fn metric_backbone(
         .into_par_iter()
         .filter(|&source| !edges_of_source[source].is_empty())
         .flat_map_iter(|source| {
-            let dist = dijkstra(&adjacency, source, n_nodes);
+            let max_w = edges_of_source[source]
+                .iter()
+                .map(|&idx| distances[idx])
+                .fold(0.0_f64, f64::max);
+            let dist = dijkstra(&adjacency, source, n_nodes, max_w + epsilon);
             edges_of_source[source].iter().map(move |&edge_index| {
                 let (_, target) = edges[edge_index];
                 let keep = distances[edge_index] <= dist[target] + epsilon;
@@ -127,7 +147,12 @@ pub fn metric_backbone(
 
 /// Single-source shortest paths over a non-negative weighted graph (Dijkstra
 /// with a binary heap). Unreachable nodes retain `f64::INFINITY`.
-fn dijkstra(adjacency: &[Vec<(usize, f64)>], source: usize, n_nodes: usize) -> Vec<f64> {
+fn dijkstra(
+    adjacency: &[Vec<(usize, f64)>],
+    source: usize,
+    n_nodes: usize,
+    limit: f64,
+) -> Vec<f64> {
     let mut dist = vec![f64::INFINITY; n_nodes];
     dist[source] = 0.0;
 
@@ -142,6 +167,9 @@ fn dijkstra(adjacency: &[Vec<(usize, f64)>], source: usize, n_nodes: usize) -> V
         node,
     }) = heap.pop()
     {
+        if current > limit {
+            break;
+        }
         if current > dist[node] {
             continue;
         }
@@ -233,5 +261,26 @@ mod tests {
         // As a distance metric, distances are s / s_max.
         let d = proximity_to_distance(&[2.0, 0.0, 1.0], true);
         assert_eq!(d, vec![1.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn rejects_negative_or_non_finite_distances_and_epsilon() {
+        let edges = [(0, 1), (1, 2)];
+        assert!(matches!(
+            metric_backbone(3, &edges, &[-1.0, 1.0], 0.0),
+            Err(SparsifyError::InvalidDistance(_))
+        ));
+        assert!(matches!(
+            metric_backbone(3, &edges, &[f64::NAN, 1.0], 0.0),
+            Err(SparsifyError::InvalidDistance(_))
+        ));
+        assert!(matches!(
+            metric_backbone(3, &edges, &[1.0, 1.0], f64::NAN),
+            Err(SparsifyError::InvalidTolerance(_))
+        ));
+        assert!(matches!(
+            metric_backbone(3, &edges, &[1.0, 1.0], -1e-6),
+            Err(SparsifyError::InvalidTolerance(_))
+        ));
     }
 }

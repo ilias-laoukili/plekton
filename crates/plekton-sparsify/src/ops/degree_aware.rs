@@ -2,7 +2,7 @@
 // Copyright 2026 Ilias Laoukili
 //! Degree-aware selection with a per-node minimum-edge guarantee.
 
-use super::indices_by_score_desc;
+use super::{cmp_score_desc, indices_by_score_desc};
 
 /// Select edges keeping each node's top `min_per_node` incident edges, then
 /// filling the remaining budget from the global score ranking.
@@ -41,7 +41,7 @@ pub fn select(
         }
         let keep = min_per_node.min(edges_of_node.len());
         let mut ranked = edges_of_node.clone();
-        ranked.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        ranked.sort_by(|&a, &b| cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b)));
         for &edge_index in &ranked[..keep] {
             mask[edge_index] = true;
         }

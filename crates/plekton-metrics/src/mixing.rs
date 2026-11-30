@@ -7,6 +7,8 @@
 //! category here (label `0` is not "unlabelled"), because the caller labels
 //! nodes by an attribute it chose: sex, age band, milieu.
 
+use std::collections::HashMap;
+
 /// Mixing of a set of ties on one categorical attribute.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mixing {
@@ -41,20 +43,21 @@ pub fn attribute_mixing(edges: &[(usize, usize)], labels: &[usize]) -> Option<Mi
     if edges.is_empty() {
         return None;
     }
-    let n_categories = labels.iter().max().map_or(0, |&m| m + 1);
-    let mut ends = vec![0usize; n_categories];
+    let mut ends: HashMap<usize, usize> = HashMap::new();
     let mut same = 0usize;
     for &(a, b) in edges {
-        ends[labels[a]] += 1;
-        ends[labels[b]] += 1;
+        *ends.entry(labels[a]).or_insert(0) += 1;
+        *ends.entry(labels[b]).or_insert(0) += 1;
         if labels[a] == labels[b] {
             same += 1;
         }
     }
+    let mut ordered: Vec<(usize, usize)> = ends.into_iter().collect();
+    ordered.sort_unstable_by_key(|&(cat, _)| cat);
     let total = crate::count_to_f64(2 * edges.len());
-    let random: f64 = ends
+    let random: f64 = ordered
         .iter()
-        .map(|&e| {
+        .map(|&(_, e)| {
             let share = crate::count_to_f64(e) / total;
             share * share
         })
@@ -86,6 +89,15 @@ mod tests {
     fn single_category_has_no_coefficient() -> Result<(), &'static str> {
         let m = attribute_mixing(&[(0, 1)], &[0, 0]).ok_or("no edges")?;
         assert_eq!(m.r, None);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_huge_labels_do_not_oom_or_overflow() -> Result<(), &'static str> {
+        let m = attribute_mixing(&[(0, 1)], &[0, usize::MAX]).ok_or("no edges")?;
+        assert!((m.within - 0.0).abs() < 1e-12);
+        assert!((m.random - 0.5).abs() < 1e-12);
+        assert!((m.r.ok_or("undefined")? + 1.0).abs() < 1e-12);
         Ok(())
     }
 }

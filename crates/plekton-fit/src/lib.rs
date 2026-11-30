@@ -154,33 +154,6 @@ pub struct Fit {
 }
 
 impl Fit {
-    /// The statistics this estimator **read**, and therefore the only ones a graph
-    /// generated from the fit can be said to have matched.
-    ///
-    /// This list is what makes a generator passport's "matched" section computed
-    /// rather than typed. Nobody writes "temporal patterns matched" into an
-    /// artifact; the passport derives the matched set from here and reports every
-    /// other statistic it can compute as unmatched, with the divergence it
-    /// measured.
-    ///
-    /// Note what is *not* here. Density is a deterministic function of the mixing
-    /// matrix and the block sizes, so it is *entailed* — but entailed is not read,
-    /// and claiming it as matched would be a modelling claim rather than a record
-    /// of what the estimator did.
-    pub const CONSUMED: &'static [&'static str] = &[
-        "n_nodes",
-        "n_edges",
-        "block_sizes",
-        "mixing_matrix",
-        "degree_sequence",
-    ];
-
-    /// The statistics this fit read. See [`Self::CONSUMED`].
-    #[must_use]
-    pub const fn consumed(&self) -> &'static [&'static str] {
-        Self::CONSUMED
-    }
-
     /// The number of blocks.
     #[must_use]
     pub const fn n_blocks(&self) -> usize {
@@ -208,7 +181,7 @@ impl Fit {
     clippy::cast_precision_loss,
     reason = "exact below 2^53, which no node or edge count gets near"
 )]
-const fn count_to_f64(count: usize) -> f64 {
+pub(crate) const fn count_to_f64(count: usize) -> f64 {
     count as f64
 }
 

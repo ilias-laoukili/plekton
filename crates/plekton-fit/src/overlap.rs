@@ -47,7 +47,11 @@ pub fn detect_overlapping(
     rounds: usize,
     threshold: f64,
 ) -> Overlapping {
-    let threshold = threshold.clamp(f64::MIN_POSITIVE, 1.0);
+    let threshold = if threshold.is_nan() {
+        1.0
+    } else {
+        threshold.clamp(f64::MIN_POSITIVE, 1.0)
+    };
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for &(source, target) in edges {
         if source < n_nodes && target < n_nodes && source != target {
@@ -151,8 +155,7 @@ fn is_subset(small: &[usize], large: &[usize]) -> bool {
 }
 
 fn share(count: usize, total: usize) -> f64 {
-    let to = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
-    to(count) / to(total.max(1))
+    crate::count_to_f64(count) / crate::count_to_f64(total.max(1))
 }
 
 #[cfg(test)]

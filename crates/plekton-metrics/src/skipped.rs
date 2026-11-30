@@ -49,21 +49,4 @@ impl SkippedMetric {
     pub fn undefined(metric: impl Into<String>, because: impl Into<String>) -> Self {
         Self::new(metric, format!("undefined here: {}", because.into()))
     }
-
-    /// A metric carried over from before an operation that invalidated it.
-    ///
-    /// **A value not recomputed is not a value.** A figure copied across a
-    /// perturbation looks exactly like a fresh one, and comparing a perturbed
-    /// graph to its original then returns an agreement that was copied rather
-    /// than measured.
-    #[must_use]
-    pub fn stale(metric: impl Into<String>, after: impl Into<String>) -> Self {
-        Self::new(
-            metric,
-            format!(
-                "not recomputed after {}; the previous value would look fresh and would not be",
-                after.into()
-            ),
-        )
-    }
 }

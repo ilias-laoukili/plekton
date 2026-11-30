@@ -148,24 +148,20 @@ pub fn approx_er_scores(
     }
 
     let k = jl_dimension(n_nodes, config);
-    let projection = build_projection(n_nodes, edges, k, config.seed)?;
+    let mut projection = build_projection(n_nodes, edges, k, config.seed)?;
 
-    // Solve L_reg · z_j = y_j for each column j (independent → parallel).
-    let z_columns: Vec<Vec<f64>> = (0..k)
-        .into_par_iter()
-        .map(|column| {
-            let rhs: Vec<f64> = (0..n_nodes)
-                .map(|node| projection[node * k + column])
-                .collect();
-            conjugate_gradient(
-                &neighbours,
-                &degree,
-                &rhs,
-                config.max_cg_iters,
-                config.cg_tol,
-            )
-        })
-        .collect();
+    // Solve L_reg · z_j = y_j in place for each column j (independent → parallel),
+    // avoiding a second n_nodes × k allocation alongside `projection`.
+    projection.par_chunks_mut(n_nodes).for_each(|column| {
+        let solved = conjugate_gradient(
+            &neighbours,
+            &degree,
+            column,
+            config.max_cg_iters,
+            config.cg_tol,
+        );
+        column.copy_from_slice(&solved);
+    });
 
     // R_eff(u, v) ≈ ‖Z[u] − Z[v]‖² over the k projected dimensions.
     Ok(edges
@@ -174,10 +170,10 @@ pub fn approx_er_scores(
             if u == v {
                 return 0.0;
             }
-            let squared: f64 = z_columns
-                .iter()
-                .map(|column| {
-                    let delta = column[u] - column[v];
+            let squared: f64 = (0..k)
+                .map(|col| {
+                    let base = col * n_nodes;
+                    let delta = projection[base + u] - projection[base + v];
                     delta * delta
                 })
                 .sum();
@@ -186,12 +182,13 @@ pub fn approx_er_scores(
         .collect())
 }
 
-/// Build the row-major `n × k` projection `Y = B · R`, where `R` is a Gaussian
+/// Build the column-major `n × k` projection `Y = B · R`, where `R` is a Gaussian
 /// matrix scaled by `1/√k` and `B` is the signed incidence matrix.
 ///
 /// `R` is never materialised: each edge draws its own `k`-vector and adds it to
-/// the source row and subtracts it from the target row. Draws happen in edge
-/// order from a seeded RNG, so the projection is deterministic.
+/// the source entry and subtracts it from the target entry. Draws happen in edge
+/// order from a seeded RNG (preserving the exact stream order), while storing
+/// columns contiguously so CG can overwrite each column in place.
 ///
 /// The `n_nodes × k` buffer is sized with checked arithmetic and reserved
 /// fallibly, so an overflowing or unallocatable size is a
@@ -218,12 +215,12 @@ fn build_projection(
         if u == v {
             continue;
         }
-        let (u_base, v_base) = (u * k, v * k);
-        for offset in 0..k {
+        for col in 0..k {
             let gaussian: f64 = StandardNormal.sample(&mut rng);
             let value = gaussian * scale;
-            projection[u_base + offset] += value;
-            projection[v_base + offset] -= value;
+            let base = col * n_nodes;
+            projection[base + u] += value;
+            projection[base + v] -= value;
         }
     }
     Ok(projection)

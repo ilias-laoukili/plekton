@@ -100,15 +100,11 @@ impl Partition {
 /// in which the labels are first seen so the result is deterministic.
 #[must_use]
 pub fn compact(raw: &[usize]) -> Vec<usize> {
-    let mut seen: Vec<usize> = Vec::new();
+    let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     raw.iter()
-        .map(|label| {
-            seen.iter()
-                .position(|known| known == label)
-                .unwrap_or_else(|| {
-                    seen.push(*label);
-                    seen.len() - 1
-                })
+        .map(|&label| {
+            let next = seen.len();
+            *seen.entry(label).or_insert(next)
         })
         .collect()
 }
@@ -147,6 +143,7 @@ pub fn detect_label_propagation(
     let mut rounds_used = 0;
     let mut converged = false;
 
+    let mut neighbour_labels: Vec<usize> = Vec::new();
     for _ in 0..max_rounds {
         order.shuffle(&mut rng);
         rounds_used += 1;
@@ -155,29 +152,32 @@ pub fn detect_label_propagation(
             if adjacency[node].is_empty() {
                 continue;
             }
-            let mut tally: Vec<(usize, usize)> = Vec::new();
-            for &neighbour in &adjacency[node] {
-                let label = labels[neighbour];
-                if let Some(entry) = tally.iter_mut().find(|(known, _)| *known == label) {
-                    entry.1 += 1;
+            neighbour_labels.clear();
+            neighbour_labels.extend(adjacency[node].iter().map(|&neighbour| labels[neighbour]));
+            neighbour_labels.sort_unstable();
+            // Sorted ascending: counting runs and updating strictly on `count > best_count`
+            // breaks ties to the smallest label id in O(d log d).
+            let mut best_label = usize::MAX;
+            let mut best_count = 0usize;
+            let mut run_label = neighbour_labels[0];
+            let mut run_count = 0usize;
+            for &label in &neighbour_labels {
+                if label == run_label {
+                    run_count += 1;
                 } else {
-                    tally.push((label, 1));
+                    if run_count > best_count {
+                        best_count = run_count;
+                        best_label = run_label;
+                    }
+                    run_label = label;
+                    run_count = 1;
                 }
             }
-            // Ties to the smallest label id, so the outcome does not depend on
-            // neighbour ordering.
-            let best = tally
-                .iter()
-                .copied()
-                .fold((usize::MAX, 0usize), |best, candidate| {
-                    if candidate.1 > best.1 || (candidate.1 == best.1 && candidate.0 < best.0) {
-                        candidate
-                    } else {
-                        best
-                    }
-                });
-            if best.0 != usize::MAX && labels[node] != best.0 {
-                labels[node] = best.0;
+            if run_count > best_count {
+                best_label = run_label;
+            }
+            if best_label != usize::MAX && labels[node] != best_label {
+                labels[node] = best_label;
                 changed = true;
             }
         }

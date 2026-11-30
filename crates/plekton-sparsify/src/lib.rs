@@ -102,6 +102,12 @@ pub enum SparsifyError {
     /// `> 0`.
     #[error("epsilon must be a finite number > 0, got {0}")]
     InvalidEpsilon(f64),
+    /// The metric-backbone tolerance `epsilon` was not a finite number `>= 0`.
+    #[error("epsilon must be a finite number >= 0, got {0}")]
+    InvalidTolerance(f64),
+    /// An edge distance supplied to [`metric_backbone`] was negative or non-finite.
+    #[error("edge distance must be finite and >= 0, got {0}")]
+    InvalidDistance(f64),
     /// The `n_nodes × k` Johnson-Lindenstrauss projection cannot be allocated.
     /// `k` grows as `1/ε²`, so a vanishing `epsilon` overflows it.
     #[error("the {n_nodes} x {k} JL projection cannot be allocated; raise epsilon or set max_dim")]
@@ -190,7 +196,7 @@ pub fn sparsify(
     guard: Guard,
 ) -> Result<SparsifyResult, SparsifyError> {
     let retention_ratio = strategy.retention_ratio();
-    if retention_ratio <= 0.0 || retention_ratio > 1.0 {
+    if !retention_ratio.is_finite() || retention_ratio <= 0.0 || retention_ratio > 1.0 {
         return Err(SparsifyError::InvalidRatio(retention_ratio));
     }
     if scores.len() != edges.len() {
@@ -320,10 +326,11 @@ fn restore_isolates(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], ma
         if kept {
             kept_degree[node] += 1;
         }
-        let candidate = (scores[edge_index], edge_index);
+        let score = scores[edge_index];
         best_incident[node] = match best_incident[node] {
-            Some(current) if current.0 >= candidate.0 => Some(current),
-            _ => Some(candidate),
+            Some(current) if !score.is_finite() => Some(current),
+            Some(current) if current.0.is_finite() && current.0 >= score => Some(current),
+            _ => Some((score, edge_index)),
         };
     };
 
@@ -509,5 +516,32 @@ mod tests {
     fn feature_cosine_missing_features_errors() {
         let err = score_edges(Metric::FeatureCosine, 4, &EDGES, None, true).unwrap_err();
         assert_eq!(err, SparsifyError::MissingFeatures);
+    }
+
+    #[test]
+    fn nan_retention_ratio_errors_and_nan_score_does_not_beat_finite_in_guard() {
+        let bad = Strategy::Threshold {
+            retention_ratio: f64::NAN,
+            keep_lowest: false,
+        };
+        assert!(matches!(
+            sparsify(4, &EDGES, &[0.5; 4], &bad, Guard::Off),
+            Err(SparsifyError::InvalidRatio(_))
+        ));
+
+        // Node 0 has two incident edges: edge 0 (score 0.8) and edge 1 (score NaN).
+        // With budget 1 keeping edge 2, Guard::Isolates must restore edge 0, not NaN edge 1.
+        let edges = [(0, 1), (0, 2), (1, 2)];
+        let scores = [0.8, f64::NAN, 1.0];
+        let strategy = Strategy::Threshold {
+            retention_ratio: 0.34,
+            keep_lowest: false,
+        };
+        let res = sparsify(3, &edges, &scores, &strategy, Guard::Isolates).unwrap();
+        assert!(res.kept_mask[0], "finite edge 0 must beat NaN edge 1");
+        assert!(
+            !res.kept_mask[1],
+            "NaN edge 1 must not override finite edge 0"
+        );
     }
 }

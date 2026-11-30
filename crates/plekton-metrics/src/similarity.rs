@@ -278,18 +278,6 @@ pub fn feature_cosine_scores(
         .collect()
 }
 
-/// Fraction of the original edges retained after sparsification.
-///
-/// Returns `sparse.len() / original.len()`, or `0.0` when the original graph
-/// has no edges.
-#[must_use]
-pub fn edge_retention(original: &[(usize, usize)], sparse: &[(usize, usize)]) -> f64 {
-    if original.is_empty() {
-        return 0.0;
-    }
-    count_to_f64(sparse.len()) / count_to_f64(original.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,12 +355,6 @@ mod tests {
         let s = feature_cosine_scores(&[(0, 1), (0, 2), (1, 2)], &features, 2);
         assert!((s[0] - 1.0).abs() < 1e-9); // parallel
         assert!(s[1].abs() < 1e-9); // orthogonal → clamped 0
-        assert!(s[2].abs() < 1e-9);
-    }
-
-    #[test]
-    fn edge_retention_ratio() {
-        assert!((edge_retention(&TRIANGLE, &[(0, 1)]) - 1.0 / 3.0).abs() < 1e-12);
-        assert_eq!(edge_retention(&[], &[]).to_bits(), 0.0_f64.to_bits());
+        assert!((s[2].abs()) < 1e-9);
     }
 }
