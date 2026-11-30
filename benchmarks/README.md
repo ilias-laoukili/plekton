@@ -17,5 +17,5 @@ python benchmarks/bench.py --json results.json # export JSON with machine metada
 Pure-Rust SBM / DC-SBM scaling can also be timed directly without Python:
 
 ```bash
-cargo run --release -p plekton --bin sbm_bench -- --n 50000 --k 5 --d 10 --h 0.75 --theta 2.5
+cargo run --release -p plekton --bin sbm_bench
 ```

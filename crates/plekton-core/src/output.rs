@@ -142,6 +142,7 @@ fn assemble_graph_output(
             metrics_skipped,
             density,
             assortativity,
+            feature_schema: None,
         },
         nodes,
         edges: canonical_edges
@@ -200,7 +201,12 @@ pub fn arrays_to_graph_output(
     let community = |node_idx: usize| labels.map_or(0, |labels| labels[node_idx]);
     let nodes = match x_flat {
         Some((flat, feat_dim)) => {
-            if flat.len() != n_nodes * feat_dim {
+            let expected = n_nodes.checked_mul(feat_dim).ok_or_else(|| {
+                SynthGraphError::Feature(format!(
+                    "n_nodes ({n_nodes}) * feat_dim ({feat_dim}) overflows usize"
+                ))
+            })?;
+            if flat.len() != expected {
                 return Err(SynthGraphError::Feature(format!(
                     "feature buffer length {} does not match n_nodes ({n_nodes}) * feat_dim ({feat_dim})",
                     flat.len()
@@ -286,38 +292,23 @@ pub fn csbm_result_to_graph_output(result: &CsbmCoreResult) -> GraphOutput {
 pub fn collect_node_features(
     nodes: &[NodeJson],
 ) -> Result<Option<(usize, Vec<f32>)>, SynthGraphError> {
-    let has_any = nodes.iter().any(|node| node.features.is_some());
-    if !has_any {
+    // Validate every node before allocating the flat buffer so malformed input
+    // cannot force an out-of-memory reservation from one oversized node.
+    let Some(feat_dim) = nodes
+        .iter()
+        .find_map(|node| node.features.as_ref().map(Vec::len))
+    else {
         return Ok(None);
-    }
-    // At least one node has features — all must.
-    let feat_dim = match nodes.iter().find(|node| node.features.is_some()) {
-        Some(node) => match node.features.as_ref() {
-            Some(feats) => feats.len(),
-            None => {
-                return Err(SynthGraphError::Feature(
-                    "internal: feature predicate inconsistency".into(),
-                ))
-            }
-        },
-        None => {
-            return Err(SynthGraphError::Feature(
-                "internal: no node with features found despite has_any=true".into(),
-            ));
-        }
     };
-    let mut flat: Vec<f32> = Vec::with_capacity(nodes.len() * feat_dim);
     for node in nodes {
         match &node.features {
+            Some(feats) if feats.len() == feat_dim => {}
             Some(feats) => {
-                if feats.len() != feat_dim {
-                    return Err(SynthGraphError::Feature(format!(
-                        "node {} has {} features, expected {feat_dim}",
-                        node.id,
-                        feats.len()
-                    )));
-                }
-                flat.extend_from_slice(feats);
+                return Err(SynthGraphError::Feature(format!(
+                    "node {} has {} features, expected {feat_dim}",
+                    node.id,
+                    feats.len()
+                )));
             }
             None => {
                 return Err(SynthGraphError::Feature(format!(
@@ -325,6 +316,18 @@ pub fn collect_node_features(
                     node.id
                 )));
             }
+        }
+    }
+    let total = nodes.len().checked_mul(feat_dim).ok_or_else(|| {
+        SynthGraphError::Feature(format!(
+            "n_nodes ({}) * feat_dim ({feat_dim}) overflows usize",
+            nodes.len()
+        ))
+    })?;
+    let mut flat: Vec<f32> = Vec::with_capacity(total);
+    for node in nodes {
+        if let Some(feats) = &node.features {
+            flat.extend_from_slice(feats);
         }
     }
     Ok(Some((feat_dim, flat)))

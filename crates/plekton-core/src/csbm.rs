@@ -433,38 +433,18 @@ fn validate_csbm_arrays(config: &CsbmConfig<'_>) -> Result<(), SynthGraphError> 
     let n_communities = config.n_communities;
     let feat_dim = config.feat_dim;
     if let Some(bm) = config.b_matrix {
-        if bm.len() != n_communities * n_communities {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "b_matrix must have length n_communities²={}, got {}",
-                n_communities * n_communities,
-                bm.len()
-            )));
-        }
-        for &prob in bm {
-            if !(0.0..=1.0).contains(&prob) {
-                return Err(SynthGraphError::InvalidParameter(
-                    "b_matrix values must be in [0, 1]".into(),
-                ));
-            }
-        }
-        for row in 0..n_communities {
-            for col in 0..n_communities {
-                if (bm[row * n_communities + col] - bm[col * n_communities + row]).abs() > 1e-9 {
-                    return Err(SynthGraphError::InvalidParameter(format!(
-                        "b_matrix must be symmetric: B[{row},{col}]={} != B[{col},{row}]={}",
-                        bm[row * n_communities + col],
-                        bm[col * n_communities + row]
-                    )));
-                }
-            }
-        }
+        crate::sbm::validate_b_matrix(bm, n_communities)?;
     }
 
     if let Some(centroids) = config.centroids_override {
-        if centroids.len() != n_communities * feat_dim {
+        let expected = n_communities.checked_mul(feat_dim).ok_or_else(|| {
+            SynthGraphError::InvalidParameter(format!(
+                "n_communities ({n_communities}) * feat_dim ({feat_dim}) overflows usize"
+            ))
+        })?;
+        if centroids.len() != expected {
             return Err(SynthGraphError::InvalidParameter(format!(
-                "centroids must have length n_communities * feat_dim = {}, got {}",
-                n_communities * feat_dim,
+                "centroids must have length n_communities * feat_dim = {expected}, got {}",
                 centroids.len()
             )));
         }
@@ -475,10 +455,12 @@ fn validate_csbm_arrays(config: &CsbmConfig<'_>) -> Result<(), SynthGraphError> 
         }
     }
     if let Some(cov) = config.covariance {
-        if cov.len() != feat_dim * feat_dim {
+        let expected = feat_dim.checked_mul(feat_dim).ok_or_else(|| {
+            SynthGraphError::InvalidParameter(format!("feat_dim ({feat_dim})² overflows usize"))
+        })?;
+        if cov.len() != expected {
             return Err(SynthGraphError::InvalidParameter(format!(
-                "covariance must have length feat_dim² = {}, got {}",
-                feat_dim * feat_dim,
+                "covariance must have length feat_dim² = {expected}, got {}",
                 cov.len()
             )));
         }
@@ -486,6 +468,17 @@ fn validate_csbm_arrays(config: &CsbmConfig<'_>) -> Result<(), SynthGraphError> 
             return Err(SynthGraphError::InvalidParameter(
                 "covariance entries must all be finite".into(),
             ));
+        }
+        for row in 0..feat_dim {
+            for col in (row + 1)..feat_dim {
+                let upper = cov[row * feat_dim + col];
+                let lower = cov[col * feat_dim + row];
+                if (upper - lower).abs() > 1e-9 {
+                    return Err(SynthGraphError::InvalidParameter(format!(
+                        "covariance must be symmetric: cov[{row},{col}]={upper} != cov[{col},{row}]={lower}"
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -524,9 +517,10 @@ fn compute_block_sizes(
                 "class_weights must sum to 1.0, got {total_weight:.6}"
             )));
         }
+        let n_float = num_traits::ToPrimitive::to_f64(&n_nodes).unwrap_or(0.0);
         let exact: Vec<f64> = weights
             .iter()
-            .map(|&weight| weight * num_traits::ToPrimitive::to_f64(&(n_nodes)).unwrap_or(0.0))
+            .map(|&weight| (weight / total_weight) * n_float)
             .collect();
         let mut sizes: Vec<usize> = exact
             .iter()
@@ -534,15 +528,15 @@ fn compute_block_sizes(
                 num_traits::ToPrimitive::to_usize(&(exact_size.floor())).unwrap_or(0)
             })
             .collect();
-        let remainder: usize = n_nodes - sizes.iter().sum::<usize>();
+        let remainder: usize = n_nodes.saturating_sub(sizes.iter().sum::<usize>());
         let mut fracs: Vec<(usize, f64)> = exact
             .iter()
             .enumerate()
             .map(|(frac_idx, &exact_size)| (frac_idx, exact_size - exact_size.floor()))
             .collect();
         fracs.sort_unstable_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1));
-        for remainder_idx in 0..remainder {
-            sizes[fracs[remainder_idx].0] += 1;
+        for &(block_idx, _) in fracs.iter().take(remainder) {
+            sizes[block_idx] += 1;
         }
         if sizes.contains(&0) {
             return Err(SynthGraphError::InvalidParameter(
@@ -644,7 +638,16 @@ fn stitch_connectivity(
             }
         }
     }
-    while let Some(unvisited_start) = visited.iter().position(|&was_visited| !was_visited) {
+    let mut next_unvisited = 1usize;
+    while next_unvisited < n_nodes {
+        while next_unvisited < n_nodes && visited[next_unvisited] {
+            next_unvisited += 1;
+        }
+        if next_unvisited >= n_nodes {
+            break;
+        }
+        let unvisited_start = next_unvisited;
+        next_unvisited += 1;
         let mut component: Vec<usize> = vec![unvisited_start];
         visited[unvisited_start] = true;
         let mut head2 = 0;

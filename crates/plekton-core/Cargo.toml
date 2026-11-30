@@ -46,4 +46,3 @@ workspace = true
 plekton-fit    = { path = "../plekton-fit" }
 plekton-entity = { path = "../plekton-entity" }
 jsonschema      = { version = "0.48.2", default-features = false, features = ["resolve-file"] }
-sha2            = "0.10"

@@ -767,3 +767,67 @@ fn dcsbm_dyadic_large_scale_is_canonical_unique_and_on_target(
     );
     Ok(())
 }
+
+#[test]
+fn config_sbm_rejects_invalid_homophily_and_avg_degree() {
+    let bad_h = r#"{"model_type":"sbm","parameters":{"n_nodes":20,"n_communities":2,"homophily":-0.5,"avg_degree":4.0}}"#;
+    assert!(generate_from_config_native(bad_h).is_err());
+
+    let bad_deg = r#"{"model_type":"sbm","parameters":{"n_nodes":20,"n_communities":2,"homophily":0.8,"avg_degree":-2.0}}"#;
+    assert!(generate_from_config_native(bad_deg).is_err());
+
+    let bad_sizes = r#"{"model_type":"sbm","parameters":{"n_nodes":20,"n_communities":2,"homophily":0.8,"avg_degree":4.0,"block_sizes":[5,5,10]}}"#;
+    assert!(generate_from_config_native(bad_sizes).is_err());
+}
+
+#[test]
+fn config_csbm_forwards_b_matrix_and_rejects_unsupported_fit_fields() {
+    let with_theta = r#"{"model_type":"csbm","parameters":{"n_nodes":10,"n_communities":2,"homophily":0.8,"avg_degree":3.0,"theta":[1,1,1,1,1,1,1,1,1,1]}}"#;
+    assert!(generate_from_config_native(with_theta).is_err());
+
+    let with_sizes = r#"{"model_type":"csbm","parameters":{"n_nodes":10,"n_communities":2,"homophily":0.8,"avg_degree":3.0,"block_sizes":[4,6]}}"#;
+    assert!(generate_from_config_native(with_sizes).is_err());
+
+    let with_bad_b = r#"{"model_type":"csbm","parameters":{"n_nodes":10,"n_communities":2,"homophily":0.8,"avg_degree":3.0,"b_matrix":[0.5,0.1,0.9,0.5]}}"#;
+    assert!(generate_from_config_native(with_bad_b).is_err());
+}
+
+#[test]
+fn csbm_rejects_asymmetric_covariance_and_handles_unnormalized_weight_sum() {
+    let asym_cov = [1.0, 0.2, 0.8, 1.0];
+    let err = generate_csbm(&CsbmConfig {
+        n_nodes: 20,
+        n_communities: 2,
+        feat_dim: 2,
+        covariance: Some(&asym_cov),
+        seed: Some(1),
+        ..CsbmConfig::default()
+    });
+    assert!(err.is_err());
+
+    // Weight sum within 1e-6 tolerance must not underflow/panic on large n_nodes.
+    let weights = [0.5 + 4e-7, 0.5 + 4e-7];
+    let ok = generate_csbm(&CsbmConfig {
+        n_nodes: 2_000,
+        n_communities: 2,
+        avg_degree: 0.0,
+        feat_dim: 1,
+        class_weights: Some(&weights),
+        seed: Some(1),
+        ..CsbmConfig::default()
+    });
+    assert!(ok.is_ok());
+}
+
+#[test]
+fn mixing_zero_mean_degree_produces_no_edges() -> Result<(), Box<dyn std::error::Error>> {
+    let req = plekton::MixingRequest {
+        nodes: 12,
+        seed: Some(42),
+        mean_degree: Some(0.0),
+        ..plekton::MixingRequest::default()
+    };
+    let g = plekton::generate_mixing_graph(&req)?;
+    assert_eq!(g.edges, [] as [(usize, usize); 0]);
+    Ok(())
+}

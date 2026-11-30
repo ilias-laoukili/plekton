@@ -69,7 +69,11 @@ impl BlockAssignment<'_> {
                          and no density to reproduce"
                     )));
                 }
-                let total: usize = sizes.iter().sum();
+                let total: usize = sizes.iter().try_fold(0usize, |acc, &s| {
+                    acc.checked_add(s).ok_or_else(|| {
+                        SynthGraphError::InvalidParameter("block sizes sum overflows usize".into())
+                    })
+                })?;
                 if total != n_nodes {
                     return Err(SynthGraphError::InvalidParameter(format!(
                         "block sizes sum to {total}, not n_nodes ({n_nodes})"
@@ -113,6 +117,43 @@ pub enum BlockConnection<'matrix> {
     Matrix(&'matrix [f64]),
 }
 
+/// Validates a row-major `K×K` mixing matrix: exact length, finite entries in
+/// `[0, 1]`, and symmetry within [`B_SYMMETRY_TOLERANCE`].
+pub fn validate_b_matrix(matrix: &[f64], n_communities: usize) -> Result<(), SynthGraphError> {
+    let expected = n_communities.checked_mul(n_communities).ok_or_else(|| {
+        SynthGraphError::InvalidParameter(format!(
+            "n_communities ({n_communities})² overflows usize"
+        ))
+    })?;
+    if matrix.len() != expected {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "b_matrix must have length n_communities²={expected}, got {}",
+            matrix.len()
+        )));
+    }
+    if matrix
+        .iter()
+        .any(|prob| !prob.is_finite() || !(0.0..=1.0).contains(prob))
+    {
+        return Err(SynthGraphError::InvalidParameter(
+            "b_matrix values must be finite and in [0, 1]".into(),
+        ));
+    }
+    for row in 0..n_communities {
+        for col in (row + 1)..n_communities {
+            let upper = matrix[row * n_communities + col];
+            let lower = matrix[col * n_communities + row];
+            if (upper - lower).abs() > B_SYMMETRY_TOLERANCE {
+                return Err(SynthGraphError::InvalidParameter(format!(
+                    "b_matrix must be symmetric: B[{row},{col}]={upper} != \
+                     B[{col},{row}]={lower}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl BlockConnection<'_> {
     /// Validates the connection against a block count.
     ///
@@ -128,35 +169,7 @@ impl BlockConnection<'_> {
                     ));
                 }
             }
-            Self::Matrix(matrix) => {
-                if matrix.len() != n_communities * n_communities {
-                    return Err(SynthGraphError::InvalidParameter(format!(
-                        "b_matrix must have length n_communities²={}, got {}",
-                        n_communities * n_communities,
-                        matrix.len()
-                    )));
-                }
-                if matrix
-                    .iter()
-                    .any(|prob| !prob.is_finite() || !(0.0..=1.0).contains(prob))
-                {
-                    return Err(SynthGraphError::InvalidParameter(
-                        "b_matrix values must be finite and in [0, 1]".into(),
-                    ));
-                }
-                for row in 0..n_communities {
-                    for col in (row + 1)..n_communities {
-                        let upper = matrix[row * n_communities + col];
-                        let lower = matrix[col * n_communities + row];
-                        if (upper - lower).abs() > B_SYMMETRY_TOLERANCE {
-                            return Err(SynthGraphError::InvalidParameter(format!(
-                                "b_matrix must be symmetric: B[{row},{col}]={upper} != \
-                                 B[{col},{row}]={lower}"
-                            )));
-                        }
-                    }
-                }
-            }
+            Self::Matrix(matrix) => validate_b_matrix(matrix, n_communities)?,
         }
         Ok(())
     }

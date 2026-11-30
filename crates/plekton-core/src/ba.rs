@@ -64,7 +64,6 @@ pub fn generate_ba_core(
     let mut rng = seeded_rng(seed);
 
     let mut edges: Vec<(i64, i64)> = Vec::new();
-    let mut degree: Vec<usize> = vec![0usize; n_nodes];
 
     // Seed clique on the first `m0` nodes — every pair is connected.
     for seed_node in 0..m0 {
@@ -73,8 +72,6 @@ pub fn generate_ba_core(
                 i64::try_from(seed_node).unwrap_or(i64::MAX),
                 i64::try_from(other_seed_node).unwrap_or(i64::MAX),
             ));
-            degree[seed_node] += 1;
-            degree[other_seed_node] += 1;
         }
     }
 
@@ -83,20 +80,18 @@ pub fn generate_ba_core(
     // isolated. Node 1 has exactly one possible neighbour, so attach it to node 0
     // without an RNG draw and grow preferentially from node 2. (`m0 < n_nodes`
     // guarantees node 1 exists.) Every m0 ≥ 2 path is untouched.
-    let first_grown_node = if m0 == 1 {
+    let (first_grown_node, seed_degree) = if m0 == 1 {
         edges.push((0, 1));
-        degree[0] = 1;
-        degree[1] = 1;
-        2
+        (2, 1)
     } else {
-        m0
+        (m0, m0 - 1)
     };
 
-    // Preferential-attachment "stubs" — each node appears `degree[node]` times.
+    // Preferential-attachment "stubs" — each node appears `deg(node)` times.
     // Sampling a stub uniformly at random reproduces `P(node) ∝ deg(node)`.
     // The pool is never empty from here on: the seed has at least one edge.
     let mut stubs: Vec<usize> = (0..first_grown_node)
-        .flat_map(|seed_node| std::iter::repeat_n(seed_node, degree[seed_node]))
+        .flat_map(|seed_node| std::iter::repeat_n(seed_node, seed_degree))
         .collect();
 
     // Grow the graph one node at a time.
@@ -128,8 +123,6 @@ pub fn generate_ba_core(
                 i64::try_from(canonical_src).unwrap_or(i64::MAX),
                 i64::try_from(canonical_dst).unwrap_or(i64::MAX),
             ));
-            degree[existing_node] += 1;
-            degree[new_node] += 1;
             stubs.push(existing_node);
             stubs.push(new_node);
         }

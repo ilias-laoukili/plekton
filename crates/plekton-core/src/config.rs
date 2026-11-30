@@ -171,12 +171,16 @@ fn warn_about_supplied_fit(params: &ConfigParameters, warnings: &mut Vec<String>
         }
     }
     if let Some(sizes) = params.block_sizes.as_ref() {
-        let total: usize = sizes.iter().sum();
-        if total != params.n_nodes {
-            warnings.push(format!(
-                "block_sizes sum to {total} but n_nodes is {}",
-                params.n_nodes
-            ));
+        let total = sizes.iter().try_fold(0usize, |acc, &s| acc.checked_add(s));
+        match total {
+            Some(total) if total != params.n_nodes => {
+                warnings.push(format!(
+                    "block_sizes sum to {total} but n_nodes is {}",
+                    params.n_nodes
+                ));
+            }
+            None => warnings.push("block_sizes sum overflows usize".to_owned()),
+            Some(_) => {}
         }
         if sizes.len() != params.n_communities {
             warnings.push(format!(
@@ -195,24 +199,27 @@ fn warn_about_supplied_fit(params: &ConfigParameters, warnings: &mut Vec<String>
     }
     if let Some(matrix) = params.b_matrix.as_ref() {
         let side = params.n_communities;
-        if matrix.len() == side * side {
-            for row in 0..side {
-                for col in (row + 1)..side {
-                    let (upper, lower) = (matrix[row * side + col], matrix[col * side + row]);
-                    if (upper - lower).abs() > 1e-9 {
-                        warnings.push(format!(
-                            "b_matrix is not symmetric at [{row},{col}]: \
-                             {upper} != {lower}"
-                        ));
+        if let Some(expected) = side.checked_mul(side) {
+            if matrix.len() == expected {
+                for row in 0..side {
+                    for col in (row + 1)..side {
+                        let (upper, lower) = (matrix[row * side + col], matrix[col * side + row]);
+                        if (upper - lower).abs() > 1e-9 {
+                            warnings.push(format!(
+                                "b_matrix is not symmetric at [{row},{col}]: \
+                                 {upper} != {lower}"
+                            ));
+                        }
                     }
                 }
+            } else {
+                warnings.push(format!(
+                    "b_matrix has {} entries but n_communities² is {expected}",
+                    matrix.len(),
+                ));
             }
         } else {
-            warnings.push(format!(
-                "b_matrix has {} entries but n_communities² is {}",
-                matrix.len(),
-                side * side
-            ));
+            warnings.push(format!("n_communities ({side})² overflows usize"));
         }
         if matrix
             .iter()
@@ -323,6 +330,82 @@ pub fn validate_config_warn(config_json: &str) -> Vec<String> {
     warnings
 }
 
+/// Validates SBM config scalars and `block_sizes`, then derives `(p_in, p_out)`, using
+/// the unequal-block formula when explicit `block_sizes` are supplied.
+fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphError> {
+    if !params.homophily.is_finite() || !(0.0..=1.0).contains(&params.homophily) {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "homophily must be finite and in [0, 1], got {}",
+            params.homophily
+        )));
+    }
+    if !params.avg_degree.is_finite() || params.avg_degree < 0.0 {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "avg_degree must be finite and >= 0, got {}",
+            params.avg_degree
+        )));
+    }
+    if let Some(sizes) = params.block_sizes.as_ref() {
+        if sizes.len() != params.n_communities {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "block_sizes names {} blocks but n_communities is {}",
+                sizes.len(),
+                params.n_communities
+            )));
+        }
+    }
+    Ok(params.block_sizes.as_ref().map_or_else(
+        || {
+            let block_size = num_traits::ToPrimitive::to_f64(&(params.n_nodes)).unwrap_or(0.0)
+                / num_traits::ToPrimitive::to_f64(&(params.n_communities)).unwrap_or(0.0);
+            let p_in = if block_size > 1.0 {
+                (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
+            } else {
+                0.0
+            };
+            let p_out = if params.n_communities > 1 {
+                ((1.0 - params.homophily) * params.avg_degree
+                    / (num_traits::ToPrimitive::to_f64(&(params.n_communities - 1)).unwrap_or(0.0)
+                        * block_size))
+                    .min(1.0)
+            } else {
+                0.0
+            };
+            (p_in, p_out)
+        },
+        |sizes| {
+            let sum_sk_sk1: f64 = sizes
+                .iter()
+                .map(|&s| {
+                    let sf = num_traits::ToPrimitive::to_f64(&s).unwrap_or(0.0);
+                    sf * (sf - 1.0)
+                })
+                .sum();
+            let sum_sk2: f64 = sizes
+                .iter()
+                .map(|&s| {
+                    let sf = num_traits::ToPrimitive::to_f64(&s).unwrap_or(0.0);
+                    sf * sf
+                })
+                .sum();
+            let n_float = num_traits::ToPrimitive::to_f64(&params.n_nodes).unwrap_or(0.0);
+            let n_squared = n_float * n_float;
+            let cross_pairs = n_squared - sum_sk2;
+            let p_in = if sum_sk_sk1 > 0.0 {
+                (params.homophily * params.avg_degree * n_float / sum_sk_sk1).min(1.0)
+            } else {
+                0.0
+            };
+            let p_out = if cross_pairs > 0.0 {
+                ((1.0 - params.homophily) * params.avg_degree * n_float / cross_pairs).min(1.0)
+            } else {
+                0.0
+            };
+            (p_in, p_out)
+        },
+    ))
+}
+
 /// Parses the canonical config JSON contract,
 /// dispatches to the right backbone generator, computes graph metrics, and
 /// returns the pretty-printed JSON graph as a `String`.
@@ -341,21 +424,7 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
     let params = &config.parameters;
     match config.model_type.as_str() {
         "sbm_classique" | "sbm" => {
-            let block_size = num_traits::ToPrimitive::to_f64(&(params.n_nodes)).unwrap_or(0.0)
-                / num_traits::ToPrimitive::to_f64(&(params.n_communities)).unwrap_or(0.0);
-            let p_in = if block_size > 1.0 {
-                (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
-            } else {
-                0.0
-            };
-            let p_out = if params.n_communities > 1 {
-                ((1.0 - params.homophily) * params.avg_degree
-                    / (num_traits::ToPrimitive::to_f64(&(params.n_communities - 1)).unwrap_or(0.0)
-                        * block_size))
-                    .min(1.0)
-            } else {
-                0.0
-            };
+            let (p_in, p_out) = sbm_edge_probs(params)?;
             // A supplied theta and a drawn one are different requests, so a config
             // carrying both is refused here rather than resolved by branch order.
             if params.theta.is_some() && params.theta_exponent.is_some() {
@@ -390,6 +459,19 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
             Ok(serde_json::to_string_pretty(&graph)?)
         }
         "csbm" => {
+            if params.theta.is_some() {
+                return Err(SynthGraphError::InvalidParameter(
+                    "csbm does not accept supplied theta; use theta_exponent or model_type='sbm'"
+                        .into(),
+                ));
+            }
+            if params.block_sizes.is_some() {
+                return Err(SynthGraphError::InvalidParameter(
+                    "csbm does not accept block_sizes in config JSON; use model_type='sbm' or \
+                     class_weights in the Python/Rust API"
+                        .into(),
+                ));
+            }
             let result = generate_csbm(&CsbmConfig {
                 n_nodes: params.n_nodes,
                 n_communities: params.n_communities,
@@ -401,6 +483,7 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
                 theta_exponent: params.theta_exponent,
                 feat_noise_ratio: params.feat_noise_ratio.unwrap_or(0.0),
                 ensure_connected: params.ensure_connected,
+                b_matrix: params.b_matrix.as_deref(),
                 seed: config.seed,
                 ..CsbmConfig::default()
             })?;

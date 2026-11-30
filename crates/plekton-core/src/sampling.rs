@@ -88,9 +88,11 @@ fn sample_intra_block(
     }
     let total = (block_size as u64) * (block_size as u64 - 1) / 2;
     let p_proposal = p_max.min(1.0);
-    // The guard above ensures p_max > 0 ⇒ p_proposal ∈ (0, 1], so `Geometric::new`
-    // cannot return `Err`.
-    // Guard above ensures p_proposal ∈ (0, 1]; the else branch is unreachable.
+    // `rand_distr::Geometric` divides by `ln(1 - p)` and loops forever when `1 - p == 1`
+    // (p ≤ 2⁻⁵⁴). A pair probability below machine epsilon draws zero edges in finite graphs.
+    if (1.0 - p_proposal).to_bits() == 1.0_f64.to_bits() {
+        return;
+    }
     let Ok(geom) = Geometric::new(p_proposal) else {
         return;
     };
@@ -122,7 +124,10 @@ fn sample_intra_block(
         }
 
         let gap: u64 = geom.sample(rng);
-        pair_idx = match pair_idx.checked_add(gap + 1) {
+        pair_idx = match gap
+            .checked_add(1)
+            .and_then(|step| pair_idx.checked_add(step))
+        {
             Some(next) => next,
             None => break,
         };
@@ -150,9 +155,9 @@ fn sample_inter_block(
         return;
     }
     let p_proposal = p_max.min(1.0);
-    // The guard above ensures p_max > 0 ⇒ p_proposal ∈ (0, 1], so `Geometric::new`
-    // cannot return `Err`.
-    // Guard above ensures p_proposal ∈ (0, 1]; the else branch is unreachable.
+    if (1.0 - p_proposal).to_bits() == 1.0_f64.to_bits() {
+        return;
+    }
     let Ok(geom) = Geometric::new(p_proposal) else {
         return;
     };
@@ -185,29 +190,14 @@ fn sample_inter_block(
         }
 
         let gap: u64 = geom.sample(rng);
-        pair_idx = match pair_idx.checked_add(gap + 1) {
+        pair_idx = match gap
+            .checked_add(1)
+            .and_then(|step| pair_idx.checked_add(step))
+        {
             Some(next) => next,
             None => break,
         };
     }
-}
-
-/// Expands canonical undirected edges to a bidirectional flat `[2, 2E]` array for `PyG`.
-///
-/// Each canonical edge `(src, dst)` produces `src→dst` and `dst→src`.
-/// Row 0 holds all sources, row 1 all targets (column-major within the row).
-#[must_use]
-pub fn build_bidirectional_edge_flat(canonical: &[(i64, i64)]) -> (Vec<i64>, usize) {
-    let n_canonical = canonical.len();
-    let total_directed = 2 * n_canonical;
-    let mut flat = vec![0i64; 2 * total_directed];
-    for (edge_idx, &(src, dst)) in canonical.iter().enumerate() {
-        flat[edge_idx] = src;
-        flat[n_canonical + edge_idx] = dst;
-        flat[total_directed + edge_idx] = dst;
-        flat[total_directed + n_canonical + edge_idx] = src;
-    }
-    (flat, total_directed)
 }
 
 // Shared generator helpers
@@ -562,29 +552,17 @@ mod tests {
     }
 
     #[test]
-    fn bidirectional_flat_empty() {
-        let (flat, total_directed) = build_bidirectional_edge_flat(&[]);
-        assert_eq!(total_directed, 0);
-        assert_eq!(flat.len(), 0);
-    }
-
-    #[test]
-    fn bidirectional_flat_single_edge() {
-        let (flat, total_directed) = build_bidirectional_edge_flat(&[(2, 5)]);
-        assert_eq!(total_directed, 2);
-        // Row-major 2×2: [src_fwd, src_bwd | dst_fwd, dst_bwd] = [2, 5, 5, 2]
-        assert_eq!(flat, vec![2i64, 5, 5, 2]);
-    }
-
-    #[test]
-    fn bidirectional_flat_two_edges() {
-        let canonical = vec![(0i64, 1i64), (2i64, 3i64)];
-        let (flat, total_directed) = build_bidirectional_edge_flat(&canonical);
-        assert_eq!(total_directed, 4);
-        assert_eq!(flat.len(), 2 * total_directed);
-        // Row 0 (sources): fwd then rev = [0, 2, 1, 3]
-        // Row 1 (targets): fwd then rev = [1, 3, 0, 2]
-        assert_eq!(&flat[..4], &[0, 2, 1, 3]);
-        assert_eq!(&flat[4..], &[1, 3, 0, 2]);
+    fn sub_epsilon_probability_terminates_without_edges() {
+        let mut rng = seeded_rng(Some(1));
+        let mut edges = Vec::new();
+        let sampling = DcSbmSampling {
+            theta: &[],
+            p_base: 1e-20,
+            p_max: 1e-20,
+            use_dc: false,
+        };
+        sample_intra_block(&[0, 1, 2, 3], &sampling, &mut rng, &mut edges);
+        sample_inter_block(&[0, 1], &[2, 3], &sampling, &mut rng, &mut edges);
+        assert_eq!(edges, [] as [(i64, i64); 0]);
     }
 }

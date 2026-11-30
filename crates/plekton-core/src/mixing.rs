@@ -495,14 +495,18 @@ fn wanted_degrees(
         d.clone()
     } else {
         let mean = request.mean_degree.unwrap_or(0.0);
-        let spread = LogNormal::new(0.0, request.degree_spread)
-            .map_err(|e| SynthGraphError::InvalidParameter(e.to_string()))?;
-        let weights: Vec<f64> = (0..n).map(|_| spread.sample(rng)).collect();
-        let mean_weight = weights.iter().sum::<f64>() / to_f64(n.max(1));
-        weights
-            .iter()
-            .map(|w| whole((mean * w / mean_weight).round()).max(1))
-            .collect()
+        if mean <= 0.0 {
+            vec![0; n]
+        } else {
+            let spread = LogNormal::new(0.0, request.degree_spread)
+                .map_err(|e| SynthGraphError::InvalidParameter(e.to_string()))?;
+            let weights: Vec<f64> = (0..n).map(|_| spread.sample(rng)).collect();
+            let mean_weight = weights.iter().sum::<f64>() / to_f64(n.max(1));
+            weights
+                .iter()
+                .map(|w| whole((mean * w / mean_weight).round()).max(1))
+                .collect()
+        }
     };
     let cap = request.max_degree.unwrap_or(usize::MAX);
     Ok((0..n)
@@ -704,30 +708,36 @@ fn place(
         }
     }
     // 1. Budgets.
+    // shortcut: per-tie scans over block/group members reuse scratch buffers rather than
+    // maintaining indexed free-node pools; adequate for typical mixing graphs (<10k nodes).
     let mut pairs: Vec<(usize, usize)> = (0..n_blocks)
         .flat_map(|i| (i..n_blocks).map(move |j| (i, j)))
         .collect();
     pairs.shuffle(rng);
+    let mut free: Vec<usize> = Vec::new();
+    let mut others: Vec<usize> = Vec::new();
     for (i, j) in pairs {
         let target = budget(i, j);
         let count = whole(target.floor()) + usize::from(rng.gen::<f64>() < target - target.floor());
         'ties: for _ in 0..count {
             for _ in 0..PLACE_TRIES {
-                let free: Vec<usize> = members[i]
-                    .iter()
-                    .copied()
-                    .filter(|&u| degree[u] < wanted[u])
-                    .collect();
+                free.clear();
+                free.extend(
+                    members[i]
+                        .iter()
+                        .copied()
+                        .filter(|&u| degree[u] < wanted[u]),
+                );
                 let Some(&u) = free.choose(rng) else {
                     break 'ties;
                 };
                 let Some(g) = groups[u] else { continue };
-                let others: Vec<usize> = by_group.get(&(j, g)).map_or_else(Vec::new, |vs| {
-                    vs.iter()
-                        .copied()
-                        .filter(|&v| v != u && degree[v] < wanted[v] && !ties.contains(&pair(u, v)))
-                        .collect()
-                });
+                others.clear();
+                if let Some(vs) = by_group.get(&(j, g)) {
+                    others.extend(vs.iter().copied().filter(|&v| {
+                        v != u && degree[v] < wanted[v] && !ties.contains(&pair(u, v))
+                    }));
+                }
                 if let Some(&v) = others.choose(rng) {
                     add_tie(u, v, block_of, &mut ties, &mut degree, &mut placed);
                     break;
@@ -741,20 +751,23 @@ fn place(
         .filter(|&u| degree[u] < wanted[u])
         .collect();
     order.shuffle(rng);
+    let mut candidates: Vec<(usize, f64)> = Vec::new();
     for u in order {
         let Some(g) = groups[u] else { continue };
         while degree[u] < wanted[u] {
-            let candidates: Vec<(usize, f64)> = in_group[&g]
-                .iter()
-                .copied()
-                .filter(|&v| v != u && degree[v] < wanted[v] && !ties.contains(&pair(u, v)))
-                .filter_map(|v| {
-                    let (bu, bv) = pair(block_of[u], block_of[v]);
-                    let target = budget(bu, bv);
-                    let short = (target - placed[bu][bv]).max(0.0);
-                    (target > 0.0).then(|| (v, 1e-3f64.mul_add(target, short)))
-                })
-                .collect();
+            candidates.clear();
+            candidates.extend(
+                in_group[&g]
+                    .iter()
+                    .copied()
+                    .filter(|&v| v != u && degree[v] < wanted[v] && !ties.contains(&pair(u, v)))
+                    .filter_map(|v| {
+                        let (bu, bv) = pair(block_of[u], block_of[v]);
+                        let target = budget(bu, bv);
+                        let short = (target - placed[bu][bv]).max(0.0);
+                        (target > 0.0).then(|| (v, 1e-3f64.mul_add(target, short)))
+                    }),
+            );
             let Ok(pick) = WeightedIndex::new(candidates.iter().map(|c| c.1)) else {
                 break;
             };
@@ -1039,6 +1052,9 @@ fn directed_ties(
             .fold(popularity[v], |w, t| w * t.factor(u, v))
     };
 
+    // shortcut: IPF refit iterates over within-group pairs; caching per-node weights avoids
+    // evaluating `weight()` twice per pair while keeping the simple O(FIT_ROUNDS * sum |g|^2) form.
+    let mut pair_weights: Vec<(usize, f64)> = Vec::new();
     for _ in 0..FIT_ROUNDS {
         let mut now: Vec<Vec<Vec<f64>>> = targeted
             .iter()
@@ -1049,13 +1065,22 @@ fn directed_ties(
             if wanted[u] == 0 {
                 continue;
             }
-            let others = in_group[&g].iter().copied().filter(|&v| v != u);
-            let z: f64 = others.clone().map(|v| weight(&targeted, u, v)).sum();
+            pair_weights.clear();
+            let mut z = 0.0;
+            for &v in &in_group[&g] {
+                if v == u {
+                    continue;
+                }
+                let w = weight(&targeted, u, v);
+                z += w;
+                pair_weights.push((v, w));
+            }
             if z <= 0.0 {
                 continue;
             }
-            for v in others {
-                let p = to_f64(wanted[u]) * weight(&targeted, u, v) / z;
+            let scale = to_f64(wanted[u]) / z;
+            for &(v, w) in &pair_weights {
+                let p = scale * w;
                 for (a, t) in targeted.iter().enumerate() {
                     now[a][t.labels[u]][t.labels[v]] += p;
                 }

@@ -49,7 +49,7 @@ pub use output::{
     arrays_to_graph_output, collect_node_features, csbm_result_to_graph_output,
     sbm_result_to_graph_output,
 };
-pub use sampling::{build_bidirectional_edge_flat, DegreeCorrection};
+pub use sampling::DegreeCorrection;
 pub use sbm::{generate_sbm_core, generate_sbm_from_fit, BlockAssignment, BlockConnection, SbmFit};
 pub use types::{
     CsbmCoreResult, EdgeJson, GraphOutput, Metadata, NodeJson, SbmCoreResult, GRAPH_SCHEMA_ID,

@@ -86,6 +86,9 @@ pub struct Metadata {
     /// quantity is mathematically undefined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assortativity: Option<f64>,
+    /// Optional identifier naming the node feature column ordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_schema: Option<String>,
 }
 
 /// Node entry in the JSON output.
