@@ -169,7 +169,7 @@ pub fn build_bounded(
 
     // ── Entities: de-duplicate, keeping the first definition ──────────────────
     let mut index_of: HashMap<String, usize> = HashMap::new();
-    let mut entities: Vec<Entity> = Vec::with_capacity(raw_entities.len());
+    let mut entities: Vec<Entity> = Vec::with_capacity(raw_entities.len().min(limits.max_entities));
     for entity in raw_entities {
         let Some(&existing) = index_of.get(&entity.id) else {
             if entities.len() >= limits.max_entities {
@@ -187,9 +187,9 @@ pub fn build_bounded(
         diagnostics.duplicate_entity_ids += 1;
         // A repeat is ordinary — the same host appears on every line. A repeat that
         // *disagrees* is not, so only that is surfaced.
-        let disagrees = entities
-            .get(existing)
-            .is_some_and(|kept: &Entity| attrs_conflict(&kept.attrs, &entity.attrs));
+        let disagrees = entities.get(existing).is_some_and(|kept: &Entity| {
+            kept.kind != entity.kind || attrs_conflict(&kept.attrs, &entity.attrs)
+        });
         if disagrees && diagnostics.conflicting_entity_ids.len() < MAX_EXAMPLES {
             diagnostics.conflicting_entity_ids.push(entity.id);
         }
@@ -385,12 +385,20 @@ fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Me
         ));
     }
 
+    let mut simple_edges: Vec<(usize, usize)> = edges
+        .iter()
+        .filter(|&&(u, v)| u != v)
+        .map(|&(u, v)| (u.min(v), u.max(v)))
+        .collect();
+    simple_edges.sort_unstable();
+    simple_edges.dedup();
+
     Metrics {
         n_entities: n,
         n_relations: edges.len(),
         connected_components: plekton_metrics::components::count_components(n, edges),
         largest_component: largest_component(n, edges),
-        density: plekton_metrics::density::density(n, edges.len()),
+        density: plekton_metrics::density::density(n, simple_edges.len()),
         clustering_coefficient: plekton_metrics::clustering::compute_clustering_coefficient(
             n, edges,
         ),

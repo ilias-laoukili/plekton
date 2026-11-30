@@ -186,23 +186,22 @@ impl LiveWindow {
         *self.dropped.entry(reason.to_owned()).or_insert(0) += 1;
     }
 
-    /// Record something the **caller** could not turn into an observation at all.
-    ///
-    /// A window can only count what reaches it, and a producer that filters before calling
-    /// [`Self::observe`] makes its losses invisible to the account that exists to hold them —
-    /// which is exactly what `radio-live` did with relations carrying no readable timestamp. It
-    /// lands in the same `dropped` map as the window's own drops, because a reader wants one
-    /// account of what did not make it, not two.
-    pub fn drop_unusable(&mut self, reason: &str) {
-        self.drop_one(reason);
-    }
-
     /// Fold one observation in, closing the current window first if this one is past it.
     ///
     /// # Errors
     /// [`LiveError::WindowBudget`] when one window exceeds [`MAX_WINDOW_RELATIONS`], and
     /// [`LiveError::Build`] if the graph cannot be built from a window that fit.
     pub fn observe(&mut self, timed: Timed) -> Result<Option<Closed>, LiveError> {
+        // Reject an individually over-budget observation before mutating window state or
+        // closing the current window so a rejected input never destroys prior data.
+        if timed.relations.len() > MAX_WINDOW_RELATIONS {
+            return Err(LiveError::WindowBudget {
+                projected: timed.relations.len(),
+                budget: MAX_WINDOW_RELATIONS,
+                window_s: self.seconds,
+            });
+        }
+
         let Some(start) = self.start else {
             self.start = Some(timed.at_nanos);
             self.absorb(timed)?;
@@ -248,10 +247,10 @@ impl LiveWindow {
     /// Close the open window and hand back its graph.
     fn close_current(&mut self, start: i64) -> Result<Closed, LiveError> {
         let extraction = std::mem::take(&mut self.pending);
-        let entities = extraction.entities.len();
-        let relations = extraction.relations.len();
         let mut graph =
             build_bounded(extraction, self.top_hubs, self.limits).map_err(LiveError::Build)?;
+        let entities = graph.metrics.n_entities;
+        let relations = graph.metrics.n_relations;
 
         // **Below the floor, whole-graph structure is withheld with its reason** rather than
         // computed over a handful of nodes and rendered as if it meant something.

@@ -5,9 +5,13 @@
 //! Counting, limit enforcement, and lossy-UTF-8 handling live here once so every
 //! line-oriented adapter applies identical record semantics.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read as _};
 
 use crate::model::{AdapterError, Extraction, Limits};
+
+/// Upper bound on a single line read from a line-oriented adapter (16 MiB).
+/// Prevents an input lacking newlines from forcing an unbounded allocation.
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Feed each non-empty line to `map`, counting records and stopping at the limit.
 ///
@@ -33,8 +37,10 @@ where
     loop {
         raw.clear();
         // read_until rather than lines(): it never fails on invalid UTF-8, so the decision
-        // about mangled bytes stays here instead of aborting the read.
-        match input.read_until(b'\n', &mut raw) {
+        // about mangled bytes stays here instead of aborting the read. Bounded by MAX_LINE_BYTES
+        // so a single-line file without '\n' cannot exhaust memory.
+        let cap = (MAX_LINE_BYTES as u64).saturating_add(1);
+        match (&mut *input).take(cap).read_until(b'\n', &mut raw) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
@@ -42,6 +48,14 @@ where
                     "could not read input: {error}"
                 )))
             }
+        }
+        if raw.len() > MAX_LINE_BYTES {
+            return Err(AdapterError::TooLarge {
+                seen: raw.len(),
+                limit: MAX_LINE_BYTES,
+                unit: "bytes in one line",
+                knob: "MAX_LINE_BYTES",
+            });
         }
 
         let line = String::from_utf8_lossy(&raw);

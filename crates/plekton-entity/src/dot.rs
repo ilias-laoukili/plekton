@@ -34,7 +34,10 @@ const PALETTE: [&str; 8] = [
 
 /// Escape a string for a DOT quoted identifier.
 fn escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
 }
 
 /// The part of an id a reader reads, for the label.
@@ -54,7 +57,7 @@ fn short_label(id: &str) -> &str {
 /// reader will see. Below it, saying nothing is right.
 fn dominating_hub(graph: &StructuredGraph) -> Option<(&str, usize)> {
     let hub = graph.metrics.top_hubs.first()?;
-    (graph.metrics.n_relations > 0 && hub.degree * 2 > graph.metrics.n_relations)
+    (graph.metrics.n_relations >= 2 && hub.degree * 2 > graph.metrics.n_relations)
         .then_some((hub.id.as_str(), hub.degree))
 }
 
@@ -98,11 +101,12 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
     // advice, because the point is to know before spending a render rather than after seeing the
     // result. Only when a node actually dominates — a standing warning is one nobody reads.
     if let Some(hub) = dominating_hub(graph) {
+        let safe_hub = hub.0.replace(['\r', '\n'], " ");
         let _ = writeln!(
             out,
             "// ONE HUB: `{}` touches {} of the {} relations here, so this will lay out as a \
              star whatever engine draws it. Drop it to see the rest.",
-            hub.0, hub.1, graph.metrics.n_relations
+            safe_hub, hub.1, graph.metrics.n_relations
         );
     }
 
@@ -280,7 +284,7 @@ mod tests {
             .take_while(|line| line.starts_with("//"))
             .collect();
         assert!(
-            !header.contains("of the edges"),
+            !header.contains("ONE HUB"),
             "two nodes and one edge is not a star:\n{header}"
         );
     }
@@ -346,6 +350,27 @@ mod tests {
         assert!(
             dot.contains(r#"label="say \"hi\"""#),
             "unescaped quote:\n{dot}"
+        );
+    }
+
+    #[test]
+    fn newlines_in_identifiers_are_escaped_in_dot_and_header() {
+        let mut ex = Extraction {
+            records_parsed: 3,
+            ..Extraction::default()
+        };
+        let bad_hub = "hub\ninjected";
+        ex.entities.push(Entity::new(bad_hub, "host"));
+        for i in 0..3 {
+            let leaf = format!("leaf{i}");
+            ex.entities.push(Entity::new(&leaf, "host"));
+            ex.relations.push(Relation::new(bad_hub, leaf, "links"));
+        }
+        let dot = to_dot(&build(ex, DEFAULT_TOP_HUBS));
+        assert!(dot.contains(r#"label="hub\ninjected""#), "{dot}");
+        assert!(
+            !dot.lines().any(|line| line.starts_with("injected")),
+            "newline broke out of comment or quoted attribute:\n{dot}"
         );
     }
 }

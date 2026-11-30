@@ -121,33 +121,6 @@ pub fn parse(id: &str) -> Option<Qualified<'_>> {
     })
 }
 
-/// [`qualify`] for a domain and kind that are literals in this crate.
-///
-/// Every adapter's domain and kind are `&'static str` written in its own source, so the two ways
-/// [`qualify`] can fail — empty, or carrying the separator — are programming errors rather than
-/// input errors, and threading a `Result` through every `Entity::new` call site would be handling
-/// a case the caller has already made impossible.
-///
-/// The guard against that assumption going stale is not the return type: it is
-/// `every_adapter_emits_only_qualified_ids`, which reads what the adapters actually emit.
-///
-/// # Panics
-/// In debug builds only, if `domain` or `kind` is empty or contains [`SEPARATOR`]. A release
-/// build formats regardless, because a malformed id that reaches the join is refused there.
-#[must_use]
-#[track_caller]
-pub fn qualify_owned(domain: &'static str, kind: &'static str, value: &str) -> String {
-    debug_assert!(
-        !domain.is_empty() && !domain.contains(SEPARATOR),
-        "`{domain}` is not usable as a domain",
-    );
-    debug_assert!(
-        !kind.is_empty() && !kind.contains(SEPARATOR),
-        "`{kind}` is not usable as a kind",
-    );
-    format!("{domain}{SEPARATOR}{kind}{SEPARATOR}{value}")
-}
-
 /// Whether an id carries a domain and a kind.
 #[must_use]
 pub fn is_qualified(id: &str) -> bool {

@@ -217,17 +217,6 @@ pub trait Adapter {
 /// Why an adapter could not process its input at all.
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {
-    /// The input was not valid UTF-8.
-    #[error("input is not valid UTF-8: {0}")]
-    NotUtf8(#[from] std::str::Utf8Error),
-    /// The caller named a source variant this adapter does not handle.
-    #[error("unknown source type `{requested}`; this adapter handles: {supported}")]
-    UnknownSourceType {
-        /// What the caller asked for.
-        requested: String,
-        /// What is on offer, comma-separated.
-        supported: String,
-    },
     /// The input exceeds a limit, so nothing was measured.
     ///
     /// Carries what would be needed to proceed, because "too large" alone leaves a caller

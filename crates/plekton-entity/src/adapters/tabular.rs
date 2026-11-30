@@ -87,11 +87,10 @@ impl TabularAdapter {
 
     /// `<domain>:<kind>:<value>`, with the domain the caller declared.
     ///
-    /// Not [`crate::namespace::qualify_owned`]: that takes `&'static str`, and here both halves
-    /// come from a config file at run time. The separator is stripped from them rather than
-    /// refused, because a caller who wrote `kind: "ip:host"` meant one kind and refusing the
-    /// whole run over a punctuation choice helps nobody — while letting it through would make
-    /// the id parse into a different domain than the one declared.
+    /// Both halves come from a config file at run time. The separator is stripped from them
+    /// rather than refused, because a caller who wrote `kind: "ip:host"` meant one kind and
+    /// refusing the whole run over a punctuation choice helps nobody — while letting it through
+    /// would make the id parse into a different domain than the one declared.
     fn qualify(&self, kind: &str, value: &str) -> String {
         let domain = self.config.domain.replace(crate::namespace::SEPARATOR, "_");
         let kind = kind.replace(crate::namespace::SEPARATOR, "_");

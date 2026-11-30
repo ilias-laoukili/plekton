@@ -493,13 +493,20 @@ pub fn calibrate(
     budget: usize,
     rounds: usize,
 ) -> Result<Calibration, JoinError> {
-    let observed = co_occurrence(extraction, window_s, budget)?.0.len();
     let sorted = observations(extraction)?.rows;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a join window is seconds, far inside i64 nanoseconds"
     )]
     let window_nanos = (window_s.max(0.0) * 1e9) as i64;
+    let observed = project(&sorted, window_nanos);
+    if observed > budget {
+        return Err(JoinError::EdgeBudget {
+            projected: observed,
+            budget,
+            window_s,
+        });
+    }
 
     let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else {
         return Ok(Calibration {
@@ -522,22 +529,39 @@ pub fn calibrate(
         });
     }
 
-    let anchor_domain = first.domain.clone();
+    let anchor_domain = first.domain.as_str();
+    let non_anchor: std::collections::BTreeSet<&str> = sorted
+        .iter()
+        .map(|o| o.domain.as_str())
+        .filter(|&d| d != anchor_domain)
+        .collect();
+    let domain_slot: std::collections::HashMap<&str, usize> = non_anchor
+        .into_iter()
+        .enumerate()
+        .map(|(idx, domain)| (domain, idx))
+        .collect();
+
+    let span_wide = i128::from(span);
     let mut total = 0usize;
     let mut max = 0usize;
     for round in 1..=rounds {
-        let offset = span
-            .saturating_mul(i64::try_from(round).unwrap_or(1))
-            .checked_div(i64::try_from(rounds).unwrap_or(1))
-            .unwrap_or(0);
+        let round_wide = i128::try_from(round).unwrap_or(1);
         let mut shifted: Vec<Observed> = sorted
             .iter()
             .map(|observation| {
                 let mut moved = observation.clone();
-                if moved.domain != anchor_domain {
-                    let from_start = moved.at_nanos.saturating_sub(first.at_nanos);
-                    let rotated = (from_start.saturating_add(offset)) % span;
-                    moved.at_nanos = first.at_nanos.saturating_add(rotated);
+                if let Some(&slot) = domain_slot.get(moved.domain.as_str()) {
+                    // Distinct denominator `rounds + 1 + slot` per non-anchor domain guarantees
+                    // every offset is strictly in (0, span), never overflows i64, and breaks
+                    // lockstep alignment when 3+ domains are present.
+                    let denom =
+                        i128::try_from(rounds.saturating_add(1).saturating_add(slot)).unwrap_or(2);
+                    let offset = (span_wide * round_wide) / denom;
+                    let from_start = i128::from(moved.at_nanos.saturating_sub(first.at_nanos));
+                    let rotated = (from_start + offset) % span_wide;
+                    moved.at_nanos = first
+                        .at_nanos
+                        .saturating_add(i64::try_from(rotated).unwrap_or(0));
                 }
                 moved
             })
