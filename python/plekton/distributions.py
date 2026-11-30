@@ -45,6 +45,10 @@ class RealisticFeatureModel:
         if len(feat_dims) != 1:
             msg = f"All class feature arrays must have the same number of features; got {feat_dims}"
             raise ValueError(msg)
+        for cid, arr in class_features.items():
+            if arr.shape[0] == 0:
+                msg = f"Class {cid} feature array must not be empty"
+                raise ValueError(msg)
         self.class_features: dict[int, np.ndarray] = {
             int(k): v.astype(np.float32) for k, v in class_features.items()
         }
@@ -73,7 +77,11 @@ class RealisticFeatureModel:
         rng: np.random.Generator,
     ) -> np.ndarray:
         """Sample ``n`` feature vectors for ``class_id`` by bootstrap."""
-        mapped = self._class_ids[class_id % self.n_classes]
+        mapped = (
+            class_id
+            if class_id in self.class_features
+            else self._class_ids[class_id % self.n_classes]
+        )
         pool = self.class_features[mapped]
         indices = rng.integers(0, len(pool), size=n)
         return pool[indices]
@@ -96,8 +104,8 @@ def fit_from_dataset(data: Data) -> RealisticFeatureModel:
         msg = "data.y is None — the dataset must have class labels."
         raise ValueError(msg)
 
-    x_np: np.ndarray = data.x.float().numpy()
-    y_np: np.ndarray = data.y.long().numpy()
+    x_np: np.ndarray = data.x.detach().cpu().float().numpy()
+    y_np: np.ndarray = data.y.detach().cpu().long().numpy()
 
     class_ids = np.unique(y_np)
     class_features: dict[int, np.ndarray] = {}
@@ -118,6 +126,9 @@ def _derive_p_in_p_out(
     avg_degree: float,
 ) -> tuple[float, float]:
     """Derive ``(p_in, p_out)`` matching target homophily and average degree."""
+    if n_nodes <= 0 or n_communities <= 0:
+        msg = f"n_nodes ({n_nodes}) and n_communities ({n_communities}) must be > 0"
+        raise ValueError(msg)
     block_size = n_nodes / n_communities
     p_in = min(1.0, homophily * avg_degree / (block_size - 1.0)) if block_size > 1.0 else 0.0
     p_out = (
@@ -177,10 +188,10 @@ def generate_realistic(  # noqa: PLR0913 - flat SBM + feature-model generation s
         raise RuntimeError(msg)
 
     rng = np.random.default_rng(used)
-    feat_rows = [
-        feature_model.sample(int(labels_np[node_idx]), 1, rng) for node_idx in range(n_nodes)
-    ]
-    x_np = np.concatenate(feat_rows, axis=0)
+    x_np = np.empty((n_nodes, feature_model.feat_dim), dtype=np.float32)
+    for cid in np.unique(labels_np):
+        mask = labels_np == cid
+        x_np[mask] = feature_model.sample(int(cid), int(mask.sum()), rng)
 
     return Data(
         edge_index=torch.from_numpy(graph.edge_index),

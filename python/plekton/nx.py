@@ -28,13 +28,54 @@ from typing import Any
 import networkx as nx
 import numpy as np
 
-import plekton as _rs
 from plekton._generators import HOMOPHILY_WITHOUT_EDGES
 from plekton._graph import Graph
 from plekton._graph_io import GraphInput, coerce_graph_json
 
 # The reason the Rust JSON writer records for a graph without nodes, word for word.
 _NO_NODE_TO_AVERAGE = "undefined here: the graph has no nodes, so there is no mean to take"
+
+
+def _graph_to_networkx(
+    graph: Graph,
+    *,
+    directed: bool,
+    drop_edge_attrs: bool,
+) -> nx.Graph:
+    """Convert an in-memory ``plekton.Graph`` directly without a JSON round-trip."""
+    if graph.directed:
+        msg = (
+            "to_networkx expects an undirected plekton.Graph: a directed Graph cannot be "
+            "converted without losing the direction of its arcs"
+        )
+        raise ValueError(msg)
+    if graph.edge_attrs and not drop_edge_attrs:
+        names = ", ".join(sorted(graph.edge_attrs))
+        msg = (
+            f"to_networkx does not carry edge attributes ({names}); pass "
+            "drop_edge_attrs=True to convert without them"
+        )
+        raise ValueError(msg)
+
+    out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
+    out.graph.update(graph.metadata)
+
+    labels = graph.labels
+    x = graph.x
+    for node_id in range(graph.n_nodes):
+        attrs: dict[str, Any] = {
+            "community": 0 if labels is None else int(labels[node_id]),
+        }
+        if x is not None:
+            attrs["features"] = x[node_id].tolist()
+        out.add_node(node_id, **attrs)
+
+    for src, dst in graph.edges.tolist():
+        out.add_edge(src, dst)
+        if directed:
+            out.add_edge(dst, src)
+
+    return out
 
 
 def to_networkx(
@@ -45,18 +86,20 @@ def to_networkx(
 ) -> nx.Graph:
     """Convert a ``plekton.Graph`` or a ``plekton`` JSON graph into a NetworkX graph.
 
-    A ``Graph`` goes through :func:`plekton.to_json` (so it must be undirected,
-    and ``drop_edge_attrs=True`` is needed to leave its edge attributes behind).
-    ``directed=True`` returns a ``DiGraph`` with every edge in both directions.
-    A node's ``original_id``, written by :func:`networkx_to_json`, becomes a node
-    attribute of the same name.
+    An in-memory ``Graph`` converts directly from its NumPy arrays (so it must be
+    undirected, and ``drop_edge_attrs=True`` is needed to leave its edge attributes
+    behind). ``directed=True`` returns a ``DiGraph`` with every edge in both
+    directions. A node's ``original_id``, written by :func:`networkx_to_json`,
+    becomes a node attribute of the same name.
     """
-    text = (
-        _rs.to_json(graph, drop_edge_attrs=drop_edge_attrs)
-        if isinstance(graph, Graph)
-        else coerce_graph_json(graph)
-    )
-    doc = json.loads(text)
+    if isinstance(graph, Graph):
+        return _graph_to_networkx(
+            graph,
+            directed=directed,
+            drop_edge_attrs=drop_edge_attrs,
+        )
+
+    doc = json.loads(coerce_graph_json(graph))
 
     out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
 
@@ -111,6 +154,12 @@ def _edge_homophily(
 
 def _original_id(node: object) -> int | str:
     """Return the JSON value that keeps ``node``'s NetworkX id: an ``int`` or a ``str``."""
+    if isinstance(node, bool):
+        msg = (
+            f"networkx_to_json: node {node!r} is a bool, not an integer or string, so the "
+            "JSON cannot keep its id as original_id"
+        )
+        raise TypeError(msg)
     if isinstance(node, str):
         return str(node)
     if isinstance(node, (int, np.integer)):
@@ -125,6 +174,22 @@ def _original_id(node: object) -> int | str:
 def _id_order(original_id: int | str) -> tuple[bool, int | str]:
     """Sort key: integer ids in ascending order, then string ids."""
     return isinstance(original_id, str), original_id
+
+
+def _parse_community(attrs: dict[str, Any]) -> tuple[int, bool]:
+    """Return ``(community, is_labelled)`` for one NetworkX node attribute dict."""
+    if "community" not in attrs:
+        # The field is required, so the node is written in community 0, unlabelled.
+        return 0, False
+    raw = attrs["community"]
+    if isinstance(raw, bool):
+        msg = f"networkx_to_json: community must be an integer, got {raw!r}"
+        raise TypeError(msg)
+    community = int(raw)
+    if community < 0:
+        msg = f"networkx_to_json: community must be >= 0, got {community}"
+        raise ValueError(msg)
+    return community, True
 
 
 def networkx_to_json(graph: nx.Graph) -> str:
@@ -161,11 +226,8 @@ def networkx_to_json(graph: nx.Graph) -> str:
     n_unlabelled = 0
     for index, (original_id, node) in enumerate(ordered):
         attrs = graph.nodes[node]
-        if "community" in attrs:
-            community = int(attrs["community"])
-        else:
-            # The field is required, so the node is written in community 0, unlabelled.
-            community = 0
+        community, labelled = _parse_community(attrs)
+        if not labelled:
             n_unlabelled += 1
         communities[index] = community
         record: dict[str, object] = {"id": index}
@@ -174,7 +236,7 @@ def networkx_to_json(graph: nx.Graph) -> str:
         record["community"] = community
         features = attrs.get("features")
         if features is not None:
-            record["features"] = list(features)
+            record["features"] = [float(v) for v in features]
         nodes.append(record)
 
     canonical_edges = sorted(
@@ -218,4 +280,4 @@ def networkx_to_json(graph: nx.Graph) -> str:
         "nodes": nodes,
         "edges": [{"source": src, "target": dst} for src, dst in canonical_edges],
     }
-    return json.dumps(graph_dict)
+    return json.dumps(graph_dict, allow_nan=False)

@@ -17,11 +17,7 @@ use pyo3::{
     Bound,
 };
 
-use crate::edges_py::{read_edges, read_labels};
-
-fn to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
+use crate::edges_py::{read_edges, read_labels, to_i64};
 
 #[pyfunction]
 #[pyo3(signature = (edges, n_nodes, labels, attribute, seed, max_rounds))]
@@ -140,6 +136,11 @@ fn overlapping_communities<'py>(
     rounds: usize,
     threshold: f64,
 ) -> PyResult<Vec<Vec<usize>>> {
+    if !threshold.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "threshold must be finite, got {threshold}"
+        )));
+    }
     // Same bounds check as every other binding: an id outside the graph is an
     // error here, not an edge the detector quietly skips.
     let edge_pairs = read_edges(&edges, n_nodes)?;

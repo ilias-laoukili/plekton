@@ -726,7 +726,6 @@ dependencies = [
  "plekton-metrics",
  "plekton-sparsify",
  "pyo3",
- "serde",
  "serde_json",
 ]
 

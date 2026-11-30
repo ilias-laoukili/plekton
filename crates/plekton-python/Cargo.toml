@@ -32,7 +32,6 @@ ndarray = "0.16"
 numpy   = "0.25"
 pyo3    = { version = "0.25", features = ["extension-module", "abi3-py311"] }
 
-serde      = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

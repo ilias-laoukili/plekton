@@ -23,7 +23,9 @@
 use std::fs;
 
 use ndarray::{Array1, Array2};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use plekton::{
     arrays_to_graph_output, collect_node_features, generate_ba_core,
     generate_csbm as generate_csbm_core, generate_from_config_native, generate_sbm_core,
@@ -39,12 +41,10 @@ mod graph_sparsify_py;
 mod metrics_py;
 mod mixing_py;
 
+use edges_py::to_i64;
+
 fn err(e: &SynthGraphError) -> PyErr {
     PyValueError::new_err(e.to_string())
-}
-
-fn to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// `(edges [E, 2], labels [N], effective_h)`; `effective_h` is `None` without edges.
@@ -169,6 +169,13 @@ fn generate_sbm_from_fit<'py>(
     theta: Option<PyReadonlyArray1<'py, f64>>,
     seed: u64,
 ) -> PyResult<SbmArrays<'py>> {
+    let k = block_sizes.len();
+    if b_matrix.shape() != [k, k] {
+        return Err(PyValueError::new_err(format!(
+            "b_matrix must have shape ({k}, {k}), got {:?}",
+            b_matrix.shape()
+        )));
+    }
     let b_slice = b_matrix
         .as_slice()
         .map_err(|_| PyValueError::new_err("b_matrix must be C-contiguous"))?;
@@ -358,6 +365,11 @@ fn graph_to_json<'py>(
                 )));
             }
             let flat: Vec<f32> = x_view.iter().copied().collect();
+            if flat.iter().any(|v| !v.is_finite()) {
+                return Err(PyValueError::new_err(
+                    "x must contain only finite values (no NaN or Inf)",
+                ));
+            }
             Some((flat, feat_dim))
         }
         None => None,

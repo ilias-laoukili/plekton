@@ -329,13 +329,69 @@ class TestToNetworkx:
         assert directed.number_of_edges() == 2 * undirected.number_of_edges()
 
     def test_from_a_graph_matches_its_json(self) -> None:
-        """A Graph converts exactly like the JSON document it serialises to."""
+        """A Graph converts directly with the same topology/nodes and keeps its metadata."""
         graph = plekton.generate_sbm(200, 4, 0.3, 0.02, seed=0)
         from_graph = to_networkx(graph)
         from_json = to_networkx(plekton.to_json(graph))
         assert sorted(from_graph.edges()) == sorted(from_json.edges())
         assert dict(from_graph.nodes(data=True)) == dict(from_json.nodes(data=True))
-        assert from_graph.graph == from_json.graph
+        assert from_graph.graph == dict(graph.metadata)
+
+    def test_networkx_to_json_handles_float32_and_rejects_bool_negative_nan(self) -> None:
+        """Float32 features serialise; bool node ids, negative communities and NaN are refused."""
+        g_ok = nx.Graph()
+        g_ok.add_node(0, community=0, features=np.array([1.0, 2.0], dtype=np.float32))
+        g_ok.add_node(1, community=1, features=np.array([3.0, 4.0], dtype=np.float32))
+        g_ok.add_edge(0, 1)
+        doc = json.loads(networkx_to_json(g_ok))
+        assert doc["nodes"][0]["features"] == [1.0, 2.0]
+
+        g_bool = nx.Graph()
+        bool_id: object = True
+        g_bool.add_node(bool_id, community=0)
+        with pytest.raises(TypeError, match="bool"):
+            networkx_to_json(g_bool)
+
+        g_neg = nx.Graph()
+        g_neg.add_node(0, community=-1)
+        with pytest.raises(ValueError, match=">= 0"):
+            networkx_to_json(g_neg)
+
+        g_nan = nx.Graph()
+        g_nan.add_node(0, community=0, features=[float("nan")])
+        with pytest.raises(ValueError, match="JSON compliant"):
+            networkx_to_json(g_nan)
+
+    def test_python_bindings_reject_nan_features_bad_b_matrix_shape_and_nan_threshold(
+        self,
+    ) -> None:
+        """Rust Python bindings reject NaN features, non-square b_matrix, and NaN SLPA threshold."""
+        g_nan = plekton.Graph(
+            np.array([[0, 1]], dtype=np.int64),
+            n_nodes=2,
+            labels=np.array([0, 1], dtype=np.int64),
+            x=np.array([[float("nan")], [1.0]], dtype=np.float32),
+        )
+        with pytest.raises(ValueError, match="finite"):
+            plekton.to_json(g_nan)
+
+        with pytest.raises(ValueError, match="shape"):
+            plekton.generate_sbm_from_fit(
+                4,
+                [2, 2],
+                np.full((1, 4), 0.5, dtype=np.float64),
+                seed=0,
+            )
+
+        g_clean = plekton.Graph(np.array([[0, 1]], dtype=np.int64), n_nodes=2)
+        with pytest.raises(ValueError, match="finite"):
+            plekton.fit.overlapping_communities(g_clean, threshold=float("nan"), seed=0)
+
+        # feature_schema survives JSON parsing via Metadata.feature_schema.
+        doc = json.loads(plekton.to_json(g_clean))
+        doc["metadata"]["feature_schema"] = "f0,f1"
+        parsed = plekton.Graph.from_json(json.dumps(doc))
+        assert parsed.metadata.get("feature_schema") == "f0,f1"
 
 
 # ── Cross-converter consistency ────────────────────────────────────────────────

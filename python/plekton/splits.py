@@ -16,6 +16,7 @@ explicit regimes with loud degeneracy checks:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -141,14 +142,28 @@ class _GroupPacker:
         return seeded
 
     def _rescue_empty_splits(self) -> None:
+        min_donor_groups = 2
         for split in self.active:
             if self.counts[split]:
                 continue
-            donor = max(self.active, key=lambda s: self.counts[s])
-            donor_keys = [k for k, idx in self.groups.items() if self.masks[donor][idx].all()]
+            donors = [
+                (
+                    s,
+                    [k for k, idx in self.groups.items() if self.masks[s][idx].all()],
+                )
+                for s in self.active
+                if s != split
+            ]
+            viable = [(s, ks) for s, ks in donors if len(ks) >= min_donor_groups]
+            if not viable:
+                continue
+            donor, donor_keys = max(viable, key=lambda item: self.counts[item[0]])
             smallest = min(donor_keys, key=lambda k: len(self.groups[k]))
-            self.masks[donor][self.groups[smallest]] = False
-            self.counts[donor] -= len(self.groups[smallest])
+            idx = self.groups[smallest]
+            self.masks[donor][idx] = False
+            self.counts[donor] -= len(idx)
+            if self.labels is not None:
+                self.positive_counts[donor] -= int(self.labels[idx].sum())
             self.assign(smallest, split)
 
     def pack(self, positive_keys: list[str], negative_keys: list[str]) -> list[np.ndarray]:
@@ -239,8 +254,15 @@ def grouped_split(
         ValueError: when ``fracs`` is not a 3-tuple summing to 1.0.
 
     """
-    if len(fracs) != _N_SPLITS or abs(sum(fracs) - 1.0) > _FRACTION_SUM_TOL:
-        msg = f"fracs must be three fractions summing to 1.0; got {fracs}"
+    if (
+        len(fracs) != _N_SPLITS
+        or any(not math.isfinite(f) or f < 0.0 for f in fracs)
+        or abs(sum(fracs) - 1.0) > _FRACTION_SUM_TOL
+    ):
+        msg = f"fracs must be three non-negative fractions summing to 1.0; got {fracs}"
+        raise ValueError(msg)
+    if not group_keys:
+        msg = "group_keys must not be empty"
         raise ValueError(msg)
 
     groups: dict[str, list[int]] = {}
@@ -249,6 +271,9 @@ def grouped_split(
 
     if labels is not None:
         labelled = np.asarray(labels)
+        if len(labelled) != len(group_keys):
+            msg = f"labels has {len(labelled)} entries, group_keys has {len(group_keys)}"
+            raise ValueError(msg)
         positive_keys = [k for k, idx in groups.items() if bool(labelled[idx].any())]
         negative_keys = [k for k, idx in groups.items() if not bool(labelled[idx].any())]
     else:
@@ -274,6 +299,41 @@ def grouped_split(
     return train_mask, val_mask, test_mask
 
 
+def _validate_temporal_inputs(
+    timestamps: np.ndarray | list[float],
+    fracs: tuple[float, float, float],
+    end_timestamps: np.ndarray | list[float] | None,
+    embargo_seconds: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate fractions, embargo, and finite timestamps for ``temporal_split``."""
+    if (
+        len(fracs) != _N_SPLITS
+        or any(not math.isfinite(f) or f < 0.0 for f in fracs)
+        or abs(sum(fracs) - 1.0) > _FRACTION_SUM_TOL
+    ):
+        msg = f"fracs must be three non-negative fractions summing to 1.0, got {fracs!r}"
+        raise ValueError(msg)
+    if not math.isfinite(embargo_seconds) or embargo_seconds < 0.0:
+        msg = f"embargo_seconds must be finite and >= 0.0, got {embargo_seconds!r}"
+        raise ValueError(msg)
+    starts = np.asarray(timestamps, dtype=float)
+    n = starts.size
+    if n == 0:
+        msg = "temporal_split needs at least one timestamp"
+        raise ValueError(msg)
+    if not np.isfinite(starts).all():
+        msg = "timestamps must all be finite"
+        raise ValueError(msg)
+    ends = starts if end_timestamps is None else np.asarray(end_timestamps, dtype=float)
+    if ends.size != n:
+        msg = f"end_timestamps has {ends.size} entries, timestamps has {n}"
+        raise ValueError(msg)
+    if not np.isfinite(ends).all():
+        msg = "end_timestamps must all be finite"
+        raise ValueError(msg)
+    return starts, ends
+
+
 def temporal_split(
     timestamps: np.ndarray | list[float],
     fracs: tuple[float, float, float] = (0.64, 0.16, 0.20),
@@ -286,28 +346,23 @@ def temporal_split(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Split chronologically: train on the past, validate/test on the future.
 
-    When ``end_timestamps`` is supplied, records whose interval crosses
-    ``boundary + embargo_seconds`` are purged to prevent temporal look-ahead.
+    When ``end_timestamps`` is supplied, records whose interval crosses the
+    split boundary (``end > boundary``) are purged from the earlier split.
+    When ``embargo_seconds > 0``, records in the following split starting
+    within ``embargo_seconds`` of the boundary (``start <= boundary + embargo_seconds``)
+    are dropped to prevent post-cut temporal leakage.
     """
-    if len(fracs) != _N_SPLITS:
-        msg = f"fracs must be a 3-tuple, got {fracs!r}"
-        raise ValueError(msg)
-    starts = np.asarray(timestamps, dtype=float)
+    starts, ends = _validate_temporal_inputs(timestamps, fracs, end_timestamps, embargo_seconds)
     n = starts.size
-    if n == 0:
-        msg = "temporal_split needs at least one timestamp"
-        raise ValueError(msg)
-    ends = starts if end_timestamps is None else np.asarray(end_timestamps, dtype=float)
-    if ends.size != n:
-        msg = f"end_timestamps has {ends.size} entries, timestamps has {n}"
-        raise ValueError(msg)
 
     order = np.argsort(starts, kind="stable")
     sorted_starts = starts[order]
 
     def boundary(fraction: float) -> float:
         index = round(fraction * n)
-        return float(sorted_starts[min(max(index - 1, 0), n - 1)])
+        if index <= 0:
+            return -math.inf
+        return float(sorted_starts[min(index - 1, n - 1)])
 
     train_end = boundary(fracs[0])
     val_end = boundary(fracs[0] + fracs[1])
@@ -317,12 +372,18 @@ def temporal_split(
     test_mask = starts > val_end
 
     purged = 0
-    if embargo_seconds >= 0.0 and end_timestamps is not None:
-        crosses_train = train_mask & (ends > train_end + embargo_seconds)
-        crosses_val = val_mask & (ends > val_end + embargo_seconds)
-        purged = int(crosses_train.sum() + crosses_val.sum())
+    if end_timestamps is not None:
+        crosses_train = train_mask & (ends > train_end)
+        crosses_val = val_mask & (ends > val_end)
+        purged += int(crosses_train.sum() + crosses_val.sum())
         train_mask = train_mask & ~crosses_train
         val_mask = val_mask & ~crosses_val
+    if embargo_seconds > 0.0:
+        embargo_val = val_mask & (starts <= train_end + embargo_seconds)
+        embargo_test = test_mask & (starts <= val_end + embargo_seconds)
+        purged += int(embargo_val.sum() + embargo_test.sum())
+        val_mask = val_mask & ~embargo_val
+        test_mask = test_mask & ~embargo_test
 
     if strict:
         problems = []

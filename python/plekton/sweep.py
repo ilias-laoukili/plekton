@@ -44,8 +44,11 @@ dict_keys(['config', 'graph'])
 from __future__ import annotations
 
 import contextlib
+import copy
 import itertools
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -165,7 +168,7 @@ def sweep(
             )
         for combo in combos:
             for replica in range(count_per_config):
-                config = json.loads(json.dumps(base))
+                config = copy.deepcopy(base)
                 config.setdefault("parameters", {})
                 for k, v in zip(keys, combo, strict=True):
                     config["parameters"][k] = v
@@ -182,8 +185,17 @@ def sweep(
                     _jsonl_file.write(json.dumps(entry, separators=(",", ":")) + "\n")
                     _jsonl_file.flush()
 
-    # ── Write JSON array (non-streaming mode) ─────────────────────────────────
+    # ── Write JSON array atomically (non-streaming mode) ──────────────────────
     if _out_path is not None and not _jsonl_mode:
-        _out_path.write_text(json.dumps(results, indent=2), encoding="utf-8", newline="\n")
+        payload = json.dumps(results, indent=2)
+        fd, tmp_name = tempfile.mkstemp(dir=_out_path.parent, suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(payload)
+            tmp_path.replace(_out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     return results

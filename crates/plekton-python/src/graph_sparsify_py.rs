@@ -21,10 +21,10 @@ fn map_err(error: &SparsifyError) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
 
-fn read_features<'a>(
-    features: &'a PyReadonlyArray2<'a, f32>,
+fn read_features(
+    features: &PyReadonlyArray2<'_, f32>,
     n_nodes: usize,
-) -> PyResult<(&'a [f32], usize)> {
+) -> PyResult<(Vec<f32>, usize)> {
     let shape = features.shape();
     if shape[0] != n_nodes {
         return Err(PyValueError::new_err(format!(
@@ -36,9 +36,12 @@ fn read_features<'a>(
     if feat_dim == 0 {
         return Err(PyValueError::new_err("feat_dim must be non-zero"));
     }
-    let flat = features.as_slice().map_err(|_| {
-        PyValueError::new_err("features must be C-contiguous (call np.ascontiguousarray)")
-    })?;
+    let flat = features
+        .as_slice()
+        .map_err(|_| {
+            PyValueError::new_err("features must be C-contiguous (call np.ascontiguousarray)")
+        })?
+        .to_vec();
     Ok((flat, feat_dim))
 }
 
@@ -74,7 +77,7 @@ fn similarity_scores<'py>(
                 metric,
                 n_nodes,
                 &edge_pairs,
-                features.as_ref().map(|(flat, dim)| (*flat, *dim)),
+                features.as_ref().map(|(flat, dim)| (flat.as_slice(), *dim)),
                 // A `plekton.Graph` holds no self-loop, so the policy cannot change a score.
                 true,
             )
@@ -129,9 +132,10 @@ fn select_mask<'py>(
     guard: &str,
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
     let edge_pairs = read_edges(&edges, n_nodes)?;
-    let score_slice = scores
+    let score_vec = scores
         .as_slice()
-        .map_err(|_| PyValueError::new_err("scores must be C-contiguous"))?;
+        .map_err(|_| PyValueError::new_err("scores must be C-contiguous"))?
+        .to_vec();
 
     let selection = match strategy {
         "threshold" => Strategy::Threshold {
@@ -163,7 +167,7 @@ fn select_mask<'py>(
     };
 
     let result = py
-        .allow_threads(|| sparsify(n_nodes, &edge_pairs, score_slice, &selection, guard))
+        .allow_threads(|| sparsify(n_nodes, &edge_pairs, &score_vec, &selection, guard))
         .map_err(|e| map_err(&e))?;
 
     Ok(Array1::from(result.kept_mask).into_pyarray(py))
@@ -182,16 +186,17 @@ fn metric_backbone_mask<'py>(
     let edge_pairs = read_edges(&edges, n_nodes)?;
     let raw = distances
         .as_slice()
-        .map_err(|_| PyValueError::new_err("distances must be C-contiguous"))?;
+        .map_err(|_| PyValueError::new_err("distances must be C-contiguous"))?
+        .to_vec();
 
     let result = py
         .allow_threads(|| {
             let owned;
             let weights: &[f64] = if distances_are_similarity {
-                owned = proximity_to_distance(raw, false);
+                owned = proximity_to_distance(&raw, false);
                 &owned
             } else {
-                raw
+                &raw
             };
             backbone_select(n_nodes, &edge_pairs, weights, epsilon)
         })

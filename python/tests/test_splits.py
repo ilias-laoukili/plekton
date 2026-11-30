@@ -203,3 +203,50 @@ def test_grouped_temporal_split_refuses_straddling_groups() -> None:
     keys = [f"g{i % 5}" for i in range(100)]
     with pytest.raises(DegenerateSplitError, match=r"straddle|appear on both sides"):
         grouped_temporal_split(starts, keys, fracs=(0.64, 0.16, 0.20))
+
+
+def test_temporal_split_embargo_is_monotonic_and_handles_zero_train_frac() -> None:
+    """Larger embargo removes strictly more rows; fracs[0]==0 yields an empty train mask."""
+    starts = np.arange(100, dtype=float)
+    ends = starts.copy()
+    ends[60] = 63.5  # crosses train_end=63.0 by 0.5s
+
+    tr_small, va_small, te_small = temporal_split(
+        starts,
+        fracs=(0.64, 0.16, 0.20),
+        end_timestamps=ends,
+        embargo_seconds=1.0,
+        strict=False,
+    )
+    tr_large, va_large, te_large = temporal_split(
+        starts,
+        fracs=(0.64, 0.16, 0.20),
+        end_timestamps=ends,
+        embargo_seconds=5.0,
+        strict=False,
+    )
+    assert not tr_small[60]
+    assert not tr_large[60]
+    assert int(va_large.sum()) < int(va_small.sum())
+    assert int(te_large.sum()) < int(te_small.sum())
+
+    tr0, va0, te0 = temporal_split(starts, fracs=(0.0, 0.5, 0.5), strict=False)
+    assert not tr0.any()
+    assert int(va0.sum()) + int(te0.sum()) == len(starts)
+
+    with pytest.raises(ValueError, match="embargo_seconds"):
+        temporal_split(starts, embargo_seconds=-1.0)
+
+
+def test_grouped_split_validates_inputs_and_handles_fewer_groups_than_splits() -> None:
+    """Empty keys, negative fracs, length mismatches, and <3 groups behave cleanly."""
+    with pytest.raises(ValueError, match="empty"):
+        grouped_split([], seed=0)
+    with pytest.raises(ValueError, match="non-negative"):
+        grouped_split(["a", "b", "c"], fracs=(-0.2, 0.6, 0.6), seed=0)
+    with pytest.raises(ValueError, match="entries"):
+        grouped_split(["a", "b", "c"], labels=np.array([0, 1]), seed=0)
+
+    # Only 2 groups for 3 splits must not crash _rescue_empty_splits.
+    tr, va, te = grouped_split(["a", "a", "b", "b"], seed=0, strict=False)
+    assert int((tr | va | te).sum()) == 4

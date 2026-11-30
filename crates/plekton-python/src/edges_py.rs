@@ -8,6 +8,12 @@ use pyo3::{
     PyResult,
 };
 
+/// Saturating `usize -> i64` conversion for `NumPy` integer output arrays.
+#[must_use]
+pub fn to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// Read an `[E, 2]` int64 edge array into `(usize, usize)` pairs, validating
 /// that every endpoint lies in `[0, n_nodes)`.
 #[allow(

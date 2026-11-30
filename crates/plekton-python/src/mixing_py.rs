@@ -17,9 +17,7 @@ use pyo3::{
     Bound,
 };
 
-fn to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
+use crate::edges_py::to_i64;
 
 fn parse_mixing_targets(dict: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, MixingTarget>> {
     let mut out = BTreeMap::new();
