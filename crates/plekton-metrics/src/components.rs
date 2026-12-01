@@ -31,37 +31,42 @@ pub fn count_components(n_nodes: usize, edges: &[(usize, usize)]) -> usize {
         return 0;
     }
 
-    // Build an undirected adjacency list from the edge set.
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut parent: Vec<usize> = (0..n_nodes).collect();
+    let mut components = n_nodes;
+
     for &(source, target) in edges {
-        adjacency[source].push(target);
-        adjacency[target].push(source);
-    }
-
-    let mut visited = vec![false; n_nodes];
-    let mut component_count: usize = 0;
-
-    for start_node in 0..n_nodes {
-        if visited[start_node] {
+        if source >= n_nodes || target >= n_nodes || source == target {
             continue;
         }
-        // Flood-fill from `start_node` to mark all reachable nodes.
-        component_count += 1;
-        visited[start_node] = true;
-        let mut bfs_queue: Vec<usize> = vec![start_node];
-        let mut queue_head: usize = 0;
-
-        while queue_head < bfs_queue.len() {
-            let current_node = bfs_queue[queue_head];
-            queue_head += 1;
-            for &neighbour in &adjacency[current_node] {
-                if !visited[neighbour] {
-                    visited[neighbour] = true;
-                    bfs_queue.push(neighbour);
-                }
-            }
+        let root_a = find(&mut parent, source);
+        let root_b = find(&mut parent, target);
+        if root_a != root_b {
+            parent[root_a] = root_b;
+            components -= 1;
         }
     }
 
-    component_count
+    components
+}
+
+const fn find(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_isolated_and_cycles() {
+        assert_eq!(count_components(0, &[]), 0);
+        assert_eq!(count_components(4, &[]), 4);
+        assert_eq!(count_components(4, &[(0, 1), (1, 2), (2, 0), (3, 3)]), 2);
+        // Out-of-bounds edges are ignored instead of panicking.
+        assert_eq!(count_components(2, &[(0, 99)]), 2);
+    }
 }

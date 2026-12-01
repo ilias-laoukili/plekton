@@ -18,10 +18,11 @@
 pub fn degree_sequence(n_nodes: usize, edges: &[(usize, usize)]) -> Vec<usize> {
     let mut degree = vec![0usize; n_nodes];
     for &(source, target) in edges {
-        if source < n_nodes {
-            degree[source] += 1;
+        if source >= n_nodes || target >= n_nodes {
+            continue;
         }
-        if target < n_nodes && target != source {
+        degree[source] += 1;
+        if target != source {
             degree[target] += 1;
         }
     }
@@ -139,14 +140,7 @@ pub fn ks_distance(left: &[usize], right: &[usize]) -> Option<f64> {
             .abs();
         largest_gap = largest_gap.max(gap);
     }
-    // Whichever sequence still has entries left runs its CDF to 1 while the other
-    // stays put, so the final gap is the remaining fraction.
-    let tail = if left_index < left_sorted.len() {
-        1.0 - crate::count_to_f64(left_index) / left_count
-    } else {
-        1.0 - crate::count_to_f64(right_index) / right_count
-    };
-    Some(largest_gap.max(tail))
+    Some(largest_gap)
 }
 
 #[cfg(test)]

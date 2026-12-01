@@ -23,8 +23,6 @@
 //! All functions operate on a plain `&[(usize, usize)]` edge list and a
 //! `usize` node count, with no coupling to any specific graph type.
 
-// ── Pragmatic clippy exemptions (Fortress resolution, graph-metrics) ─────────
-
 pub mod assortativity;
 pub mod clustering;
 pub mod components;
@@ -35,6 +33,8 @@ pub mod mixing;
 pub mod similarity;
 pub mod skipped;
 pub mod transitivity;
+
+use rayon::prelude::*;
 
 /// `usize` count -> `f64`, exact for every count below 2^53.
 ///
@@ -47,8 +47,48 @@ pub mod transitivity;
     clippy::cast_precision_loss,
     reason = "exact below 2^53, which no node or edge count gets near"
 )]
-pub(crate) const fn count_to_f64(n: usize) -> f64 {
+pub const fn count_to_f64(n: usize) -> f64 {
     n as f64
+}
+
+/// Build sorted, deduplicated undirected neighbour lists.
+///
+/// Out-of-bounds edges are skipped. Self-loops are skipped when `ignore_self_loops`
+/// is `true`, otherwise counted once.
+pub(crate) fn sorted_neighbours(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    ignore_self_loops: bool,
+) -> Vec<Vec<usize>> {
+    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for &(u, v) in edges {
+        if u >= n_nodes || v >= n_nodes {
+            continue;
+        }
+        if u == v {
+            if !ignore_self_loops {
+                neighbours[u].push(u);
+            }
+        } else {
+            neighbours[u].push(v);
+            neighbours[v].push(u);
+        }
+    }
+    neighbours.par_iter_mut().for_each(|list| {
+        list.sort_unstable();
+        list.dedup();
+    });
+    neighbours
+}
+
+/// Count elements common to two sorted deduplicated slices in `O(min(|a|, |b|) log max)`.
+#[inline]
+pub(crate) fn sorted_intersection_count(a: &[usize], b: &[usize]) -> usize {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    small
+        .iter()
+        .filter(|w| large.binary_search(w).is_ok())
+        .count()
 }
 
 #[cfg(test)]

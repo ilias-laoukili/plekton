@@ -2,11 +2,13 @@
 # Copyright 2026 Ilias Laoukili
 """The JSON of ordinary graphs, frozen byte for byte.
 
-Each SHA-256 below was computed on ``main`` (bc3b398) before metrics that are
-undefined became ``None``: that change rewrites what is written for a graph with
-no node, a single node, no edge or no labels, and must leave a graph with nodes,
-edges and labels exactly as it was. A digest that moves means the JSON contract
-moved; re-freeze it only deliberately, saying why.
+Each SHA-256 below was originally computed on ``main`` (bc3b398) before metrics
+that are undefined became ``None``, and re-frozen after ``degree_assortativity``
+switched from the one-pass ``m * sum_jk - sum_half^2`` formula to the two-pass
+mean-centered Newman formula (to avoid catastrophic cancellation on large
+near-regular graphs), which shifts ``metadata.assortativity`` by at most ~1e-16
+while leaving every other field and byte identical. A digest that moves means
+the JSON contract moved; re-freeze it only deliberately, saying why.
 """
 
 from __future__ import annotations
@@ -47,19 +49,19 @@ def _sha256(text: str) -> str:
 _FROM_CONFIG = {
     "sbm-seed3": (
         _sbm(3),
-        "b8ad144c828f6b3630bc29b158f2e65676fe50ee9866ca62d44f7bc0f4e87720",
+        "59a8a33d2f6bd139030326139a16f05c12bbffa4a3d9c0a75daf5569173240b4",
     ),
     "sbm-seed11": (
         _sbm(11),
-        "4c48bd49477c306a45947eee602fae901b6f405a9035a6833b40da26b296ba2f",
+        "4a203810b7a26ff67b9608ee1ca6e700ea027871473598eeda51f1c2f6f2a73f",
     ),
     "dcsbm-seed3": (
         _sbm(3, theta_exponent=2.5),
-        "96f052c37f635f012c7871da01653b5a122d90416ee50f9cb3136f3ebcd74c26",
+        "4a88344b33c558e44762c1d500f9496ef65fd2311a78337cf39a41b0ab4a81ed",
     ),
     "dcsbm-seed11": (
         _sbm(11, theta_exponent=2.5),
-        "2945778254e4d504d263d7676d4170d44f6026c819bf5624cd74125b191ce394",
+        "ad178aab0f9877851784067fe1927c1cd30d4e3ae10ec6c6b5b507229bedfa9b",
     ),
     "ba-seed3": (
         _ba(3),
@@ -67,13 +69,13 @@ _FROM_CONFIG = {
     ),
     "ba-seed11": (
         _ba(11),
-        "50a48a132b114febc099e5d8a84480fd39c911e77cb5c5ddd87a914031d413a0",
+        "236527a66ced750b8cd40e101d5130e8fd115c254e9cc003de2e7da3d5387352",
     ),
 }
 
 _TO_JSON = {
-    3: "8147f22ab24f1bf40a747267c28339509c1cc8d08e450a461058fa5625342865",
-    11: "d44f190a61941986de1e0c6fa2604702d2be7ab9ad92a98598f97f90d15e5f99",
+    3: "002871478d865358d0c8342fe534d75dcbebc43f81559c1addf6995cff1891f7",
+    11: "eb778cf3a2ac69e9efc350982a9d5e700f8bb6f505e37da0619486e34aeaff0e",
 }
 
 

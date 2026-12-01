@@ -11,7 +11,7 @@
 //! | Mean local CC | `(1/N) Σ_v c_v` where `c_v = triangles_v / possible_v` |
 //! | Global transitivity | `3 × triangles / open_triplets` |
 
-use hashbrown::HashSet;
+use rayon::prelude::*;
 
 /// Maximum number of nodes for which transitivity is computed.
 ///
@@ -70,28 +70,20 @@ pub fn transitivity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<f64> {
         return None;
     }
 
-    // Build adjacency list and per-node sets — sets enable O(min(deg_u, deg_v))
-    // intersection per edge during triangle counting.
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for &(source, target) in edges {
-        adjacency[source].push(target);
-        adjacency[target].push(source);
-    }
+    let adjacency = crate::sorted_neighbours(n_nodes, edges, true);
 
-    let adjacency_sets: Vec<HashSet<usize>> = adjacency
-        .iter()
-        .map(|neighbours| neighbours.iter().copied().collect())
-        .collect();
-
-    // For each canonical edge (u, v), |adj[u] ∩ adj[v]| counts shared
-    // neighbours i.e. triangles through that edge. Each triangle is counted
-    // 3× (once per edge), so divide by 3.
-    let triangle_count: usize = edges
-        .iter()
-        .map(|&(source, target)| {
-            adjacency_sets[source]
-                .intersection(&adjacency_sets[target])
-                .count()
+    // Count triangles over deduplicated simple edges (u < v): each triangle is
+    // counted 3× (once per edge), so divide by 3. Integer addition is exact and
+    // associative, so parallel summation is deterministic.
+    let triangle_count: usize = (0..n_nodes)
+        .into_par_iter()
+        .map(|u| {
+            let neighbours_u = &adjacency[u];
+            neighbours_u
+                .iter()
+                .filter(|&&v| v > u)
+                .map(|&v| crate::sorted_intersection_count(neighbours_u, &adjacency[v]))
+                .sum::<usize>()
         })
         .sum::<usize>()
         / 3;
@@ -173,5 +165,12 @@ mod tests {
             transitivity_value.is_some_and(|t| (t - 0.75).abs() < 1e-12),
             "expected 0.75, got {transitivity_value:?}",
         );
+    }
+
+    #[test]
+    fn self_loops_and_duplicate_edges_do_not_corrupt_transitivity() {
+        assert_eq!(transitivity(2, &[(0, 1), (0, 0), (1, 1)]), None);
+        let t = transitivity(3, &[(0, 1), (0, 2), (1, 2), (0, 1), (1, 0)]).unwrap_or(0.0);
+        assert!((t - 1.0).abs() < 1e-12, "got {t}");
     }
 }

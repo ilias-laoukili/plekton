@@ -15,7 +15,6 @@ readme      = "README.md"
 crate-type = ["rlib"]
 
 [dependencies]
-hashbrown = "0.15"
 rayon     = "1"
 serde     = { workspace = true }
 

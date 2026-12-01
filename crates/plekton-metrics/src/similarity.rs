@@ -4,7 +4,7 @@
 //!
 //! Each function assigns a score to every edge of an undirected graph, ranking
 //! edges by structural (or feature) importance. These scores are the input to
-//! selection strategies in the `graph-sparsify` crate.
+//! selection strategies in the `plekton-sparsify` crate.
 //!
 //! # Metrics
 //!
@@ -27,72 +27,9 @@
 //! target`, each undirected edge once) and return a `Vec<f64>` aligned with the
 //! input `edges` slice.
 
-use hashbrown::HashSet;
 use rayon::prelude::*;
 
-use crate::count_to_f64;
-
-/// Build per-node neighbour sets from a canonical edge list.
-///
-/// Duplicate edges collapse (set semantics), so neighbourhoods are those of the
-/// binary adjacency matrix. When `ignore_self_loops` is
-/// `true`, `(u, u)` edges are skipped so a node is never its own neighbour.
-fn build_neighbour_sets(
-    n_nodes: usize,
-    edges: &[(usize, usize)],
-    ignore_self_loops: bool,
-) -> Vec<HashSet<usize>> {
-    let mut neighbour_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_nodes];
-    for &(u, v) in edges {
-        if u == v {
-            if !ignore_self_loops {
-                neighbour_sets[u].insert(u);
-            }
-        } else {
-            neighbour_sets[u].insert(v);
-            neighbour_sets[v].insert(u);
-        }
-    }
-    neighbour_sets
-}
-
-/// Build per-node neighbour lists, each sorted in ascending id order without
-/// repeats.
-///
-/// The same neighbourhoods as [`build_neighbour_sets`], in an order that does not
-/// change from one run to the next, so a floating-point sum taken over them
-/// always rounds the same way.
-fn build_sorted_neighbours(
-    n_nodes: usize,
-    edges: &[(usize, usize)],
-    ignore_self_loops: bool,
-) -> Vec<Vec<usize>> {
-    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for &(u, v) in edges {
-        if u == v {
-            if !ignore_self_loops {
-                neighbours[u].push(u);
-            }
-        } else {
-            neighbours[u].push(v);
-            neighbours[v].push(u);
-        }
-    }
-    neighbours.par_iter_mut().for_each(|list| {
-        list.sort_unstable();
-        list.dedup();
-    });
-    neighbours
-}
-
-/// Count common neighbours of `u` and `v` by iterating the smaller set.
-///
-/// Cost is `O(min(deg(u), deg(v)))`.
-#[inline]
-fn intersection_size(a: &HashSet<usize>, b: &HashSet<usize>) -> usize {
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    small.iter().filter(|&&w| large.contains(&w)).count()
-}
+use crate::{count_to_f64, sorted_intersection_count, sorted_neighbours};
 
 /// Compute the Jaccard similarity of every edge.
 ///
@@ -118,17 +55,16 @@ pub fn jaccard_scores(
     edges: &[(usize, usize)],
     ignore_self_loops: bool,
 ) -> Vec<f64> {
-    let neighbour_sets = build_neighbour_sets(n_nodes, edges, ignore_self_loops);
-    let degrees: Vec<usize> = neighbour_sets.iter().map(HashSet::len).collect();
+    let neighbours = sorted_neighbours(n_nodes, edges, ignore_self_loops);
 
     edges
         .par_iter()
         .map(|&(u, v)| {
-            if ignore_self_loops && u == v {
+            if (ignore_self_loops && u == v) || u >= n_nodes || v >= n_nodes {
                 return 0.0;
             }
-            let intersection = intersection_size(&neighbour_sets[u], &neighbour_sets[v]);
-            let union = degrees[u] + degrees[v] - intersection;
+            let intersection = sorted_intersection_count(&neighbours[u], &neighbours[v]);
+            let union = neighbours[u].len() + neighbours[v].len() - intersection;
             if union == 0 {
                 0.0
             } else {
@@ -166,12 +102,16 @@ pub fn adamic_adar_scores(
     edges: &[(usize, usize)],
     ignore_self_loops: bool,
 ) -> Vec<f64> {
-    let neighbours = build_sorted_neighbours(n_nodes, edges, ignore_self_loops);
+    let neighbours = sorted_neighbours(n_nodes, edges, ignore_self_loops);
+    let inv_log_deg: Vec<f64> = neighbours
+        .iter()
+        .map(|list| 1.0 / count_to_f64(list.len()).ln_1p().max(1e-10))
+        .collect();
 
     edges
         .par_iter()
         .map(|&(u, v)| {
-            if ignore_self_loops && u == v {
+            if (ignore_self_loops && u == v) || u >= n_nodes || v >= n_nodes {
                 return 0.0;
             }
             let (a, b) = (&neighbours[u], &neighbours[v]);
@@ -181,12 +121,7 @@ pub fn adamic_adar_scores(
             small
                 .iter()
                 .filter(|w| large.binary_search(w).is_ok())
-                .map(|&w| {
-                    // `ln_1p(deg)` == `ln(deg + 1)`, computed without the
-                    // intermediate `1.0 +` rounding.
-                    let log_degree = count_to_f64(neighbours[w].len()).ln_1p().max(1e-10);
-                    1.0 / log_degree
-                })
+                .map(|&w| inv_log_deg[w])
                 .sum()
         })
         .collect()
@@ -206,16 +141,15 @@ pub fn degree_product_scores(
     edges: &[(usize, usize)],
     ignore_self_loops: bool,
 ) -> Vec<f64> {
-    let neighbour_sets = build_neighbour_sets(n_nodes, edges, ignore_self_loops);
-    let degrees: Vec<usize> = neighbour_sets.iter().map(HashSet::len).collect();
+    let neighbours = sorted_neighbours(n_nodes, edges, ignore_self_loops);
 
     edges
         .par_iter()
         .map(|&(u, v)| {
-            if ignore_self_loops && u == v {
+            if (ignore_self_loops && u == v) || u >= n_nodes || v >= n_nodes {
                 return 0.0;
             }
-            count_to_f64(degrees[u]) * count_to_f64(degrees[v])
+            count_to_f64(neighbours[u].len()) * count_to_f64(neighbours[v].len())
         })
         .collect()
 }
@@ -231,8 +165,7 @@ pub fn degree_product_scores(
 /// layout is deliberate: it maps directly onto a contiguous `NumPy`/`ndarray`
 /// buffer for zero-copy transfer across the `PyO3` boundary. Per-node L2 norms
 /// are precomputed once in `O(n_nodes · feat_dim)`; each edge then costs a
-/// single `O(feat_dim)` dot product. A zero-norm row uses a `1e-10` floor to
-/// avoid division by zero.
+/// single `O(feat_dim)` dot product. Zero-norm or non-finite rows score `0.0`.
 ///
 /// # Arguments
 /// * `edges`    – Edge list; returned scores are aligned with it.
@@ -261,19 +194,28 @@ pub fn feature_cosine_scores(
                 .map(|&x| f64::from(x) * f64::from(x))
                 .sum::<f64>()
                 .sqrt()
-                .max(1e-10)
         })
         .collect();
 
     edges
         .par_iter()
         .map(|&(u, v)| {
+            if u >= n_nodes || v >= n_nodes {
+                return 0.0;
+            }
+            let denom = norms[u] * norms[v];
+            if denom == 0.0 || !denom.is_finite() {
+                return 0.0;
+            }
             let dot: f64 = row(u)
                 .iter()
                 .zip(row(v))
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
                 .sum();
-            (dot / (norms[u] * norms[v])).max(0.0)
+            if !dot.is_finite() {
+                return 0.0;
+            }
+            (dot / denom).clamp(0.0, 1.0)
         })
         .collect()
 }
@@ -356,5 +298,18 @@ mod tests {
         assert!((s[0] - 1.0).abs() < 1e-9); // parallel
         assert!(s[1].abs() < 1e-9); // orthogonal → clamped 0
         assert!((s[2].abs()) < 1e-9);
+    }
+
+    #[test]
+    fn feature_cosine_handles_small_vectors_zeros_and_nan() {
+        // Identical tiny vectors (1e-12) must still yield cosine 1.0, not be crushed by a floor.
+        let tiny = [1e-12_f32, 0.0, 1e-12_f32, 0.0];
+        let s = feature_cosine_scores(&[(0, 1)], &tiny, 2);
+        assert!((s[0] - 1.0).abs() < 1e-9, "got {}", s[0]);
+
+        // Zero-norm and NaN rows yield 0.0 safely.
+        let weird = [0.0_f32, 0.0, 1.0, 0.0, f32::NAN, 1.0];
+        let s2 = feature_cosine_scores(&[(0, 1), (1, 2)], &weird, 2);
+        assert_eq!(s2, vec![0.0, 0.0]);
     }
 }

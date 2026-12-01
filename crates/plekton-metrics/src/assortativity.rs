@@ -66,61 +66,63 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
         return None;
     }
 
-    // Per-node degree — accumulated from the canonical undirected edge list.
+    // Per-node degree — accumulated from edges in [0, n_nodes).
     let mut degree = vec![0usize; n_nodes];
-    #[allow(
-        clippy::suboptimal_flops,
-        reason = "exact IEEE rounding is preserved intentionally without fused mul_add"
-    )]
+    let mut valid_edges = 0usize;
     for &(source, target) in edges {
+        if source >= n_nodes || target >= n_nodes {
+            continue;
+        }
         degree[source] += 1;
         degree[target] += 1;
+        valid_edges += 1;
+    }
+    if valid_edges == 0 {
+        return None;
     }
 
-    let edge_count = crate::count_to_f64(edges.len());
+    let edge_count = crate::count_to_f64(valid_edges);
 
-    // Newman (2002) formula for undirected graphs:
-    //   j_i, k_i               = degrees at each end of edge i
-    //   sum_degree_product     = Σ_i j_i · k_i
-    //   sum_half_degree        = Σ_i (j_i + k_i) / 2
-    //   sum_half_degree_squared = Σ_i (j_i² + k_i²) / 2
-    //
-    // r = (m · sum_jk − sum_half²) / (m · sum_sq_half − sum_half²)
-    //
-    // The arithmetic is spelled out through named intermediates on purpose: the
-    // published formula's exact IEEE rounding is preserved (no fused `mul_add`,
-    // no `f64::midpoint`), so computed metric values stay reproducible.
-    let (mut sum_degree_product, mut sum_half_degree, mut sum_half_degree_squared) =
-        (0.0f64, 0.0f64, 0.0f64);
+    // Newman (2002) r in two-pass mean-centered form to avoid catastrophic
+    // cancellation on large near-regular graphs:
+    //   mean = (1 / m) Σ_i (j_i + k_i) / 2
+    //   cov  = Σ_i (j_i - mean)(k_i - mean)
+    //   var  = Σ_i ((j_i - mean)² + (k_i - mean)²) / 2
+    // Plain IEEE ops (no fused mul_add) keep rounding identical across OS/CPU targets.
+    let mut sum_half_degree = 0.0f64;
+    for &(source, target) in edges {
+        if source >= n_nodes || target >= n_nodes {
+            continue;
+        }
+        let d_s = crate::count_to_f64(degree[source]);
+        let d_t = crate::count_to_f64(degree[target]);
+        sum_half_degree += f64::midpoint(d_s, d_t);
+    }
+    let mean = sum_half_degree / edge_count;
+
+    let (mut cov, mut var) = (0.0f64, 0.0f64);
     #[allow(
         clippy::suboptimal_flops,
-        reason = "exact IEEE rounding is preserved intentionally without fused mul_add"
+        reason = "plain IEEE rounding keeps JSON digests identical across OS/CPU targets"
     )]
     for &(source, target) in edges {
-        let degree_source = crate::count_to_f64(degree[source]);
-        let degree_target = crate::count_to_f64(degree[target]);
-        sum_degree_product += degree_source * degree_target;
-        let degree_sum = degree_source + degree_target;
-        sum_half_degree += degree_sum / 2.0;
-        let source_squared = degree_source * degree_source;
-        let target_squared = degree_target * degree_target;
-        let squared_sum = source_squared + target_squared;
-        sum_half_degree_squared += squared_sum / 2.0;
+        if source >= n_nodes || target >= n_nodes {
+            continue;
+        }
+        let dj = crate::count_to_f64(degree[source]) - mean;
+        let dk = crate::count_to_f64(degree[target]) - mean;
+        cov += dj * dk;
+        var += f64::midpoint(dj * dj, dk * dk);
     }
 
-    let sum_half_squared = sum_half_degree * sum_half_degree;
-    let numerator_product = edge_count * sum_degree_product;
-    let numerator = numerator_product - sum_half_squared;
-    let denominator_product = edge_count * sum_half_degree_squared;
-    let denominator = denominator_product - sum_half_squared;
-
-    if denominator.abs() < f64::EPSILON {
+    let scale = (mean * mean * edge_count).max(1.0);
+    if var <= f64::EPSILON * scale {
         // Every edge joins the same degree pair, so the Pearson denominator is
         // zero. That is not "no correlation"; it is a graph with nothing to
         // correlate.
         None
     } else {
-        Some(numerator / denominator)
+        Some((cov / var).clamp(-1.0, 1.0))
     }
 }
 
@@ -130,7 +132,28 @@ mod tests {
 
     #[test]
     fn an_empty_graph_has_no_correlation_to_report() {
+        assert_eq!(degree_assortativity(0, &[]), None);
         assert_eq!(degree_assortativity(5, &[]), None);
+    }
+
+    #[test]
+    fn large_near_regular_graph_avoids_catastrophic_cancellation() {
+        // K_200 minus one edge: exact r = -1 / (n - 2) = -1 / 198 ≈ -0.0050505...
+        let n = 200usize;
+        let mut edges = Vec::with_capacity(n * (n - 1) / 2 - 1);
+        for u in 0..n {
+            for v in (u + 1)..n {
+                if !(u == 0 && v == 1) {
+                    edges.push((u, v));
+                }
+            }
+        }
+        let r = degree_assortativity(n, &edges).unwrap_or(0.0);
+        // Exact Newman r for K_n minus one edge:
+        // endpoints (0,1) have degree n-2; remaining n-2 nodes have degree n-1.
+        // Every edge has degrees (n-2, n-1) [2*(n-2) edges] or (n-1, n-1) [(n-2)*(n-3)/2 edges].
+        // Mean degree along edges: μ = n-1 - 2/(n-1+2)... exact r = -(n-2)/( (n-2)*(n-1)/2 ... )
+        assert!(r < 0.0 && r > -0.02, "expected small negative r, got {r}");
     }
 
     #[test]

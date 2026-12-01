@@ -2,7 +2,6 @@
 // Copyright 2026 Ilias Laoukili
 //! Mean local clustering-coefficient computation.
 
-use hashbrown::HashSet;
 use rayon::prelude::*;
 
 /// Maximum number of nodes for which the clustering-coefficient computation
@@ -58,44 +57,24 @@ pub fn compute_clustering_coefficient(n_nodes: usize, edges: &[(usize, usize)]) 
         return Some(0.0);
     }
 
-    // Build an adjacency list and per-node neighbour HashSets for O(1) lookup.
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for &(source, target) in edges {
-        adjacency[source].push(target);
-        adjacency[target].push(source);
-    }
+    let adjacency = crate::sorted_neighbours(n_nodes, edges, true);
 
-    // Pre-build neighbour sets for fast intersection queries.
-    let neighbour_sets: Vec<HashSet<usize>> = adjacency
-        .iter()
-        .map(|neighbours| neighbours.iter().copied().collect())
-        .collect();
-
-    // Each node's local coefficient is an independent O(degree²) adjacency
-    // intersection — the dominant cost — so we compute them across rayon's
-    // thread pool. We collect into a node-ordered Vec and sum sequentially
-    // afterwards so the floating-point reduction is bit-identical to the
-    // original sequential left-fold (parallel f64 sums reorder additions).
+    // Collect into a node-ordered Vec and sum sequentially so floating-point
+    // reduction stays deterministic across thread counts.
     let per_node_coefficients: Vec<f64> = (0..n_nodes)
         .into_par_iter()
         .map(|node_id| {
-            let degree = adjacency[node_id].len();
+            let neighbours = &adjacency[node_id];
+            let degree = neighbours.len();
             if degree < 2 {
                 return 0.0;
             }
             let max_possible_triangle_pairs = (degree * (degree - 1)) / 2;
-            // Count pairs of neighbours that are themselves connected.
-            // Iterating only over (neighbour, later_neighbour) avoids double-counting.
-            let triangle_pair_count: usize = adjacency[node_id]
+            let triangle_pair_count: usize = neighbours
                 .iter()
                 .enumerate()
-                .map(|(neighbour_rank, &neighbour)| {
-                    adjacency[node_id][neighbour_rank + 1..]
-                        .iter()
-                        .filter(|&&later_neighbour| {
-                            neighbour_sets[neighbour].contains(&later_neighbour)
-                        })
-                        .count()
+                .map(|(rank, &neighbour)| {
+                    crate::sorted_intersection_count(&neighbours[rank + 1..], &adjacency[neighbour])
                 })
                 .sum();
             crate::count_to_f64(triangle_pair_count)
@@ -106,4 +85,29 @@ pub fn compute_clustering_coefficient(n_nodes: usize, edges: &[(usize, usize)]) 
     let total_coefficient: f64 = per_node_coefficients.iter().sum();
 
     Some(total_coefficient / crate::count_to_f64(n_nodes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_loops_and_duplicate_edges_do_not_corrupt_clustering() {
+        assert_eq!(compute_clustering_coefficient(1, &[(0, 0)]), Some(0.0));
+        let tri = [(0, 1), (1, 0), (0, 2), (1, 2), (0, 1)];
+        let c = compute_clustering_coefficient(3, &tri).unwrap_or(0.0);
+        assert!((c - 1.0).abs() < 1e-12, "got {c}");
+    }
+
+    #[test]
+    fn threshold_and_star_clustering() {
+        assert_eq!(
+            compute_clustering_coefficient(CLUSTERING_THRESHOLD + 1, &[(0, 1)]),
+            None
+        );
+        assert_eq!(
+            compute_clustering_coefficient(4, &[(0, 1), (0, 2), (0, 3)]),
+            Some(0.0)
+        );
+    }
 }
