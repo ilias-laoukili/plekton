@@ -217,3 +217,34 @@ def test_a_directed_graph_is_refused() -> None:
     arcs = plekton.Graph([[0, 1], [1, 0]], n_nodes=2, directed=True)
     with pytest.raises(ValueError, match="undirected"):
         sparsify.similarity_scores(arcs, "jaccard")
+
+
+def test_degree_aware_sampled_keep_lowest_max_dim_and_nan_backbone() -> None:
+    """Cover degree_aware, sampled determinism, keep_lowest, max_dim, and NaN backbone guard."""
+    scores = sparsify.similarity_scores(GRAPH, "jaccard")
+
+    deg_mask = sparsify.select_mask(GRAPH, scores, "degree_aware", retention_ratio=0.5)
+    assert deg_mask.dtype == np.bool_
+    assert deg_mask.shape == (GRAPH.n_edges,)
+
+    s1 = sparsify.select_mask(GRAPH, scores, "sampled", retention_ratio=0.5, seed=7)
+    s2 = sparsify.select_mask(GRAPH, scores, "sampled", retention_ratio=0.5, seed=7)
+    np.testing.assert_array_equal(s1, s2)
+
+    low_mask = sparsify.select_mask(
+        GRAPH,
+        scores,
+        "threshold",
+        retention_ratio=0.25,
+        keep_lowest=True,
+        guard="none",
+    )
+    assert bool(low_mask[_PENDANT_NODE])
+
+    er = sparsify.approx_effective_resistance(GRAPH, max_dim=8, seed=7)
+    assert er.shape == (GRAPH.n_edges,)
+    assert np.all(np.isfinite(er))
+
+    bad_scores = np.array([1.0, float("nan"), 0.5, 0.2], dtype=np.float64)
+    with pytest.raises(ValueError, match="finite"):
+        sparsify.metric_backbone_mask(GRAPH, bad_scores, distances_are_similarity=True)

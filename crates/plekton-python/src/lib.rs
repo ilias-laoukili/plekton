@@ -41,10 +41,13 @@ mod graph_sparsify_py;
 mod metrics_py;
 mod mixing_py;
 
-use edges_py::to_i64;
+use edges_py::{pairs_to_array2, read_labels, to_i64, try_to_i64};
 
-fn err(e: &SynthGraphError) -> PyErr {
-    PyValueError::new_err(e.to_string())
+fn err(e: SynthGraphError) -> PyErr {
+    match e {
+        SynthGraphError::Io(io_err) => io_err.into(),
+        other => PyValueError::new_err(other.to_string()),
+    }
 }
 
 /// `(edges [E, 2], labels [N], effective_h)`; `effective_h` is `None` without edges.
@@ -81,15 +84,8 @@ type ParsedGraph = (Array2<i64>, Array1<i64>, Option<Array2<f32>>, String);
 /// by the sampler's growth is released. The array holds exactly 16 bytes per edge,
 /// and no second edge buffer ever coexists with the first.
 fn canonical_edges_array(edges: Vec<(i64, i64)>) -> Result<Array2<i64>, SynthGraphError> {
-    let n_edges = edges.len();
-    let mut flat = edges
-        .into_iter()
-        .map(<[i64; 2]>::from)
-        .collect::<Vec<[i64; 2]>>()
-        .into_flattened();
-    flat.shrink_to_fit();
-    Array2::from_shape_vec((n_edges, 2), flat)
-        .map_err(|error| SynthGraphError::GenerationFailed(format!("edges shape error: {error}")))
+    let pairs = edges.into_iter().map(<[i64; 2]>::from).collect();
+    pairs_to_array2(pairs).map_err(SynthGraphError::GenerationFailed)
 }
 
 /// Community labels as `int64`, converted in place (`usize` and `i64` share a layout).
@@ -154,7 +150,7 @@ fn generate_sbm(
             )
             .and_then(SbmOwned::from_result)
         })
-        .map_err(|e| err(&e))?;
+        .map_err(err)?;
     Ok(owned.into_py(py))
 }
 
@@ -201,7 +197,7 @@ fn generate_sbm_from_fit<'py>(
             };
             generate_sbm_from_fit_core(n_nodes, &fit, Some(seed)).and_then(SbmOwned::from_result)
         })
-        .map_err(|e| err(&e))?;
+        .map_err(err)?;
     Ok(owned.into_py(py))
 }
 
@@ -222,7 +218,7 @@ fn generate_ba(
             generate_ba_core(n_nodes, m, initial, n_communities, Some(seed))
                 .and_then(SbmOwned::from_result)
         })
-        .map_err(|e| err(&e))?;
+        .map_err(err)?;
     Ok(owned.into_py(py))
 }
 
@@ -296,7 +292,7 @@ fn generate_csbm<'py>(
                 .map_err(|error| SynthGraphError::Feature(format!("x shape error: {error}")))?;
             Ok::<_, SynthGraphError>((edges, x, labels_array(labels), effective_h))
         })
-        .map_err(|e| err(&e))?;
+        .map_err(err)?;
 
     Ok((
         edges.into_pyarray(py),
@@ -337,22 +333,7 @@ fn graph_to_json<'py>(
         raw_edges.push((ei_view[[0, col]], ei_view[[1, col]]));
     }
 
-    let labels_usize: Option<Vec<usize>> = match labels {
-        Some(ref labels) => {
-            let labels_view = labels.as_array();
-            let mut converted: Vec<usize> = Vec::with_capacity(labels_view.len());
-            for &lbl in labels_view {
-                let Ok(community) = usize::try_from(lbl) else {
-                    return Err(PyValueError::new_err(format!(
-                        "community label {lbl} must be non-negative"
-                    )));
-                };
-                converted.push(community);
-            }
-            Some(converted)
-        }
-        None => None,
-    };
+    let labels_usize: Option<Vec<usize>> = labels.as_ref().map(read_labels).transpose()?;
 
     let x_owned: Option<(Vec<f32>, usize)> = match x {
         Some(ref arr) => {
@@ -365,11 +346,6 @@ fn graph_to_json<'py>(
                 )));
             }
             let flat: Vec<f32> = x_view.iter().copied().collect();
-            if flat.iter().any(|v| !v.is_finite()) {
-                return Err(PyValueError::new_err(
-                    "x must contain only finite values (no NaN or Inf)",
-                ));
-            }
             Some((flat, feat_dim))
         }
         None => None,
@@ -377,33 +353,30 @@ fn graph_to_json<'py>(
 
     let path_owned = path.map(str::to_owned);
     py.allow_threads(move || {
-        let mut canonical_edges: Vec<(i64, i64)> = raw_edges
-            .into_iter()
-            .filter_map(|(u, v)| {
-                if u == v {
-                    None
-                } else if u < v {
-                    Some((u, v))
-                } else {
-                    Some((v, u))
-                }
-            })
-            .collect();
-        canonical_edges.sort_unstable();
-        canonical_edges.dedup();
+        // Canonicalise in place without allocating a second edge buffer.
+        raw_edges.retain_mut(|edge| {
+            if edge.0 == edge.1 {
+                return false;
+            }
+            if edge.0 > edge.1 {
+                std::mem::swap(&mut edge.0, &mut edge.1);
+            }
+            true
+        });
+        raw_edges.sort_unstable();
+        raw_edges.dedup();
 
         let x_ref = x_owned
             .as_ref()
             .map(|(flat, feat_dim)| (flat.as_slice(), *feat_dim));
-        let graph =
-            arrays_to_graph_output(n_nodes, &canonical_edges, labels_usize.as_deref(), x_ref)?;
+        let graph = arrays_to_graph_output(n_nodes, &raw_edges, labels_usize.as_deref(), x_ref)?;
         let json = serde_json::to_string_pretty(&graph).map_err(SynthGraphError::Serialization)?;
         if let Some(out_path) = path_owned {
             fs::write(out_path, &json).map_err(SynthGraphError::Io)?;
         }
         Ok(json)
     })
-    .map_err(|e| err(&e))
+    .map_err(err)
 }
 
 // ─── JSON input ──────────────────────────────────────────────────────────────
@@ -428,6 +401,13 @@ fn json_to_graph<'py>(py: Python<'py>, json_str: &str) -> PyResult<GraphArrays<'
 fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
     let graph: GraphOutput =
         serde_json::from_str(json_str).map_err(|error| format!("JSON parse error: {error}"))?;
+    if graph.metadata.schema != plekton::GRAPH_SCHEMA_ID {
+        return Err(format!(
+            "unsupported schema '{}'; expected '{}'",
+            graph.metadata.schema,
+            plekton::GRAPH_SCHEMA_ID
+        ));
+    }
     // Labels and features are indexed by position, so a node listed out of order
     // would silently take another node's row.
     if let Some((position, node)) = graph
@@ -444,27 +424,33 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
     }
     let x = collect_node_features(&graph.nodes)
         .map_err(|error| error.to_string())?
-        .map(|(feat_dim, flat)| Array2::from_shape_vec((graph.nodes.len(), feat_dim), flat))
-        .transpose()
-        .map_err(|error| format!("x shape error: {error}"))?;
+        .map(|(feat_dim, flat)| {
+            if flat.iter().any(|v| !v.is_finite()) {
+                return Err("x contains non-finite feature values (e.g. f32 overflow)".to_owned());
+            }
+            Array2::from_shape_vec((graph.nodes.len(), feat_dim), flat)
+                .map_err(|error| format!("x shape error: {error}"))
+        })
+        .transpose()?;
     let metadata =
         serde_json::to_string(&graph.metadata).map_err(|error| format!("metadata: {error}"))?;
 
     let GraphOutput { nodes, edges, .. } = graph;
-    let labels = Array1::from(
-        nodes
-            .into_iter()
-            .map(|node| to_i64(node.community))
-            .collect::<Vec<i64>>(),
-    );
-    let n_edges = edges.len();
-    let flat = edges
+    let labels_vec = nodes
         .into_iter()
-        .map(|edge| [to_i64(edge.source), to_i64(edge.target)])
-        .collect::<Vec<[i64; 2]>>()
-        .into_flattened();
-    let edges = Array2::from_shape_vec((n_edges, 2), flat)
-        .map_err(|error| format!("edges shape error: {error}"))?;
+        .map(|node| try_to_i64(node.community, "community label"))
+        .collect::<Result<Vec<i64>, String>>()?;
+    let labels = Array1::from(labels_vec);
+    let pairs = edges
+        .into_iter()
+        .map(|edge| {
+            Ok([
+                try_to_i64(edge.source, "edge source")?,
+                try_to_i64(edge.target, "edge target")?,
+            ])
+        })
+        .collect::<Result<Vec<[i64; 2]>, String>>()?;
+    let edges = pairs_to_array2(pairs)?;
     Ok((edges, labels, x, metadata))
 }
 
@@ -474,12 +460,16 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
 #[pyo3(signature = (config_json))]
 fn generate_from_config(py: Python<'_>, config_json: &str) -> PyResult<String> {
     py.allow_threads(|| generate_from_config_native(config_json))
-        .map_err(|e| err(&e))
+        .map_err(err)
 }
 
 // ─── Module registration ─────────────────────────────────────────────────────
 
 #[pymodule]
+#[allow(
+    clippy::used_underscore_items,
+    reason = "PyO3 module name matches private Python extension _plekton"
+)]
 fn _plekton(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_sbm, m)?)?;
     m.add_function(wrap_pyfunction!(generate_sbm_from_fit, m)?)?;

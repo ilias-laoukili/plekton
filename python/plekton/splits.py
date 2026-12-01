@@ -16,6 +16,7 @@ explicit regimes with loud degeneracy checks:
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any
 
@@ -58,6 +59,30 @@ class DegenerateSplitError(RuntimeError):
         self.diagnostics = diagnostics
 
 
+def _validate_fracs(fracs: tuple[float, float, float]) -> None:
+    if (
+        len(fracs) != _N_SPLITS
+        or any(not math.isfinite(f) or f < 0.0 for f in fracs)
+        or abs(sum(fracs) - 1.0) > _FRACTION_SUM_TOL
+    ):
+        msg = f"fracs must be three non-negative fractions summing to 1.0, got {fracs!r}"
+        raise ValueError(msg)
+
+
+def _validate_tolerances(
+    size_tolerance: float,
+    prior_tolerance: float | None = None,
+) -> None:
+    if not math.isfinite(size_tolerance) or not (0.0 <= size_tolerance <= 1.0):
+        msg = f"size_tolerance must be finite and in [0.0, 1.0], got {size_tolerance!r}"
+        raise ValueError(msg)
+    if prior_tolerance is not None and (
+        not math.isfinite(prior_tolerance) or prior_tolerance < 1.0
+    ):
+        msg = f"prior_tolerance must be finite and >= 1.0, got {prior_tolerance!r}"
+        raise ValueError(msg)
+
+
 def split_diagnostics(
     masks: tuple[np.ndarray, np.ndarray, np.ndarray],
     group_keys: list[str],
@@ -70,7 +95,6 @@ def split_diagnostics(
     ``global_positive_prior``, and ``n_groups``.
     """
     n = len(group_keys)
-    keys = np.asarray(group_keys)
     counts = [int(m.sum()) for m in masks]
     priors: list[float] = []
     if labels is not None:
@@ -84,7 +108,7 @@ def split_diagnostics(
     return {
         "counts": counts,
         "realised_fracs": [c / n if n else 0.0 for c in counts],
-        "groups_per_split": [len(set(keys[m].tolist())) for m in masks],
+        "groups_per_split": [len(set(itertools.compress(group_keys, m))) for m in masks],
         "positive_priors": priors,
         "global_positive_prior": global_prior,
         "n_groups": len(set(group_keys)),
@@ -102,7 +126,7 @@ class _GroupPacker:
         seed: int,
     ) -> None:
         self.groups = groups
-        self.labels = None if labels is None else np.asarray(labels)
+        self.labels = labels
         self.rng = np.random.default_rng(seed)
         n = sum(len(v) for v in groups.values())
         self.masks = [np.zeros(n, dtype=bool) for _ in range(_N_SPLITS)]
@@ -112,6 +136,7 @@ class _GroupPacker:
         total_positives = 0 if self.labels is None else int(self.labels.sum())
         self.positive_targets = [f * total_positives for f in fracs]
         self.active = [s for s, f in enumerate(fracs) if f > 0.0]
+        self._group_split: dict[str, int] = {}
 
     def assign(self, key: str, split: int) -> None:
         """Assign every node of one group to one split, updating both budgets."""
@@ -120,6 +145,7 @@ class _GroupPacker:
         self.counts[split] += len(idx)
         if self.labels is not None:
             self.positive_counts[split] += int(self.labels[idx].sum())
+        self._group_split[key] = split
 
     def by_size_desc(self, pool: list[str]) -> list[str]:
         """Order groups largest-first, breaking equal-size ties with the seeded RNG."""
@@ -149,7 +175,7 @@ class _GroupPacker:
             donors = [
                 (
                     s,
-                    [k for k, idx in self.groups.items() if self.masks[s][idx].all()],
+                    [k for k, assigned in self._group_split.items() if assigned == s],
                 )
                 for s in self.active
                 if s != split
@@ -192,9 +218,15 @@ def _assert_group_disjoint(masks: list[np.ndarray], groups: dict[str, list[int]]
     if int((train_mask | val_mask | test_mask).sum()) != n:
         msg = "masks do not cover all nodes"
         raise SplitInvariantError(msg)
+    split_id = np.full(n, -1, dtype=np.int8)
+    split_id[train_mask] = 0
+    split_id[val_mask] = 1
+    split_id[test_mask] = 2
+    split_list = split_id.tolist()
     for k, idx in groups.items():
-        spans = int(train_mask[idx].any()) + int(val_mask[idx].any()) + int(test_mask[idx].any())
-        if spans != 1:
+        first = split_list[idx[0]]
+        if any(split_list[i] != first for i in idx[1:]):
+            spans = len({split_list[i] for i in idx})
             msg = f"group {k!r} spans {spans} splits (leakage)"
             raise SplitInvariantError(msg)
 
@@ -251,16 +283,11 @@ def grouped_split(
     Raises:
         DegenerateSplitError: when ``strict=True`` and realised sizes or
             positive-class priors fall outside tolerances.
-        ValueError: when ``fracs`` is not a 3-tuple summing to 1.0.
+        ValueError: when ``fracs``, tolerances, ``group_keys``, or ``labels`` are invalid.
 
     """
-    if (
-        len(fracs) != _N_SPLITS
-        or any(not math.isfinite(f) or f < 0.0 for f in fracs)
-        or abs(sum(fracs) - 1.0) > _FRACTION_SUM_TOL
-    ):
-        msg = f"fracs must be three non-negative fractions summing to 1.0; got {fracs}"
-        raise ValueError(msg)
+    _validate_fracs(fracs)
+    _validate_tolerances(size_tolerance, prior_tolerance)
     if not group_keys:
         msg = "group_keys must not be empty"
         raise ValueError(msg)
@@ -269,24 +296,32 @@ def grouped_split(
     for i, k in enumerate(group_keys):
         groups.setdefault(k, []).append(i)
 
+    labelled: np.ndarray | None = None
     if labels is not None:
         labelled = np.asarray(labels)
-        if len(labelled) != len(group_keys):
-            msg = f"labels has {len(labelled)} entries, group_keys has {len(group_keys)}"
+        if labelled.ndim != 1 or len(labelled) != len(group_keys):
+            msg = f"labels must be 1-D with {len(group_keys)} entries; got shape {labelled.shape}"
             raise ValueError(msg)
-        positive_keys = [k for k, idx in groups.items() if bool(labelled[idx].any())]
-        negative_keys = [k for k, idx in groups.items() if not bool(labelled[idx].any())]
+        if labelled.dtype != np.bool_ and not (
+            np.issubdtype(labelled.dtype, np.number)
+            and bool(((labelled == 0) | (labelled == 1)).all())
+        ):
+            msg = "labels must be binary (0/1 or bool)"
+            raise ValueError(msg)
+        pos_set = {group_keys[int(i)] for i in np.flatnonzero(labelled)}
+        positive_keys = [k for k in groups if k in pos_set]
+        negative_keys = [k for k in groups if k not in pos_set]
     else:
         positive_keys, negative_keys = [], list(groups)
 
-    masks = _GroupPacker(groups, fracs, labels, resolve_seed(seed)).pack(
+    masks = _GroupPacker(groups, fracs, labelled, resolve_seed(seed)).pack(
         positive_keys,
         negative_keys,
     )
     _assert_group_disjoint(masks, groups, len(group_keys))
     train_mask, val_mask, test_mask = masks
 
-    diag = split_diagnostics((train_mask, val_mask, test_mask), group_keys, labels)
+    diag = split_diagnostics((train_mask, val_mask, test_mask), group_keys, labelled)
     problems = _degeneracy_problems(diag, fracs, size_tolerance, prior_tolerance)
     if problems and strict:
         raise DegenerateSplitError(
@@ -304,19 +339,18 @@ def _validate_temporal_inputs(
     fracs: tuple[float, float, float],
     end_timestamps: np.ndarray | list[float] | None,
     embargo_seconds: float,
+    size_tolerance: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Validate fractions, embargo, and finite timestamps for ``temporal_split``."""
-    if (
-        len(fracs) != _N_SPLITS
-        or any(not math.isfinite(f) or f < 0.0 for f in fracs)
-        or abs(sum(fracs) - 1.0) > _FRACTION_SUM_TOL
-    ):
-        msg = f"fracs must be three non-negative fractions summing to 1.0, got {fracs!r}"
-        raise ValueError(msg)
+    """Validate fractions, embargo, tolerances, and finite 1-D timestamps."""
+    _validate_fracs(fracs)
+    _validate_tolerances(size_tolerance)
     if not math.isfinite(embargo_seconds) or embargo_seconds < 0.0:
         msg = f"embargo_seconds must be finite and >= 0.0, got {embargo_seconds!r}"
         raise ValueError(msg)
     starts = np.asarray(timestamps, dtype=float)
+    if starts.ndim != 1:
+        msg = f"timestamps must be 1-D, got shape {starts.shape}"
+        raise ValueError(msg)
     n = starts.size
     if n == 0:
         msg = "temporal_split needs at least one timestamp"
@@ -325,13 +359,37 @@ def _validate_temporal_inputs(
         msg = "timestamps must all be finite"
         raise ValueError(msg)
     ends = starts if end_timestamps is None else np.asarray(end_timestamps, dtype=float)
-    if ends.size != n:
-        msg = f"end_timestamps has {ends.size} entries, timestamps has {n}"
+    if ends.shape != starts.shape:
+        msg = f"end_timestamps has shape {ends.shape}, timestamps has shape {starts.shape}"
         raise ValueError(msg)
     if not np.isfinite(ends).all():
         msg = "end_timestamps must all be finite"
         raise ValueError(msg)
     return starts, ends
+
+
+def _check_temporal_strict(
+    masks: tuple[np.ndarray, np.ndarray, np.ndarray],
+    fracs: tuple[float, float, float],
+    size_tolerance: float,
+    purged: int,
+    labels: np.ndarray | None,
+) -> None:
+    n = masks[0].size
+    problems = [
+        f"split {index} realised {float(mask.sum()) / n:.3f} of a requested {want:.3f}"
+        for index, (mask, want) in enumerate(zip(masks, fracs, strict=True))
+        if want > 0.0 and float(mask.sum()) / n < want * size_tolerance
+    ]
+    if problems:
+        diag = split_diagnostics(masks, [""] * n, labels)
+        diag["purged_by_embargo"] = purged
+        raise DegenerateSplitError(
+            "temporal split is degenerate — "
+            + "; ".join(problems)
+            + ". Widen the time window, shorten `embargo_seconds`, or pass `strict=False`.",
+            diag,
+        )
 
 
 def temporal_split(
@@ -352,7 +410,13 @@ def temporal_split(
     within ``embargo_seconds`` of the boundary (``start <= boundary + embargo_seconds``)
     are dropped to prevent post-cut temporal leakage.
     """
-    starts, ends = _validate_temporal_inputs(timestamps, fracs, end_timestamps, embargo_seconds)
+    starts, ends = _validate_temporal_inputs(
+        timestamps,
+        fracs,
+        end_timestamps,
+        embargo_seconds,
+        size_tolerance,
+    )
     n = starts.size
 
     order = np.argsort(starts, kind="stable")
@@ -373,11 +437,14 @@ def temporal_split(
 
     purged = 0
     if end_timestamps is not None:
-        crosses_train = train_mask & (ends > train_end)
-        crosses_val = val_mask & (ends > val_end)
-        purged += int(crosses_train.sum() + crosses_val.sum())
-        train_mask = train_mask & ~crosses_train
-        val_mask = val_mask & ~crosses_val
+        if fracs[1] + fracs[2] > 0.0:
+            crosses_train = train_mask & (ends > train_end)
+            purged += int(crosses_train.sum())
+            train_mask = train_mask & ~crosses_train
+        if fracs[2] > 0.0:
+            crosses_val = val_mask & (ends > val_end)
+            purged += int(crosses_val.sum())
+            val_mask = val_mask & ~crosses_val
     if embargo_seconds > 0.0:
         embargo_val = val_mask & (starts <= train_end + embargo_seconds)
         embargo_test = test_mask & (starts <= val_end + embargo_seconds)
@@ -386,22 +453,13 @@ def temporal_split(
         test_mask = test_mask & ~embargo_test
 
     if strict:
-        problems = []
-        for index, (mask, want) in enumerate(
-            zip((train_mask, val_mask, test_mask), fracs, strict=True),
-        ):
-            got = float(mask.sum()) / n
-            if want > 0.0 and got < want * size_tolerance:
-                problems.append(f"split {index} realised {got:.3f} of a requested {want:.3f}")
-        if problems:
-            diag = split_diagnostics((train_mask, val_mask, test_mask), [""] * n, labels)
-            diag["purged_by_embargo"] = purged
-            raise DegenerateSplitError(
-                "temporal split is degenerate — "
-                + "; ".join(problems)
-                + ". Widen the time window, shorten `embargo_seconds`, or pass `strict=False`.",
-                diag,
-            )
+        _check_temporal_strict(
+            (train_mask, val_mask, test_mask),
+            fracs,
+            size_tolerance,
+            purged,
+            labels,
+        )
     return train_mask, val_mask, test_mask
 
 
@@ -414,22 +472,30 @@ def grouped_temporal_split(
     embargo_seconds: float = 0.0,
     labels: np.ndarray | None = None,
     strict: bool = True,
+    size_tolerance: float = 0.5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Split chronologically and refuse if any group straddles the cut."""
-    if len(group_keys) != len(np.asarray(timestamps, dtype=float)):
+    ts_arr = np.asarray(timestamps, dtype=float)
+    if ts_arr.ndim != 1:
+        msg = f"timestamps must be 1-D, got shape {ts_arr.shape}"
+        raise ValueError(msg)
+    if len(group_keys) != ts_arr.size:
         msg = "group_keys and timestamps must be the same length"
         raise ValueError(msg)
 
     train_mask, val_mask, test_mask = temporal_split(
-        timestamps,
+        ts_arr,
         fracs,
         end_timestamps=end_timestamps,
         embargo_seconds=embargo_seconds,
         labels=labels,
         strict=strict,
+        size_tolerance=size_tolerance,
     )
-    keys = np.asarray(group_keys)
-    per_split = [set(keys[m].tolist()) for m in (train_mask, val_mask, test_mask)]
+    per_split = [
+        set(itertools.compress(group_keys, m))
+        for m in (train_mask, val_mask, test_mask)
+    ]
     straddlers = sorted(
         (per_split[0] | per_split[1]) & per_split[2] | (per_split[0] & per_split[1]),
     )

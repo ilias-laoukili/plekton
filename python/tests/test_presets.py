@@ -16,6 +16,7 @@ import pytest
 _SENTINEL = -999
 
 try:
+    import plekton
     from plekton.presets import get_preset, list_presets
 
     _HAS_PLEKTON = True
@@ -72,3 +73,16 @@ def test_preset_config_json_round_trips() -> None:
     for name in list_presets():
         cfg = get_preset(name)
         assert json.loads(json.dumps(cfg)) == cfg
+
+
+@requires_plekton
+def test_every_preset_generates_a_valid_graph() -> None:
+    """Every listed preset executes through generate_from_config without error."""
+    for name in list_presets():
+        cfg = get_preset(name)
+        cfg["seed"] = 0
+        # Cap large presets so the test stays sub-second while exercising every model path.
+        if cfg["parameters"]["n_nodes"] > 200:
+            cfg["parameters"]["n_nodes"] = 100
+        doc = json.loads(plekton.generate_from_config(json.dumps(cfg)))
+        assert doc["metadata"]["n_nodes"] == cfg["parameters"]["n_nodes"]

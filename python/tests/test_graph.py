@@ -13,6 +13,7 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from pathlib import Path
 
 plekton = pytest.importorskip("plekton")
 Graph = plekton.Graph
@@ -477,3 +478,51 @@ def test_every_function_refuses_a_malformed_edge_array(caller: str, error: str) 
     edges, exc, match = _FORMAT_ERRORS[error]
     with pytest.raises(exc, match=match):
         _CALLERS[caller](edges)
+
+
+def test_uint64_overflow_and_non_bool_directed_are_rejected() -> None:
+    """uint64 values above int64::MAX and non-bool directed flags are rejected."""
+    huge = np.array([[0, 2**63]], dtype=np.uint64)
+    with pytest.raises(ValueError, match="int64"):
+        Graph(huge, n_nodes=2)
+
+    huge_labels = np.array([0, 2**63], dtype=np.uint64)
+    with pytest.raises(ValueError, match="int64"):
+        Graph(np.array([[0, 1]], dtype=np.int64), n_nodes=2, labels=huge_labels)
+
+    ei = np.array([[0, 1], [1, 0]], dtype=np.int64)
+    with pytest.raises(TypeError, match="bool"):
+        Graph.from_edge_index(ei, n_nodes=2, directed="no")  # type: ignore[arg-type]
+
+
+def test_from_json_validates_schema_feature_overflow_and_community_range(tmp_path: Path) -> None:
+    """from_json rejects wrong schema, f32-overflowing features, and i64-overflowing communities."""
+    base = json.loads(plekton.to_json(Graph(np.array([[0, 1]], dtype=np.int64), n_nodes=2)))
+
+    bad_schema = {**base, "metadata": {**base["metadata"], "schema": "plekton.other/v9"}}
+    with pytest.raises(ValueError, match="schema"):
+        Graph.from_json(json.dumps(bad_schema))
+
+    bad_feat = {
+        **base,
+        "nodes": [
+            {"id": 0, "community": 0, "features": [1e39]},
+            {"id": 1, "community": 0, "features": [1.0]},
+        ],
+    }
+    with pytest.raises(ValueError, match="finite"):
+        Graph.from_json(json.dumps(bad_feat))
+
+    bad_comm = {
+        **base,
+        "nodes": [
+            {"id": 0, "community": 2**63},
+            {"id": 1, "community": 0},
+        ],
+    }
+    with pytest.raises((OverflowError, ValueError)):
+        Graph.from_json(json.dumps(bad_comm))
+
+    missing_dir_file = tmp_path / "does-not-exist" / "graph.json"
+    with pytest.raises(OSError, match=r"I/O|No such file|not found|cannot find"):
+        plekton.to_json(Graph(np.array([[0, 1]], dtype=np.int64), n_nodes=2), path=missing_dir_file)

@@ -62,13 +62,16 @@ def _thaw(value: object) -> object:
     return value
 
 
+_INT64_MAX = int(np.iinfo(np.int64).max)
+
+
 def _check_n_nodes(n_nodes: int) -> int:
     if isinstance(n_nodes, bool):
         msg = "n_nodes must be an integer, not a bool"
         raise TypeError(msg)
     value = operator.index(n_nodes)  # refuses floats with a TypeError
-    if value < 0:
-        msg = f"n_nodes must be >= 0, got {value}"
+    if value < 0 or value > _INT64_MAX:
+        msg = f"n_nodes must be in [0, {_INT64_MAX}], got {value}"
         raise ValueError(msg)
     return value
 
@@ -77,6 +80,9 @@ def _check_integer_dtype(arr: np.ndarray, what: str) -> None:
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
         msg = f"{what} must hold integer node ids, got dtype {arr.dtype}"
         raise TypeError(msg)
+    if arr.dtype == np.uint64 and arr.size and int(arr.max()) > _INT64_MAX:
+        msg = f"{what} contains value {int(arr.max())} exceeding int64 max ({_INT64_MAX})"
+        raise ValueError(msg)
 
 
 def _check_in_range(rows: np.ndarray, n_nodes: int, what: str) -> None:
@@ -177,6 +183,9 @@ def _check_labels(labels: npt.ArrayLike | None, n_nodes: int) -> NDArray[np.int6
     if n_nodes and int(arr.min()) < 0:
         msg = "labels must be non-negative"
         raise ValueError(msg)
+    if arr.dtype == np.uint64 and n_nodes and int(arr.max()) > _INT64_MAX:
+        msg = f"labels contains value {int(arr.max())} exceeding int64 max ({_INT64_MAX})"
+        raise ValueError(msg)
     out: NDArray[np.int64] = np.ascontiguousarray(arr, dtype=np.int64)
     return out
 
@@ -259,16 +268,17 @@ def trusted_graph(
     For Rust generator output, subgraphs and unpickled graphs, whose edges are
     simple by construction. Only the cheap structural invariants are checked.
     """
+    n = _check_n_nodes(n_nodes)
     if edges.dtype != np.int64 or edges.ndim != _PAIR or edges.shape[1] != _PAIR:
         msg = f"internal: expected int64 (E, 2) edges, got {edges.dtype} {edges.shape}"
         raise RuntimeError(msg)
-    if labels is not None and labels.shape != (n_nodes,):
-        msg = f"internal: expected ({n_nodes},) labels, got {labels.shape}"
+    if labels is not None and labels.shape != (n,):
+        msg = f"internal: expected ({n},) labels, got {labels.shape}"
         raise RuntimeError(msg)
     return _fill(
         object.__new__(Graph),
         np.ascontiguousarray(edges),
-        n_nodes,
+        n,
         labels,
         x,
         directed=directed,
@@ -397,6 +407,9 @@ class Graph:
         ``u < v`` columns, so ``Graph.from_edge_index(g.edge_index, ...)`` gives
         back ``g.edges`` exactly. Directed: each column is one arc.
         """
+        if not isinstance(directed, bool):
+            msg = f"directed must be a bool, got {type(directed).__name__}"
+            raise TypeError(msg)
         n = _check_n_nodes(n_nodes)
         arr = np.asarray(edge_index)
         if arr.size == 0:
@@ -416,19 +429,24 @@ class Graph:
             i = int(loops[0])
             msg = f"edge_index column {i} is a self-loop ({src[i]}, {dst[i]})"
             raise ValueError(msg)
-        forward = columns[src < dst]
+        forward = np.ascontiguousarray(columns[src < dst])
         backward = columns[src > dst][:, ::-1]
+        sorted_dirs: list[np.ndarray] = []
         for rows, direction in ((forward, "u < v"), (backward, "u > v")):
-            repeat = _first_repeat(np.ascontiguousarray(rows))
-            if repeat is not None:
-                a, b = (int(i) for i in rows[repeat[0]])
-                msg = (
-                    f"edge {{{a}, {b}}} appears more than once in the {direction} direction; "
-                    "an undirected edge_index lists every edge exactly once in each direction"
-                )
-                raise ValueError(msg)
-        f_sorted = forward[np.lexsort((forward[:, 1], forward[:, 0]))]
-        b_sorted = backward[np.lexsort((backward[:, 1], backward[:, 0]))]
+            if rows.shape[0] >= _PAIR:
+                ordered = rows[np.lexsort((rows[:, 1], rows[:, 0]))]
+                same = np.flatnonzero((ordered[1:] == ordered[:-1]).all(axis=1))
+                if same.size:
+                    a, b = (int(i) for i in ordered[int(same[0])])
+                    msg = (
+                        f"edge {{{a}, {b}}} appears more than once in the {direction} direction; "
+                        "an undirected edge_index lists every edge exactly once in each direction"
+                    )
+                    raise ValueError(msg)
+                sorted_dirs.append(ordered)
+            else:
+                sorted_dirs.append(rows)
+        f_sorted, b_sorted = sorted_dirs
         if forward.shape != backward.shape or not np.array_equal(f_sorted, b_sorted):
             missing = _first_unmatched(f_sorted, b_sorted)
             msg = (
@@ -439,7 +457,7 @@ class Graph:
             raise ValueError(msg)
         return _fill(
             object.__new__(cls),
-            np.ascontiguousarray(forward),
+            forward,
             n,
             _check_labels(labels, n),
             _check_features(x, n),
@@ -587,10 +605,49 @@ class Graph:
 
 
 def _first_unmatched(a: np.ndarray, b: np.ndarray) -> tuple[int, int]:
-    """Return an edge present in one list of pairs but not the other."""
-    seen_a = {(int(u), int(v)) for u, v in a}
-    seen_b = {(int(u), int(v)) for u, v in b}
-    return min(seen_a ^ seen_b)
+    """Return the first edge present in one sorted unique pair array but not the other."""
+    common = min(a.shape[0], b.shape[0])
+    if common:
+        diff = np.flatnonzero((a[:common] != b[:common]).any(axis=1))
+        if diff.size:
+            idx = int(diff[0])
+            left = (int(a[idx, 0]), int(a[idx, 1]))
+            right = (int(b[idx, 0]), int(b[idx, 1]))
+            return min(left, right)
+    tail = a[common] if a.shape[0] > b.shape[0] else b[common]
+    return int(tail[0]), int(tail[1])
+
+
+def require_undirected_plain(
+    graph: Graph,
+    *,
+    target: str,
+    verb: str,
+    drop_edge_attrs: bool,
+) -> None:
+    """Refuse directed graphs and unacknowledged ``edge_attrs`` before export/conversion."""
+    if graph.directed:
+        msg = (
+            f"{target} expects an undirected plekton.Graph: a directed Graph cannot be "
+            f"{verb} without losing the direction of its arcs"
+        )
+        raise ValueError(msg)
+    if graph.edge_attrs and not drop_edge_attrs:
+        names = ", ".join(sorted(graph.edge_attrs))
+        msg = (
+            f"{target} does not carry edge attributes ({names}); pass "
+            f"drop_edge_attrs=True to {verb} without them"
+        )
+        raise ValueError(msg)
+
+
+def thaw_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a plain, picklable, JSON-serialisable copy of frozen ``Graph.metadata``."""
+    thawed = _thaw(metadata)
+    if not isinstance(thawed, dict):  # pragma: no cover - Mapping always thaws to dict
+        msg = "internal: metadata did not thaw to a dict"
+        raise TypeError(msg)
+    return thawed
 
 
 def as_graph(

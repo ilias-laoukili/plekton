@@ -20,13 +20,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-
 from plekton._graph import Graph, as_graph, node_labels
 from plekton._plekton import fit as _ext
 from plekton._seed import resolve_seed
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    import numpy as np
     import numpy.typing as npt
 
 __all__ = [
@@ -111,7 +110,7 @@ def label_propagation(
     """
     g = as_graph(graph, n_nodes, caller="fit.label_propagation")
     lbls, converged = _ext.label_propagation(g.edges, g.n_nodes, resolve_seed(seed), max_rounds)
-    return np.asarray(lbls), bool(converged)
+    return lbls, bool(converged)
 
 
 def overlapping_communities(

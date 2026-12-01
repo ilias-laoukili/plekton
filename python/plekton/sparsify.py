@@ -66,7 +66,7 @@ def similarity_scores(
             msg = "sparsify.similarity_scores: feature_cosine needs features; the graph has no x"
             raise ValueError(msg)
         feats = np.ascontiguousarray(source, dtype=np.float32)
-    return np.asarray(_ext.similarity_scores(g.edges, g.n_nodes, metric, feats))
+    return _ext.similarity_scores(g.edges, g.n_nodes, metric, feats)
 
 
 def approx_effective_resistance(
@@ -87,8 +87,12 @@ def approx_effective_resistance(
     small that the projection cannot be allocated.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.approx_effective_resistance")
-    return np.asarray(
-        _ext.approx_effective_resistance(g.edges, g.n_nodes, epsilon, resolve_seed(seed), max_dim),
+    return _ext.approx_effective_resistance(
+        g.edges,
+        g.n_nodes,
+        epsilon,
+        resolve_seed(seed),
+        max_dim,
     )
 
 
@@ -131,18 +135,16 @@ def select_mask(  # noqa: PLR0913 - the graph, the score, and the selection poli
     ``mask.sum()``. Apply the mask with ``graph.edge_subgraph(mask)``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.select_mask")
-    return np.asarray(
-        _ext.select_mask(
-            g.edges,
-            g.n_nodes,
-            _f64(scores),
-            strategy,
-            retention_ratio,
-            keep_lowest,
-            min_per_node,
-            resolve_seed(seed),
-            guard,
-        ),
+    return _ext.select_mask(
+        g.edges,
+        g.n_nodes,
+        _f64(scores),
+        strategy,
+        retention_ratio,
+        keep_lowest,
+        min_per_node,
+        resolve_seed(seed),
+        guard,
     )
 
 
@@ -164,12 +166,10 @@ def metric_backbone_mask(
     fraction is determined by graph structure, not a ratio.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.metric_backbone_mask")
-    return np.asarray(
-        _ext.metric_backbone_mask(
-            g.edges,
-            g.n_nodes,
-            _f64(distances),
-            epsilon,
-            distances_are_similarity,
-        ),
+    return _ext.metric_backbone_mask(
+        g.edges,
+        g.n_nodes,
+        _f64(distances),
+        epsilon,
+        distances_are_similarity,
     )

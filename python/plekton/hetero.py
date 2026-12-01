@@ -17,11 +17,10 @@ which is what PyG is designed to accept for a structure-only graph.
 
 from __future__ import annotations
 
-import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ._graph import Graph
-from ._graph_io import GraphInput, coerce_graph_json
+from ._graph_io import GraphInput, coerce_graph_dict
 
 if TYPE_CHECKING:  # pragma: no cover - import-time only for type checkers
     from torch_geometric.data import HeteroData
@@ -76,7 +75,7 @@ def to_hetero_data(graph: GraphInput, *, require_features: bool = False) -> Hete
         HeteroData,
     )
 
-    document: dict[str, Any] = json.loads(coerce_graph_json(graph))
+    document = coerce_graph_dict(graph)
     schema = document.get("schema")
     if schema != SCHEMA:
         msg = (
@@ -86,10 +85,10 @@ def to_hetero_data(graph: GraphInput, *, require_features: bool = False) -> Hete
         raise ValueError(msg)
 
     stance = (document.get("features") or {}).get("stance")
-    if require_features and stance != "provided":
+    if require_features:
         why = (document.get("features") or {}).get("why", "")
         msg = (
-            f"the artifact carries no node features (stance={stance!r}). {why} "
+            f"the artifact carries no loadable node features (stance={stance!r}). {why} "
             "Pass require_features=False to work with the structure alone."
         )
         raise FeaturesNotProvidedError(msg)
@@ -102,9 +101,18 @@ def to_hetero_data(graph: GraphInput, *, require_features: bool = False) -> Hete
         data[node_type].num_nodes = len(ids)
         data[node_type].ids = list(ids)
 
+    seen_triples: set[tuple[str, str, str]] = set()
     for edge in document.get("edges") or []:
         key = (edge["src_type"], edge["relation"], edge["dst_type"])
+        if key in seen_triples:
+            msg = f"duplicate edge type {key!r} in {SCHEMA}"
+            raise ValueError(msg)
+        seen_triples.add(key)
         index = edge["edge_index"]
-        data[key].edge_index = torch.tensor(index, dtype=torch.long)
+        tensor = torch.tensor(index, dtype=torch.long)
+        if tensor.ndim != 2 or tensor.shape[0] != 2:  # noqa: PLR2004
+            msg = f"edge_index for {key!r} must have shape (2, E), got {tuple(tensor.shape)}"
+            raise ValueError(msg)
+        data[key].edge_index = tensor
 
     return data

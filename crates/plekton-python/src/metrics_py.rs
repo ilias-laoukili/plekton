@@ -19,7 +19,6 @@ use plekton_metrics::{
     transitivity::transitivity as compute_transitivity,
 };
 use pyo3::{
-    exceptions::PyValueError,
     prelude::*,
     types::{PyDict, PyModule},
     Bound,
@@ -79,6 +78,10 @@ fn components<'py>(
 }
 
 #[pyfunction]
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "PyO3 #[pyfunction] wrappers cannot be const fn"
+)]
 fn density(n_nodes: usize, n_edges: usize) -> Option<f64> {
     graph_density(n_nodes, n_edges)
 }
@@ -136,11 +139,6 @@ fn degree_ks<'py>(
 ) -> PyResult<Option<f64>> {
     let pairs_a = read_edges(&edges_a, n_nodes_a)?;
     let pairs_b = read_edges(&edges_b, n_nodes_b)?;
-    if n_nodes_a == 0 || n_nodes_b == 0 {
-        return Err(PyValueError::new_err(
-            "both graphs must have at least one node to compare degree distributions",
-        ));
-    }
     Ok(py.allow_threads(|| {
         let deg_a = degree_sequence(n_nodes_a, &pairs_a);
         let deg_b = degree_sequence(n_nodes_b, &pairs_b);

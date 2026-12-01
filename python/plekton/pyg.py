@@ -19,12 +19,16 @@ Quick start
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
 from torch_geometric.data import Data
 
-from plekton._graph import Graph
-from plekton._graph_io import GraphInput, coerce_graph_json
+from plekton._graph import Graph, require_undirected_plain
+
+if TYPE_CHECKING:
+    from plekton._graph_io import GraphInput
 
 
 def to_pyg(graph: Graph | GraphInput, *, drop_edge_attrs: bool = False) -> Data:
@@ -37,22 +41,15 @@ def to_pyg(graph: Graph | GraphInput, *, drop_edge_attrs: bool = False) -> Data:
     edge in both directions, ``y`` holds the communities, ``x`` the features if any.
     """
     if isinstance(graph, Graph):
-        if graph.directed:
-            msg = (
-                "to_pyg expects an undirected plekton.Graph: a directed Graph cannot be "
-                "converted without losing the direction of its arcs"
-            )
-            raise ValueError(msg)
-        if graph.edge_attrs and not drop_edge_attrs:
-            names = ", ".join(sorted(graph.edge_attrs))
-            msg = (
-                f"to_pyg does not carry edge attributes ({names}); pass "
-                "drop_edge_attrs=True to convert without them"
-            )
-            raise ValueError(msg)
+        require_undirected_plain(
+            graph,
+            target="to_pyg",
+            verb="converted",
+            drop_edge_attrs=drop_edge_attrs,
+        )
         parsed = graph
     else:
-        parsed = Graph.from_json(coerce_graph_json(graph))
+        parsed = Graph.from_json(graph)
 
     labels = (
         np.zeros(parsed.n_nodes, dtype=np.int64)
@@ -65,7 +62,10 @@ def to_pyg(graph: Graph | GraphInput, *, drop_edge_attrs: bool = False) -> Data:
         num_nodes=parsed.n_nodes,
     )
     if parsed.x is not None:
+        # Copy when read-only so torch.from_numpy never warns or aliases immutable Graph.x.
         x_arr = np.ascontiguousarray(parsed.x, dtype=np.float32)
+        if not x_arr.flags.writeable:
+            x_arr = x_arr.copy()
         data.x = torch.from_numpy(x_arr)
     schema = parsed.metadata.get("feature_schema")
     if schema is not None:

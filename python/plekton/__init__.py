@@ -40,7 +40,7 @@ import numpy as np
 
 from plekton import fit, metrics, sparsify, splits
 from plekton._generators import generate_ba, generate_csbm, generate_sbm, generate_sbm_from_fit
-from plekton._graph import Graph
+from plekton._graph import Graph, require_undirected_plain
 from plekton._plekton import generate_from_config
 from plekton._plekton import (
     graph_to_json as _graph_to_json,
@@ -75,19 +75,12 @@ def to_json(
             "plekton.Graph(edges, n_nodes=...) or plekton.Graph.from_edge_index(...)"
         )
         raise TypeError(msg)
-    if graph.directed:
-        msg = (
-            "plekton.graph/v1 is undirected: a directed plekton.Graph cannot be written "
-            "without losing the direction of its arcs"
-        )
-        raise ValueError(msg)
-    if graph.edge_attrs and not drop_edge_attrs:
-        names = ", ".join(sorted(graph.edge_attrs))
-        msg = (
-            f"plekton.graph/v1 has no field for edge attributes ({names}); pass "
-            "drop_edge_attrs=True to write the graph without them"
-        )
-        raise ValueError(msg)
+    require_undirected_plain(
+        graph,
+        target="plekton.graph/v1",
+        verb="written",
+        drop_edge_attrs=drop_edge_attrs,
+    )
     x = None if graph.x is None else np.ascontiguousarray(graph.x, dtype=np.float32)
     out_path = None if path is None else str(path)
     # `edges.T` is a (2, E) view: the extension reads it without a copy.

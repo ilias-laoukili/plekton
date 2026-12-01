@@ -250,3 +250,23 @@ def test_grouped_split_validates_inputs_and_handles_fewer_groups_than_splits() -
     # Only 2 groups for 3 splits must not crash _rescue_empty_splits.
     tr, va, te = grouped_split(["a", "a", "b", "b"], seed=0, strict=False)
     assert int((tr | va | te).sum()) == 4
+
+
+def test_two_way_temporal_split_does_not_purge_tail_val_and_validates_inputs() -> None:
+    """With fracs[2] == 0, val is the final split and its tail intervals must not be purged."""
+    starts = np.arange(10.0)
+    ends = starts + 2.0  # every record ends after its start
+    _tr, va, te = temporal_split(starts, fracs=(0.8, 0.2, 0.0), end_timestamps=ends, strict=False)
+    assert not te.any()
+    assert int(va.sum()) == 2
+    assert va[8]
+    assert va[9]
+
+    with pytest.raises(ValueError, match="size_tolerance"):
+        temporal_split(starts, size_tolerance=float("nan"))
+    with pytest.raises(ValueError, match="prior_tolerance"):
+        grouped_split(["a", "b", "c"], prior_tolerance=float("nan"), seed=0)
+    with pytest.raises(ValueError, match="1-D"):
+        temporal_split(np.zeros((2, 3)))
+    with pytest.raises(ValueError, match="binary"):
+        grouped_split(["a", "b", "c"], labels=np.array([0, 2, 1]), seed=0)

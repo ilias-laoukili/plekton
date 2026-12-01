@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 from typing import TYPE_CHECKING
 
 import pytest
@@ -288,6 +289,10 @@ class TestToPyg:
         assert torch.equal(from_graph.edge_index, from_json.edge_index)
         assert torch.equal(from_graph.y, from_json.y)
         assert torch.equal(from_graph.x, from_json.x)
+        # Mutating Data.x must never mutate the read-only Graph.x buffer.
+        before = float(graph.x[0, 0])
+        from_graph.x[0, 0] = before + 1.0
+        assert float(graph.x[0, 0]) == before
 
 
 # ── to_networkx: the generic NetworkX dispatcher ───────────────────────────────
@@ -392,6 +397,37 @@ class TestToNetworkx:
         doc["metadata"]["feature_schema"] = "f0,f1"
         parsed = plekton.Graph.from_json(json.dumps(doc))
         assert parsed.metadata.get("feature_schema") == "f0,f1"
+
+    def test_to_networkx_thaws_nested_metadata_and_rejects_float_community(self) -> None:
+        """Nested mixing metadata is plain JSON/pickleable dicts; float communities are refused."""
+        mg = plekton.mixing_graph(
+            20,
+            attributes={"sex": ["f" if i % 2 == 0 else "m" for i in range(20)]},
+            degrees=[2] * 20,
+            mixing={"sex": {"within": 0.5}},
+            seed=1,
+        )
+        nxg = to_networkx(mg)
+        assert json.dumps(nxg.graph)
+        assert pickle.loads(pickle.dumps(nxg)).graph == nxg.graph  # noqa: S301
+
+        g_float = nx.Graph()
+        g_float.add_node(0, community=1.5)
+        with pytest.raises(TypeError, match="integer"):
+            networkx_to_json(g_float)
+
+        directed = plekton.Graph(np.array([[0, 1]], dtype=np.int64), n_nodes=2, directed=True)
+        with pytest.raises(ValueError, match="undirected"):
+            to_networkx(directed)
+
+        with_attrs = plekton.Graph(
+            np.array([[0, 1]], dtype=np.int64),
+            n_nodes=2,
+            edge_attrs={"w": np.array([1.0], dtype=np.float64)},
+        )
+        with pytest.raises(ValueError, match="drop_edge_attrs"):
+            to_networkx(with_attrs)
+        assert to_networkx(with_attrs, drop_edge_attrs=True).number_of_edges() == 1
 
 
 # ── Cross-converter consistency ────────────────────────────────────────────────

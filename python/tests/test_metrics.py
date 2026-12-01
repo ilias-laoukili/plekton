@@ -119,3 +119,11 @@ def test_degree_summary_and_ks_distance() -> None:
     assert ks > 0.5
     raw = plekton.metrics.degree_ks(star.edges, ring.edges, n_nodes_a=5, n_nodes_b=5)
     assert raw == pytest.approx(ks)
+
+
+def test_degree_ks_returns_none_on_empty_graph() -> None:
+    """An empty graph has no empirical degree distribution, so degree_ks returns None."""
+    empty = plekton.Graph(np.empty((0, 2), dtype=np.int64), n_nodes=0)
+    other = plekton.Graph([[0, 1]], n_nodes=2)
+    assert plekton.metrics.degree_ks(empty, other) is None
+    assert plekton.metrics.degree_ks(other, empty) is None

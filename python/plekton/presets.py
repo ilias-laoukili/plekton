@@ -78,8 +78,6 @@ _PRESETS: dict[str, dict[str, Any]] = {
         "parameters": {
             "n_nodes": 1000,
             "n_communities": 5,
-            "homophily": 0.5,
-            "avg_degree": 0.0,
             "m": 2,
             "m0": 2,
         },

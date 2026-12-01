@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -164,3 +165,27 @@ def test_no_node_to_average_over_gives_no_mean_degree(build: Callable[[], Any]) 
     reasons = graph.metadata["metrics_skipped"]
     assert [entry["metric"] for entry in reasons] == ["wanted_degree", "mean_degree"]
     assert all(entry["reason"].startswith("undefined here: ") for entry in reasons)
+
+
+def test_generate_mixing_graph_json_and_matrix_target() -> None:
+    """JSON wrapper and explicit matrix + strength['same'] targets round-trip cleanly."""
+    n = 40
+    spec = {
+        "nodes": n,
+        "attributes": {"group": ["a" if i < n // 2 else "b" for i in range(n)]},
+        "degrees": [4] * n,
+        "mixing": {
+            "group": {
+                "matrix": {
+                    "a": {"a": 0.4, "b": 0.1},
+                    "b": {"a": 0.1, "b": 0.4},
+                },
+            },
+        },
+        "strength": {"mean": 0.5, "spread": 0.1, "same": {"group": 1.0}},
+        "seed": 3,
+    }
+    doc = json.loads(plekton.generate_mixing_graph_json(json.dumps(spec)))
+    assert not doc["directed"]
+    assert "group" in doc["mixing"]
+    assert len(doc["edges"]) > 0

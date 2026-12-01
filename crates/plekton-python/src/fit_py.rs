@@ -31,31 +31,29 @@ fn fit_blockmodel<'py>(
     max_rounds: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let edge_pairs = read_edges(&edges, n_nodes)?;
-    let partition = match labels {
-        Some(ref arr) => {
-            let raw = read_labels(arr)?;
-            let compacted = compact(&raw);
-            Partition::Declared {
-                attribute: attribute.to_owned(),
-                labels: compacted,
-            }
-        }
-        None => {
-            py.allow_threads(|| detect_label_propagation(&edge_pairs, n_nodes, seed, max_rounds))
-        }
-    };
+    let raw_labels = labels.as_ref().map(read_labels).transpose()?;
+    let attr_owned = attribute.to_owned();
 
-    let provenance = partition.provenance();
-    let part_labels: Vec<i64> = partition.labels().iter().map(|&l| to_i64(l)).collect();
-    let converged: Option<bool> = match &partition {
-        Partition::Declared { .. } => None,
-        Partition::Detected { detection, .. } => match *detection {
-            plekton_fit::Detection::LabelPropagation { converged, .. } => Some(converged),
-        },
-    };
-
-    let fitted = py
-        .allow_threads(|| fit(&edge_pairs, n_nodes, partition))
+    let (provenance, part_labels, converged, fitted) = py
+        .allow_threads(move || {
+            let partition = raw_labels.map_or_else(
+                || detect_label_propagation(&edge_pairs, n_nodes, seed, max_rounds),
+                |raw| Partition::Declared {
+                    attribute: attr_owned,
+                    labels: compact(&raw),
+                },
+            );
+            let provenance = partition.provenance();
+            let part_labels: Vec<i64> = partition.labels().iter().map(|&l| to_i64(l)).collect();
+            let converged: Option<bool> = match &partition {
+                Partition::Declared { .. } => None,
+                Partition::Detected { detection, .. } => match *detection {
+                    plekton_fit::Detection::LabelPropagation { converged, .. } => Some(converged),
+                },
+            };
+            let fitted = fit(&edge_pairs, n_nodes, partition)?;
+            Ok::<_, plekton_fit::FitError>((provenance, part_labels, converged, fitted))
+        })
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let n_blocks = fitted.n_blocks();

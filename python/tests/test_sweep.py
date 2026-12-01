@@ -213,12 +213,18 @@ def test_two_different_base_seeds_are_refused() -> None:
 
 
 def test_count_per_config_zero_raises() -> None:
-    """``count_per_config=0`` must raise ``ValueError`` immediately."""
+    """``count_per_config=0`` raises ``ValueError`` and bool raises ``TypeError`` immediately."""
     with pytest.raises(ValueError, match="count_per_config"):
         sweep(
             base=copy.deepcopy(_BASE_CONFIG),
             sweep_params={"homophily": [0.5]},
             count_per_config=0,
+        )
+    with pytest.raises(TypeError, match="bool"):
+        sweep(
+            base=copy.deepcopy(_BASE_CONFIG),
+            sweep_params={"homophily": [0.5]},
+            count_per_config=True,
         )
 
 

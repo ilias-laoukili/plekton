@@ -188,6 +188,13 @@ fn metric_backbone_mask<'py>(
         .as_slice()
         .map_err(|_| PyValueError::new_err("distances must be C-contiguous"))?
         .to_vec();
+    if distances_are_similarity {
+        if let Some(&bad) = raw.iter().find(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "similarity score must be finite, got {bad}"
+            )));
+        }
+    }
 
     let result = py
         .allow_threads(|| {

@@ -69,3 +69,21 @@ def test_the_ids_travel_so_a_prediction_can_be_named() -> None:
     """Original entity ids are preserved on each node type."""
     data = to_hetero_data(artifact())
     assert data["user"].ids[1] == "shop:user:bob"
+
+
+def test_duplicate_edge_triple_and_malformed_edge_index_are_refused() -> None:
+    """Duplicate edge triples and non-(2, E) edge_index payloads fail loudly."""
+    base = artifact()
+    edge = {
+        "src_type": "user",
+        "relation": "bought",
+        "dst_type": "item",
+        "edge_index": [[0], [0]],
+    }
+    dup = {**base, "edges": [edge, edge]}
+    with pytest.raises(ValueError, match="duplicate"):
+        to_hetero_data(dup)
+
+    bad_shape = {**base, "edges": [{**edge, "edge_index": [[0, 1]]}]}
+    with pytest.raises(ValueError, match=r"\(2, E\)"):
+        to_hetero_data(bad_shape)

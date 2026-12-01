@@ -23,14 +23,15 @@ Quick start
 from __future__ import annotations
 
 import json
+import operator
 from typing import Any
 
 import networkx as nx
 import numpy as np
 
 from plekton._generators import HOMOPHILY_WITHOUT_EDGES
-from plekton._graph import Graph
-from plekton._graph_io import GraphInput, coerce_graph_json
+from plekton._graph import Graph, require_undirected_plain, thaw_metadata
+from plekton._graph_io import GraphInput, coerce_graph_dict
 
 # The reason the Rust JSON writer records for a graph without nodes, word for word.
 _NO_NODE_TO_AVERAGE = "undefined here: the graph has no nodes, so there is no mean to take"
@@ -43,37 +44,40 @@ def _graph_to_networkx(
     drop_edge_attrs: bool,
 ) -> nx.Graph:
     """Convert an in-memory ``plekton.Graph`` directly without a JSON round-trip."""
-    if graph.directed:
-        msg = (
-            "to_networkx expects an undirected plekton.Graph: a directed Graph cannot be "
-            "converted without losing the direction of its arcs"
-        )
-        raise ValueError(msg)
-    if graph.edge_attrs and not drop_edge_attrs:
-        names = ", ".join(sorted(graph.edge_attrs))
-        msg = (
-            f"to_networkx does not carry edge attributes ({names}); pass "
-            "drop_edge_attrs=True to convert without them"
-        )
-        raise ValueError(msg)
+    require_undirected_plain(
+        graph,
+        target="to_networkx",
+        verb="converted",
+        drop_edge_attrs=drop_edge_attrs,
+    )
 
     out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
-    out.graph.update(graph.metadata)
+    out.graph.update(thaw_metadata(graph.metadata))
 
-    labels = graph.labels
-    x = graph.x
-    for node_id in range(graph.n_nodes):
-        attrs: dict[str, Any] = {
-            "community": 0 if labels is None else int(labels[node_id]),
-        }
-        if x is not None:
-            attrs["features"] = x[node_id].tolist()
-        out.add_node(node_id, **attrs)
+    labels_list: list[int] | None = None if graph.labels is None else graph.labels.tolist()
+    x_list: list[list[float]] | None = None if graph.x is None else graph.x.tolist()
+    if x_list is not None:
+        if labels_list is None:
+            out.add_nodes_from(
+                (node_id, {"community": 0, "features": row})
+                for node_id, row in enumerate(x_list)
+            )
+        else:
+            out.add_nodes_from(
+                (node_id, {"community": lbl, "features": row})
+                for node_id, (lbl, row) in enumerate(zip(labels_list, x_list, strict=True))
+            )
+    elif labels_list is None:
+        out.add_nodes_from((node_id, {"community": 0}) for node_id in range(graph.n_nodes))
+    else:
+        out.add_nodes_from(
+            (node_id, {"community": lbl}) for node_id, lbl in enumerate(labels_list)
+        )
 
-    for src, dst in graph.edges.tolist():
-        out.add_edge(src, dst)
-        if directed:
-            out.add_edge(dst, src)
+    edge_rows = graph.edges.tolist()
+    out.add_edges_from(edge_rows)
+    if directed:
+        out.add_edges_from((dst, src) for src, dst in edge_rows)
 
     return out
 
@@ -99,7 +103,7 @@ def to_networkx(
             drop_edge_attrs=drop_edge_attrs,
         )
 
-    doc = json.loads(coerce_graph_json(graph))
+    doc = coerce_graph_dict(graph)
 
     out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
 
@@ -185,7 +189,11 @@ def _parse_community(attrs: dict[str, Any]) -> tuple[int, bool]:
     if isinstance(raw, bool):
         msg = f"networkx_to_json: community must be an integer, got {raw!r}"
         raise TypeError(msg)
-    community = int(raw)
+    try:
+        community = operator.index(raw)
+    except TypeError as exc:
+        msg = f"networkx_to_json: community must be an integer, got {type(raw).__name__} ({raw!r})"
+        raise TypeError(msg) from exc
     if community < 0:
         msg = f"networkx_to_json: community must be >= 0, got {community}"
         raise ValueError(msg)

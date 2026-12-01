@@ -13,19 +13,32 @@ Run with:  python -m pytest python/tests/test_distributions.py -v
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
-
-np = pytest.importorskip("numpy")
-torch = pytest.importorskip("torch")
-pytest.importorskip("torch_geometric")
-
 from plekton.distributions import (
     RealisticFeatureModel,
+    _derive_p_in_p_out,
     fit_from_dataset,
     generate_realistic,
 )
-from torch_geometric.data import Data
+
+if TYPE_CHECKING:
+    from torch_geometric.data import Data
+
+try:
+    import torch
+    from torch_geometric.data import Data as _PygData
+
+    _HAS_PYG = True
+except ImportError:
+    _HAS_PYG = False
+
+requires_pyg = pytest.mark.skipif(
+    not _HAS_PYG,
+    reason="torch and torch_geometric not installed",
+)
 
 # The fixture bank carries two classes.
 _N_CLASSES = 2
@@ -67,7 +80,7 @@ def _make_pyg_data(n_nodes: int = 100) -> Data:
     x = torch.from_numpy(rng.random((n_nodes, FEAT_DIM), dtype=np.float32))
     y = torch.cat([torch.zeros(60, dtype=torch.long), torch.ones(40, dtype=torch.long)])
     edge_index = torch.zeros((2, 0), dtype=torch.long)
-    return Data(x=x, y=y, edge_index=edge_index, num_nodes=n_nodes)
+    return _PygData(x=x, y=y, edge_index=edge_index, num_nodes=n_nodes)
 
 
 # ─── RealisticFeatureModel ────────────────────────────────────────────────────
@@ -111,9 +124,18 @@ def test_sample_unknown_class_wraps_modulo() -> None:
     assert result.shape == (4, FEAT_DIM)
 
 
+def test_derive_p_in_p_out_rejects_non_finite_parameters() -> None:
+    """NaN/infinite homophily or avg_degree must be refused loudly."""
+    with pytest.raises(ValueError, match="homophily"):
+        _derive_p_in_p_out(100, 2, float("nan"), 6.0)
+    with pytest.raises(ValueError, match="avg_degree"):
+        _derive_p_in_p_out(100, 2, 0.7, float("nan"))
+
+
 # ─── fit_from_dataset ────────────────────────────────────────────────────────
 
 
+@requires_pyg
 def test_fit_from_dataset_groups_by_label() -> None:
     """Class sizes in the fitted model must equal the label counts in the data."""
     data = _make_pyg_data(n_nodes=100)  # 60 label-0, 40 label-1
@@ -128,9 +150,10 @@ def test_fit_from_dataset_groups_by_label() -> None:
     )
 
 
+@requires_pyg
 def test_fit_from_dataset_missing_x_raises() -> None:
     """Fitting from a ``Data`` object without ``x`` must raise ``ValueError``."""
-    data = Data(
+    data = _PygData(
         x=None,
         y=torch.zeros(10, dtype=torch.long),
         edge_index=torch.zeros((2, 0), dtype=torch.long),
@@ -143,6 +166,7 @@ def test_fit_from_dataset_missing_x_raises() -> None:
 # ─── generate_realistic ──────────────────────────────────────────────────────
 
 
+@requires_pyg
 @requires_plekton
 def test_generate_realistic_shape_and_reproducibility() -> None:
     """Same seed must produce identical feature matrices; x.shape must be [N, feat_dim]."""

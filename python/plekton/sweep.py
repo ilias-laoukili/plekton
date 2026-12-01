@@ -47,6 +47,7 @@ import contextlib
 import copy
 import itertools
 import json
+import operator
 import os
 import tempfile
 from pathlib import Path
@@ -73,12 +74,23 @@ def _base_seed(base: dict[str, Any], base_seed: int | None) -> int | None:
     return chosen
 
 
+def _validate_count_per_config(count_per_config: int) -> int:
+    if isinstance(count_per_config, bool):
+        msg = "count_per_config must be an integer >= 1, not a bool"
+        raise TypeError(msg)
+    count = operator.index(count_per_config)
+    if count < 1:
+        msg = "count_per_config must be >= 1"
+        raise ValueError(msg)
+    return count
+
+
 def sweep(
     base: dict[str, Any],
     sweep_params: dict[str, list[Any]],
     count_per_config: int = 1,
     base_seed: int | None = None,
-    output_path: str | None = None,
+    output_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Generate graphs over a cross-product of parameter values.
 
@@ -104,9 +116,8 @@ def sweep(
         Optional path to write results to disk.
 
         - ``.jsonl`` / ``.ndjson`` — one compact JSON object per line,
-          written immediately after each graph is generated.  Safe to
-          resume after interruption (append the existing file to recover
-          partial results).
+          overwritten on start and flushed after each graph so partial results
+          survive an interruption.
         - Any other extension (e.g. ``.json``) — a pretty-printed JSON
           array written atomically when the sweep finishes.
 
@@ -141,9 +152,7 @@ def sweep(
     15
 
     """
-    if count_per_config < 1:
-        msg = "count_per_config must be >= 1"
-        raise ValueError(msg)
+    count = _validate_count_per_config(count_per_config)
     root = _base_seed(base, base_seed)
 
     keys = sorted(sweep_params.keys())
@@ -167,7 +176,7 @@ def sweep(
                 _out_path.open("w", encoding="utf-8", newline="\n"),
             )
         for combo in combos:
-            for replica in range(count_per_config):
+            for replica in range(count):
                 config = copy.deepcopy(base)
                 config.setdefault("parameters", {})
                 for k, v in zip(keys, combo, strict=True):
@@ -187,12 +196,11 @@ def sweep(
 
     # ── Write JSON array atomically (non-streaming mode) ──────────────────────
     if _out_path is not None and not _jsonl_mode:
-        payload = json.dumps(results, indent=2)
         fd, tmp_name = tempfile.mkstemp(dir=_out_path.parent, suffix=".tmp")
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(payload)
+                json.dump(results, handle, indent=2)
             tmp_path.replace(_out_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)

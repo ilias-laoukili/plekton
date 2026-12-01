@@ -16,6 +16,7 @@ Quick start
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -106,14 +107,16 @@ def fit_from_dataset(data: Data) -> RealisticFeatureModel:
 
     x_np: np.ndarray = data.x.detach().cpu().float().numpy()
     y_np: np.ndarray = data.y.detach().cpu().long().numpy()
+    if y_np.ndim == 2 and y_np.shape[1] == 1:  # noqa: PLR2004
+        y_np = y_np.squeeze(1)
+    if x_np.ndim != 2 or y_np.ndim != 1 or len(x_np) != len(y_np):  # noqa: PLR2004
+        msg = f"expected 2-D x (N, F) and 1-D y (N,), got x={x_np.shape} y={y_np.shape}"
+        raise ValueError(msg)
 
     class_ids = np.unique(y_np)
     class_features: dict[int, np.ndarray] = {}
     for cid in class_ids:
         rows = x_np[y_np == cid]
-        if len(rows) == 0:
-            msg = f"Class {cid} has zero samples after grouping."
-            raise ValueError(msg)
         class_features[int(cid)] = rows.astype(np.float32)
 
     return RealisticFeatureModel(class_features)
@@ -128,6 +131,12 @@ def _derive_p_in_p_out(
     """Derive ``(p_in, p_out)`` matching target homophily and average degree."""
     if n_nodes <= 0 or n_communities <= 0:
         msg = f"n_nodes ({n_nodes}) and n_communities ({n_communities}) must be > 0"
+        raise ValueError(msg)
+    if not math.isfinite(homophily) or not 0.0 <= homophily <= 1.0:
+        msg = f"homophily must be finite and in [0, 1], got {homophily}"
+        raise ValueError(msg)
+    if not math.isfinite(avg_degree) or avg_degree < 0.0:
+        msg = f"avg_degree must be finite and >= 0, got {avg_degree}"
         raise ValueError(msg)
     block_size = n_nodes / n_communities
     p_in = min(1.0, homophily * avg_degree / (block_size - 1.0)) if block_size > 1.0 else 0.0

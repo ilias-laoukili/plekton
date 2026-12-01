@@ -2,16 +2,30 @@
 // Copyright 2026 Ilias Laoukili
 //! Shared `NumPy` edge-array and label-array readers for `PyO3` bindings.
 
+use ndarray::Array2;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
     exceptions::{PyIndexError, PyValueError},
     PyResult,
 };
 
-/// Saturating `usize -> i64` conversion for `NumPy` integer output arrays.
+/// Saturating `usize -> i64` conversion for internal node indices bounded by RAM.
 #[must_use]
 pub fn to_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Fallible `usize -> i64` conversion for untrusted external values (e.g. JSON ids).
+pub fn try_to_i64(value: usize, what: &str) -> Result<i64, String> {
+    i64::try_from(value).map_err(|_| format!("{what} ({value}) exceeds int64 max"))
+}
+
+/// Convert a `Vec<[i64; 2]>`-compatible edge list into an owned C-contiguous `(E, 2)` array.
+pub fn pairs_to_array2(flat: Vec<[i64; 2]>) -> Result<Array2<i64>, String> {
+    let n_edges = flat.len();
+    let mut flat = flat.into_flattened();
+    flat.shrink_to_fit();
+    Array2::from_shape_vec((n_edges, 2), flat).map_err(|e| format!("edges shape error: {e}"))
 }
 
 /// Read an `[E, 2]` int64 edge array into `(usize, usize)` pairs, validating
@@ -47,21 +61,16 @@ pub fn read_edges(
 }
 
 /// Read a 1-D non-negative int64 label array into `Vec<usize>`.
-#[allow(
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation,
-    reason = "each label is checked >= 0 before casting to usize"
-)]
 pub fn read_labels(labels: &PyReadonlyArray1<'_, i64>) -> PyResult<Vec<usize>> {
     let view = labels.as_array();
     let mut out = Vec::with_capacity(view.len());
     for &lbl in view {
-        if lbl < 0 {
+        let Ok(community) = usize::try_from(lbl) else {
             return Err(PyValueError::new_err(format!(
                 "labels must be non-negative, got {lbl}"
             )));
-        }
-        out.push(lbl as usize);
+        };
+        out.push(community);
     }
     Ok(out)
 }

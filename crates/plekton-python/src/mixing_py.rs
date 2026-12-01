@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use ndarray::{Array1, Array2};
+use ndarray::Array1;
 use numpy::IntoPyArray;
 use plekton::{
     generate_mixing_graph, generate_mixing_graph_json, MixingRequest, MixingTarget, StrengthSpec,
@@ -138,17 +138,12 @@ fn mixing_graph_native<'py>(
     let (result, edges_arr, strengths_arr) = py
         .allow_threads(|| {
             let mut result = generate_mixing_graph(&request)?;
-            let edges = std::mem::take(&mut result.edges);
-            let n_edges = edges.len();
-            let mut flat = edges
+            let pairs = std::mem::take(&mut result.edges)
                 .into_iter()
                 .map(|(u, v)| [to_i64(u), to_i64(v)])
-                .collect::<Vec<[i64; 2]>>()
-                .into_flattened();
-            flat.shrink_to_fit();
-            let edges_arr = Array2::from_shape_vec((n_edges, 2), flat).map_err(|e| {
-                SynthGraphError::GenerationFailed(format!("edges shape error: {e}"))
-            })?;
+                .collect();
+            let edges_arr = crate::edges_py::pairs_to_array2(pairs)
+                .map_err(SynthGraphError::GenerationFailed)?;
             let strengths_arr = result.strengths.take().map(Array1::from);
             Ok::<_, SynthGraphError>((result, edges_arr, strengths_arr))
         })

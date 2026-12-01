@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Union
+from typing import Any, Union
 
 GraphInput = Union[str, "os.PathLike[str]", dict[str, object]]
 
@@ -25,22 +25,10 @@ def coerce_graph_json(graph: GraphInput) -> str:
     Accepted forms:
 
     * ``dict`` — a parsed ``{ metadata, nodes, edges }`` document → re-serialised.
-    * ``os.PathLike``, or a ``str`` ending in ``.json`` that exists on disk → the
-      file is read and returned verbatim.
+    * ``os.PathLike``, or a ``str`` ending in ``.json`` (case-insensitive, not
+      starting with ``{``) → opened as a file path (raising ``FileNotFoundError``
+      if absent).
     * any other ``str`` — assumed to already be JSON content and returned as-is.
-
-    Parameters
-    ----------
-    graph:
-        A JSON string, a parsed ``dict``, or a path to a ``.json`` file produced
-        by ``generate_*_json`` or ``generate_from_config``.
-
-    Returns
-    -------
-    str
-        Canonical graph JSON: ``{ metadata, nodes:[{id, community, features?}],
-        edges:[{source, target}] }``.
-
     """
     if isinstance(graph, dict):
         return json.dumps(graph)
@@ -50,10 +38,22 @@ def coerce_graph_json(graph: GraphInput) -> str:
             return fh.read()
 
     if isinstance(graph, str):
-        if graph.endswith(".json") and Path(graph).is_file():
+        stripped = graph.lstrip()
+        if not stripped.startswith(("{", "[")) and graph.lower().endswith(".json"):
             with Path(graph).open(encoding="utf-8") as fh:
                 return fh.read()
         return graph
 
     msg = f"graph must be a JSON string, a dict, or a .json path; got {type(graph).__name__}"
     raise TypeError(msg)
+
+
+def coerce_graph_dict(graph: GraphInput) -> dict[str, Any]:
+    """Return a parsed JSON dict directly when ``graph`` is already a dict."""
+    if isinstance(graph, dict):
+        return graph
+    parsed: Any = json.loads(coerce_graph_json(graph))
+    if not isinstance(parsed, dict):
+        msg = f"graph JSON must decode to an object, got {type(parsed).__name__}"
+        raise TypeError(msg)
+    return parsed
