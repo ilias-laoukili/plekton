@@ -40,8 +40,8 @@ fn compute_metrics(
     }
 
     let n_edges = edges.len();
-    let avg_degree = 2.0 * num_traits::ToPrimitive::to_f64(&n_edges).unwrap_or(0.0)
-        / num_traits::ToPrimitive::to_f64(&n_nodes).unwrap_or(0.0);
+    let avg_degree =
+        2.0 * plekton_metrics::count_to_f64(n_edges) / plekton_metrics::count_to_f64(n_nodes);
 
     let edges_usize: Vec<(usize, usize)> = edges
         .iter()
@@ -180,6 +180,7 @@ pub fn arrays_to_graph_output(
             labels.len()
         )));
     }
+    let mut seen_edges = std::collections::HashSet::with_capacity(canonical_edges.len());
     for &(src, dst) in canonical_edges {
         let Ok(u) = usize::try_from(src) else {
             return Err(SynthGraphError::InvalidParameter(format!(
@@ -194,6 +195,16 @@ pub fn arrays_to_graph_output(
         if u >= n_nodes || v >= n_nodes {
             return Err(SynthGraphError::InvalidParameter(format!(
                 "edge ({u}, {v}) out of bounds for n_nodes={n_nodes}"
+            )));
+        }
+        if u >= v {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "edge ({u}, {v}) is not canonical (expected u < v without self-loops)"
+            )));
+        }
+        if !seen_edges.insert((u, v)) {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "duplicate canonical edge ({u}, {v})"
             )));
         }
     }
@@ -211,6 +222,11 @@ pub fn arrays_to_graph_output(
                     "feature buffer length {} does not match n_nodes ({n_nodes}) * feat_dim ({feat_dim})",
                     flat.len()
                 )));
+            }
+            if flat.iter().any(|v| !v.is_finite()) {
+                return Err(SynthGraphError::Feature(
+                    "x must contain only finite values".into(),
+                ));
             }
             (0..n_nodes)
                 .map(|node_idx| NodeJson {

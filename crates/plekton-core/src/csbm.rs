@@ -136,7 +136,7 @@ fn cholesky_decompose(matrix: &[f64], dim: usize) -> Result<Vec<f64>, SynthGraph
             pivot_accum -=
                 lower[col_idx * dim + reduction_idx] * lower[col_idx * dim + reduction_idx];
         }
-        if pivot_accum <= 0.0 {
+        if !(pivot_accum > 0.0 && pivot_accum.is_finite()) {
             return Err(SynthGraphError::InvalidParameter(format!(
                 "covariance matrix is not positive definite \
                  (pivot [{col_idx},{col_idx}] = {pivot_accum:.6e} after reduction)",
@@ -149,7 +149,13 @@ fn cholesky_decompose(matrix: &[f64], dim: usize) -> Result<Vec<f64>, SynthGraph
                 entry_accum -=
                     lower[row_idx * dim + reduction_idx] * lower[col_idx * dim + reduction_idx];
             }
-            lower[row_idx * dim + col_idx] = entry_accum / lower[col_idx * dim + col_idx];
+            let entry = entry_accum / lower[col_idx * dim + col_idx];
+            if !entry.is_finite() {
+                return Err(SynthGraphError::InvalidParameter(format!(
+                    "covariance matrix Cholesky entry [{row_idx},{col_idx}] overflowed"
+                )));
+            }
+            lower[row_idx * dim + col_idx] = entry;
         }
     }
     Ok(lower)
@@ -189,18 +195,24 @@ fn push_node_features(
     feat_dim: usize,
     class_idx: usize,
     mu: f64,
-) {
+) -> Result<(), SynthGraphError> {
     let centroid_offset = class_idx * feat_dim;
-    x_flat.extend(
-        correlated_noise_buffer
-            .iter()
-            .enumerate()
-            .map(|(feat_idx, &noise_value)| {
-                // Two rounded ops (not `mul_add`) to keep the blessed IEEE result.
-                let scaled = mu * centroids[centroid_offset + feat_idx];
-                num_traits::ToPrimitive::to_f32(&(scaled + noise_value)).unwrap_or(0.0)
-            }),
-    );
+    for (feat_idx, &noise_value) in correlated_noise_buffer.iter().enumerate() {
+        // Two rounded ops (not `mul_add`) to keep the blessed IEEE result.
+        let scaled = mu * centroids[centroid_offset + feat_idx];
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "f32 features are checked finite right after the cast"
+        )]
+        let value = (scaled + noise_value) as f32;
+        if !value.is_finite() {
+            return Err(SynthGraphError::Feature(format!(
+                "generated feature at dim {feat_idx} overflowed f32 (mu={mu})"
+            )));
+        }
+        x_flat.push(value);
+    }
+    Ok(())
 }
 
 /// Generates the per-node correlated feature block (`x_flat`) for the cSBM.
@@ -233,7 +245,7 @@ fn fill_feature_rows(
     rng: &mut ChaCha8Rng,
     x_flat: &mut Vec<f32>,
     mut sample_noise: impl FnMut(&mut ChaCha8Rng) -> f64,
-) {
+) -> Result<(), SynthGraphError> {
     let mut standard_normal_buffer = vec![0.0f64; config.feat_dim];
     let mut correlated_noise_buffer = vec![0.0f64; config.feat_dim];
     for &label in labels {
@@ -254,8 +266,9 @@ fn fill_feature_rows(
             config.feat_dim,
             class_idx,
             config.mu,
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn generate_node_features(
@@ -266,22 +279,31 @@ fn generate_node_features(
 ) -> Result<Vec<f32>, SynthGraphError> {
     let feat_dim = config.feat_dim;
     // Use caller-supplied centroids or generate `N(0, 1/√feat_dim)` defaults.
-    let centroids: Vec<f64> = if let Some(supplied) = config.centroids_override {
-        supplied.to_vec()
+    let owned_centroids: Vec<f64>;
+    let centroids: &[f64] = if let Some(supplied) = config.centroids_override {
+        supplied
     } else {
-        {
-            let centroid_std =
-                (1.0_f64 / num_traits::ToPrimitive::to_f64(&feat_dim).unwrap_or(0.0)).sqrt();
-            // feat_dim ≥ 1 ⇒ centroid_std > 0, so `Normal::new` cannot return `Err`.
-            let Ok(centroid_dist) = Normal::new(0.0_f64, centroid_std) else {
-                return Err(SynthGraphError::InvalidParameter(
-                    "centroid scale must be positive".into(),
-                ));
-            };
-            (0..config.n_communities * feat_dim)
-                .map(|_| centroid_dist.sample(rng))
-                .collect()
-        }
+        let centroid_count = config.n_communities.checked_mul(feat_dim).ok_or_else(|| {
+            SynthGraphError::Feature(format!(
+                "n_communities ({}) * feat_dim ({feat_dim}) overflows usize",
+                config.n_communities
+            ))
+        })?;
+        let centroid_std = (1.0_f64 / plekton_metrics::count_to_f64(feat_dim)).sqrt();
+        let Ok(centroid_dist) = Normal::new(0.0_f64, centroid_std) else {
+            return Err(SynthGraphError::InvalidParameter(
+                "centroid scale must be positive".into(),
+            ));
+        };
+        let mut buf = Vec::new();
+        buf.try_reserve(centroid_count).map_err(|_| {
+            SynthGraphError::GenerationFailed(format!(
+                "cannot allocate {centroid_count} centroid values"
+            ))
+        })?;
+        buf.extend((0..centroid_count).map(|_| centroid_dist.sample(rng)));
+        owned_centroids = buf;
+        &owned_centroids
     };
 
     // Pre-compute Cholesky factor L once (None → Z_i ~ N(0,I) / U / Laplacian iid).
@@ -290,29 +312,36 @@ fn generate_node_features(
         None => None,
     };
 
-    let mut x_flat: Vec<f32> = Vec::with_capacity(config.n_nodes * feat_dim);
+    let x_len = config.n_nodes.checked_mul(feat_dim).ok_or_else(|| {
+        SynthGraphError::Feature(format!(
+            "n_nodes ({}) * feat_dim ({feat_dim}) overflows usize",
+            config.n_nodes
+        ))
+    })?;
+    let mut x_flat: Vec<f32> = Vec::new();
+    x_flat.try_reserve(x_len).map_err(|_| {
+        SynthGraphError::GenerationFailed(format!("cannot allocate {x_len} feature floats"))
+    })?;
     let ch = chol.as_deref();
     match *dist_enum {
         FeatDist::Gaussian => {
-            // σ = 1.0 > 0 (literal), so `Normal::new` cannot return `Err`.
             let Ok(gaussian_noise) = Normal::new(0.0_f64, 1.0_f64) else {
                 return Err(SynthGraphError::InvalidParameter(
                     "gaussian noise scale must be positive".into(),
                 ));
             };
-            fill_feature_rows(config, labels, &centroids, ch, rng, &mut x_flat, |r| {
+            fill_feature_rows(config, labels, centroids, ch, rng, &mut x_flat, |r| {
                 gaussian_noise.sample(r)
-            });
+            })?;
         }
         FeatDist::Uniform => {
             let sqrt_three = 3.0_f64.sqrt();
             let uniform_noise = Uniform::new(-sqrt_three, sqrt_three);
-            fill_feature_rows(config, labels, &centroids, ch, rng, &mut x_flat, |r| {
+            fill_feature_rows(config, labels, centroids, ch, rng, &mut x_flat, |r| {
                 uniform_noise.sample(r)
-            });
+            })?;
         }
         FeatDist::Laplacian => {
-            // Laplacian (unit variance) = scale · sign · Exp(1), scale = 1/√2.
             let laplacian_scale = 1.0_f64 / 2.0_f64.sqrt();
             let Ok(exponential) = Exp::new(1.0_f64) else {
                 return Err(SynthGraphError::InvalidParameter(
@@ -320,7 +349,7 @@ fn generate_node_features(
                 ));
             };
             let sign_uniform = Uniform::new(0.0_f64, 1.0_f64);
-            fill_feature_rows(config, labels, &centroids, ch, rng, &mut x_flat, |r| {
+            fill_feature_rows(config, labels, centroids, ch, rng, &mut x_flat, |r| {
                 let exponential_magnitude = exponential.sample(r);
                 let sign_value = if sign_uniform.sample(r) < 0.5 {
                     1.0_f64
@@ -328,7 +357,7 @@ fn generate_node_features(
                     -1.0_f64
                 };
                 laplacian_scale * exponential_magnitude * sign_value
-            });
+            })?;
         }
     }
     Ok(x_flat)
@@ -406,6 +435,11 @@ fn validate_csbm_params(config: &CsbmConfig<'_>) -> Result<FeatDist, SynthGraphE
 
     match (config.p_in_override, config.p_out_override) {
         (Some(p_in), Some(p_out)) => {
+            if config.b_matrix.is_some() {
+                return Err(SynthGraphError::InvalidParameter(
+                    "b_matrix cannot be combined with p_in_override/p_out_override".into(),
+                ));
+            }
             if !(0.0..=1.0).contains(&p_in) || !(0.0..=1.0).contains(&p_out) {
                 return Err(SynthGraphError::InvalidParameter(
                     "p_in_override and p_out_override must be in [0, 1]".into(),
@@ -517,16 +551,19 @@ fn compute_block_sizes(
                 "class_weights must sum to 1.0, got {total_weight:.6}"
             )));
         }
-        let n_float = num_traits::ToPrimitive::to_f64(&n_nodes).unwrap_or(0.0);
+        let n_float = plekton_metrics::count_to_f64(n_nodes);
         let exact: Vec<f64> = weights
             .iter()
             .map(|&weight| (weight / total_weight) * n_float)
             .collect();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "exact_size is in [0, n_nodes] since weights are positive and normalised"
+        )]
         let mut sizes: Vec<usize> = exact
             .iter()
-            .map(|&exact_size| {
-                num_traits::ToPrimitive::to_usize(&(exact_size.floor())).unwrap_or(0)
-            })
+            .map(|&exact_size| exact_size.floor() as usize)
             .collect();
         let remainder: usize = n_nodes.saturating_sub(sizes.iter().sum::<usize>());
         let mut fracs: Vec<(usize, f64)> = exact
@@ -534,7 +571,7 @@ fn compute_block_sizes(
             .enumerate()
             .map(|(frac_idx, &exact_size)| (frac_idx, exact_size - exact_size.floor()))
             .collect();
-        fracs.sort_unstable_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1));
+        fracs.sort_unstable_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1).then_with(|| lhs.0.cmp(&rhs.0)));
         for &(block_idx, _) in fracs.iter().take(remainder) {
             sizes[block_idx] += 1;
         }
@@ -571,36 +608,29 @@ fn close_triangles(
     p_triangle: f64,
     rng: &mut ChaCha8Rng,
 ) {
-    // Snapshot the pre-triangle edges in their canonical emission order, NOT
-    // by iterating `edge_set` — a `HashSet` with a per-process-randomized
-    // hasher whose iteration order varies run-to-run. Because each visited
-    // edge draws from `rng`, iterating the set would make RNG consumption
-    // (hence the whole graph) non-deterministic for the same seed. `edges`
-    // already holds exactly these pairs (`src < dst`, equal to the `(min,max)`
-    // keys in `edge_set`) in a deterministic order, so it is the correct
-    // snapshot source. (Audit F-DET1.)
-    let snapshot: Vec<(usize, usize)> = edges
-        .iter()
-        .map(|&(src, dst)| {
-            (
-                usize::try_from(src).unwrap_or(usize::MAX),
-                usize::try_from(dst).unwrap_or(usize::MAX),
-            )
-        })
-        .collect();
-    for (endpoint_a, endpoint_b) in snapshot {
+    // Iterate pre-triangle edges by index bound (`0..initial_len`) so we never
+    // clone `edges` or iterate a non-deterministic `HashSet`.
+    let initial_len = edges.len();
+    for edge_idx in 0..initial_len {
+        let (src, dst) = edges[edge_idx];
+        let endpoint_a = usize::try_from(src).unwrap_or(usize::MAX);
+        let endpoint_b = usize::try_from(dst).unwrap_or(usize::MAX);
         if rng.gen::<f64>() < p_triangle {
             let (hub, other) = if rng.gen::<bool>() {
                 (endpoint_a, endpoint_b)
             } else {
                 (endpoint_b, endpoint_a)
             };
-            let hub_neighbors: Vec<usize> =
-                adj[hub].iter().copied().filter(|&w| w != other).collect();
-            if hub_neighbors.is_empty() {
+            // `other` appears once in `adj[hub]`, so `adj[hub].len() - 1` is the exact
+            // witness count without allocating a temporary Vec.
+            let candidate_count = adj[hub].len().saturating_sub(1);
+            if candidate_count == 0 {
                 continue;
             }
-            let witness = hub_neighbors[rng.gen_range(0..hub_neighbors.len())];
+            let pick = rng.gen_range(0..candidate_count);
+            let Some(witness) = adj[hub].iter().copied().filter(|&w| w != other).nth(pick) else {
+                continue;
+            };
             let key = (other.min(witness), other.max(witness));
             if edge_set.insert(key) {
                 edges.push((
@@ -618,8 +648,7 @@ fn close_triangles(
 /// component to a random node of the main component.
 fn stitch_connectivity(
     edges: &mut Vec<(i64, i64)>,
-    adj: &mut [Vec<usize>],
-    edge_set: &mut HashSet<(usize, usize)>,
+    adj: &[Vec<usize>],
     n_nodes: usize,
     rng: &mut ChaCha8Rng,
 ) {
@@ -663,15 +692,12 @@ fn stitch_connectivity(
         }
         let bridge_src = component[0];
         let bridge_dst = main_component[rng.gen_range(0..main_component.len())];
+        // `bridge_src` and `bridge_dst` are in distinct components, so the edge cannot already exist.
         let key = (bridge_src.min(bridge_dst), bridge_src.max(bridge_dst));
-        if edge_set.insert(key) {
-            edges.push((
-                i64::try_from(key.0).unwrap_or(i64::MAX),
-                i64::try_from(key.1).unwrap_or(i64::MAX),
-            ));
-            adj[bridge_src].push(bridge_dst);
-            adj[bridge_dst].push(bridge_src);
-        }
+        edges.push((
+            i64::try_from(key.0).unwrap_or(i64::MAX),
+            i64::try_from(key.1).unwrap_or(i64::MAX),
+        ));
         main_component.extend_from_slice(&component);
     }
 }
@@ -699,57 +725,13 @@ fn sample_csbm_edges(
         block_nodes[community].push(node_idx);
     }
 
-    let (p_in, p_out) =
-        if let (Some(p_in), Some(p_out)) = (config.p_in_override, config.p_out_override) {
-            (p_in, p_out)
-        } else {
-            // Generalised formula supporting unequal block sizes.
-            // p_in  = homophily·avg_degree·n / Σ_k s_k(s_k−1)
-            // p_out = (1−homophily)·avg_degree·n / (n² − Σ_k s_k²)
-            let sum_sk_sk1: f64 = block_sizes
-                .iter()
-                .map(|&block_size| {
-                    num_traits::ToPrimitive::to_f64(&(block_size)).unwrap_or(0.0)
-                        * (num_traits::ToPrimitive::to_f64(&(block_size)).unwrap_or(0.0) - 1.0)
-                })
-                .sum();
-            let sum_sk2: f64 = block_sizes
-                .iter()
-                .map(|&block_size| {
-                    num_traits::ToPrimitive::to_f64(&(block_size)).unwrap_or(0.0)
-                        * num_traits::ToPrimitive::to_f64(&(block_size)).unwrap_or(0.0)
-                })
-                .sum();
-            let n_float = num_traits::ToPrimitive::to_f64(&(n_nodes)).unwrap_or(0.0);
-            // Split into two rounded ops (not `mul_add`) to preserve the exact IEEE
-            // result the determinism goldens were blessed against.
-            let n_squared = n_float * n_float;
-            let cross_pairs = n_squared - sum_sk2; // = 2 · Σ_{a<b} s_a·s_b
-            let p_in = if sum_sk_sk1 > 0.0 {
-                (config.homophily * config.avg_degree * n_float / sum_sk_sk1).min(1.0)
-            } else {
-                0.0
-            };
-            let p_out = if cross_pairs > 0.0 {
-                ((1.0 - config.homophily) * config.avg_degree * n_float / cross_pairs).min(1.0)
-            } else {
-                0.0
-            };
-            (p_in, p_out)
-        };
-
-    let edge_probs: Vec<f64> = config.b_matrix.map_or_else(
-        || {
-            let mut ep = vec![0.0f64; n_communities * n_communities];
-            for row in 0..n_communities {
-                for col in 0..n_communities {
-                    ep[row * n_communities + col] = if row == col { p_in } else { p_out };
-                }
-            }
-            ep
-        },
-        <[f64]>::to_vec,
-    );
+    let (p_in, p_out) = if let (Some(p_in), Some(p_out)) =
+        (config.p_in_override, config.p_out_override)
+    {
+        (p_in, p_out)
+    } else {
+        crate::sampling::block_edge_probs(block_sizes, n_nodes, config.homophily, config.avg_degree)
+    };
 
     let correction = config
         .theta_exponent
@@ -768,20 +750,35 @@ fn sample_csbm_edges(
         &theta,
         &block_max_theta,
         use_dc,
-        |block_a, block_b| edge_probs[block_a * n_communities + block_b],
+        |block_a, block_b| {
+            config.b_matrix.map_or_else(
+                || if block_a == block_b { p_in } else { p_out },
+                |bm| bm[block_a * n_communities + block_b],
+            )
+        },
         rng,
         &mut edges,
     );
 
-    // adjacency list (needed for triangle closing / connectivity stitching)
+    // adjacency list (needed for triangle closing / connectivity stitching);
+    // `edge_set` is only needed when `p_triangle > 0.0` checks candidate edges.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); if need_adj { n_nodes } else { 0 }];
-    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    let mut edge_set: HashSet<(usize, usize)> = if config.p_triangle > 0.0 {
+        HashSet::with_capacity(edges.len())
+    } else {
+        HashSet::new()
+    };
     if need_adj {
         for &(src, dst) in &edges {
             let src_idx = usize::try_from(src).unwrap_or(usize::MAX);
             let dst_idx = usize::try_from(dst).unwrap_or(usize::MAX);
-            let key = (src_idx.min(dst_idx), src_idx.max(dst_idx));
-            if edge_set.insert(key) {
+            if config.p_triangle > 0.0 {
+                let key = (src_idx.min(dst_idx), src_idx.max(dst_idx));
+                if edge_set.insert(key) {
+                    adj[src_idx].push(dst_idx);
+                    adj[dst_idx].push(src_idx);
+                }
+            } else {
                 adj[src_idx].push(dst_idx);
                 adj[dst_idx].push(src_idx);
             }
@@ -795,7 +792,7 @@ fn sample_csbm_edges(
 
     // connectivity stitching
     if config.ensure_connected && n_nodes > 0 {
-        stitch_connectivity(&mut edges, &mut adj, &mut edge_set, n_nodes, rng);
+        stitch_connectivity(&mut edges, &adj, n_nodes, rng);
     }
     Ok((edges, labels))
 }

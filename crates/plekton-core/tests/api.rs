@@ -831,3 +831,124 @@ fn mixing_zero_mean_degree_produces_no_edges() -> Result<(), Box<dyn std::error:
     assert_eq!(g.edges, [] as [(usize, usize); 0]);
     Ok(())
 }
+
+#[test]
+fn csbm_cholesky_valid_non_pd_and_overflow_guards() -> Result<(), Box<dyn std::error::Error>> {
+    // Valid 2x2 positive-definite covariance succeeds and yields finite features.
+    let pd = [1.0, 0.5, 0.5, 1.0];
+    let ok = generate_csbm(&CsbmConfig {
+        n_nodes: 20,
+        n_communities: 2,
+        feat_dim: 2,
+        covariance: Some(&pd),
+        seed: Some(7),
+        ..CsbmConfig::default()
+    })?;
+    assert!(ok.x_flat.iter().all(|v| v.is_finite()));
+
+    // Overflowing Cholesky pivot (previously bypassed <= 0.0 as NaN) is refused.
+    let bad_cov = [1e-300, 0.0, 1e200, 0.0, 1.0, 0.0, 1e200, 0.0, 1.0];
+    assert!(generate_csbm(&CsbmConfig {
+        n_nodes: 4,
+        n_communities: 2,
+        feat_dim: 3,
+        covariance: Some(&bad_cov),
+        seed: Some(1),
+        ..CsbmConfig::default()
+    })
+    .is_err());
+
+    // Feature f32 overflow is refused rather than silently zeroed.
+    let centroids = [10.0, 10.0];
+    assert!(generate_csbm(&CsbmConfig {
+        n_nodes: 4,
+        n_communities: 2,
+        feat_dim: 1,
+        mu: 1e38,
+        centroids_override: Some(&centroids),
+        seed: Some(1),
+        ..CsbmConfig::default()
+    })
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn dc_sbm_supplied_theta_handles_extreme_scales() -> Result<(), Box<dyn std::error::Error>> {
+    let huge = [f64::MAX, f64::MAX, 1.0, 1.0];
+    let g = plekton::generate_sbm_from_fit(
+        4,
+        &plekton::SbmFit {
+            assignment: plekton::BlockAssignment::Sizes(&[2, 2]),
+            connection: plekton::BlockConnection::Uniform {
+                p_in: 1.0,
+                p_out: 0.0,
+            },
+            degree_correction: plekton::DegreeCorrection::Supplied(&huge),
+        },
+        Some(1),
+    )?;
+    // Both blocks have p_in = 1.0 and equal positive weights, so both intra-block edges exist.
+    assert_eq!(g.canonical_edges, vec![(0, 1), (2, 3)]);
+    Ok(())
+}
+
+#[test]
+fn mixing_rejects_nan_strength_and_unmatched_directed_matrix() {
+    use std::collections::BTreeMap;
+
+    let mut attrs = BTreeMap::new();
+    attrs.insert("a".to_owned(), vec!["x".to_owned(); 10]);
+    let mut same = BTreeMap::new();
+    same.insert("a".to_owned(), f64::NAN);
+    let req = plekton::MixingRequest {
+        nodes: 10,
+        mean_degree: Some(2.0),
+        attributes: attrs.clone(),
+        strength: Some(plekton::StrengthSpec {
+            mean: 0.5,
+            spread: 0.0,
+            same,
+        }),
+        seed: Some(1),
+        ..plekton::MixingRequest::default()
+    };
+    assert!(plekton::generate_mixing_graph(&req).is_err());
+
+    let mut row = BTreeMap::new();
+    row.insert("other".to_owned(), 1.0);
+    let mut mat = BTreeMap::new();
+    mat.insert("unknown".to_owned(), row);
+    let mut mixing = BTreeMap::new();
+    mixing.insert(
+        "a".to_owned(),
+        plekton::MixingTarget {
+            within: None,
+            matrix: Some(mat),
+        },
+    );
+    let req2 = plekton::MixingRequest {
+        nodes: 10,
+        directed: true,
+        mean_degree: Some(2.0),
+        attributes: attrs,
+        mixing,
+        seed: Some(1),
+        ..plekton::MixingRequest::default()
+    };
+    assert!(plekton::generate_mixing_graph(&req2).is_err());
+}
+
+#[test]
+fn arrays_to_graph_output_refuses_non_canonical_edges_and_nan_features() {
+    assert!(plekton::arrays_to_graph_output(2, &[(0, 0)], Some(&[0, 1]), None).is_err());
+    assert!(plekton::arrays_to_graph_output(2, &[(1, 0)], Some(&[0, 1]), None).is_err());
+    assert!(plekton::arrays_to_graph_output(2, &[(0, 1), (0, 1)], Some(&[0, 1]), None).is_err());
+    assert!(plekton::arrays_to_graph_output(
+        2,
+        &[(0, 1)],
+        Some(&[0, 1]),
+        Some((&[f32::NAN, 1.0], 1))
+    )
+    .is_err());
+}

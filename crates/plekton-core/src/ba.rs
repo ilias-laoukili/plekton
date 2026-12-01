@@ -63,7 +63,26 @@ pub fn generate_ba_core(
 
     let mut rng = seeded_rng(seed);
 
+    let (first_grown_node, seed_degree, seed_edges) = if m0 == 1 {
+        (2, 1, 1usize)
+    } else {
+        let clique = m0
+            .checked_mul(m0 - 1)
+            .ok_or_else(|| SynthGraphError::GenerationFailed("BA seed clique overflows".into()))?;
+        (m0, m0 - 1, clique / 2)
+    };
+    let total_edges = (n_nodes - first_grown_node)
+        .checked_mul(m)
+        .and_then(|g| seed_edges.checked_add(g))
+        .ok_or_else(|| SynthGraphError::GenerationFailed("BA edge count overflows".into()))?;
+    let total_stubs = total_edges
+        .checked_mul(2)
+        .ok_or_else(|| SynthGraphError::GenerationFailed("BA stub count overflows".into()))?;
+
     let mut edges: Vec<(i64, i64)> = Vec::new();
+    edges.try_reserve(total_edges).map_err(|_| {
+        SynthGraphError::GenerationFailed(format!("cannot allocate {total_edges} BA edges"))
+    })?;
 
     // Seed clique on the first `m0` nodes — every pair is connected.
     for seed_node in 0..m0 {
@@ -74,54 +93,42 @@ pub fn generate_ba_core(
             ));
         }
     }
-
-    // A one-node seed (m0 = 1, hence m = 1) is a clique without an edge, so it
-    // contributes no stub and node 0 could never be drawn: it would stay
-    // isolated. Node 1 has exactly one possible neighbour, so attach it to node 0
-    // without an RNG draw and grow preferentially from node 2. (`m0 < n_nodes`
-    // guarantees node 1 exists.) Every m0 ≥ 2 path is untouched.
-    let (first_grown_node, seed_degree) = if m0 == 1 {
+    if m0 == 1 {
         edges.push((0, 1));
-        (2, 1)
-    } else {
-        (m0, m0 - 1)
-    };
+    }
 
     // Preferential-attachment "stubs" — each node appears `deg(node)` times.
-    // Sampling a stub uniformly at random reproduces `P(node) ∝ deg(node)`.
     // The pool is never empty from here on: the seed has at least one edge.
-    let mut stubs: Vec<usize> = (0..first_grown_node)
-        .flat_map(|seed_node| std::iter::repeat_n(seed_node, seed_degree))
-        .collect();
+    let mut stubs: Vec<usize> = Vec::new();
+    stubs.try_reserve(total_stubs).map_err(|_| {
+        SynthGraphError::GenerationFailed(format!("cannot allocate {total_stubs} BA stubs"))
+    })?;
+    for seed_node in 0..first_grown_node {
+        stubs.extend(std::iter::repeat_n(seed_node, seed_degree));
+    }
+
+    let mut chosen_neighbours: Vec<usize> = Vec::with_capacity(m);
+    let mut chosen_neighbour_set: HashSet<usize> = HashSet::with_capacity(m);
+    let max_attempts = (m * 20).max(100);
 
     // Grow the graph one node at a time.
     for new_node in first_grown_node..n_nodes {
-        let mut chosen_neighbours: Vec<usize> = Vec::with_capacity(m);
-        let mut chosen_neighbour_set: HashSet<usize> = HashSet::with_capacity(m);
-        // `m × 20` retries before giving up; matches `m=1` saturation budget
-        // when the stub pool is small.
-        let max_attempts = (m * 20).max(100);
+        chosen_neighbours.clear();
+        chosen_neighbour_set.clear();
         let mut attempts = 0usize;
         while chosen_neighbours.len() < m && attempts < max_attempts {
             attempts += 1;
-            if stubs.is_empty() {
-                break;
-            }
             let candidate_node = stubs[rng.gen_range(0..stubs.len())];
-            if candidate_node != new_node && chosen_neighbour_set.insert(candidate_node) {
+            if chosen_neighbour_set.insert(candidate_node) {
                 chosen_neighbours.push(candidate_node);
             }
         }
 
         for &existing_node in &chosen_neighbours {
-            let (canonical_src, canonical_dst) = if existing_node < new_node {
-                (existing_node, new_node)
-            } else {
-                (new_node, existing_node)
-            };
+            // `stubs` only holds nodes `< new_node`, so `(existing_node, new_node)` is canonical.
             edges.push((
-                i64::try_from(canonical_src).unwrap_or(i64::MAX),
-                i64::try_from(canonical_dst).unwrap_or(i64::MAX),
+                i64::try_from(existing_node).unwrap_or(i64::MAX),
+                i64::try_from(new_node).unwrap_or(i64::MAX),
             ));
             stubs.push(existing_node);
             stubs.push(new_node);

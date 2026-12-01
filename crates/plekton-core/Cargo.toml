@@ -23,13 +23,8 @@ readme = "README.md"
 [lib]
 name = "plekton"
 
-[[bin]]
-name = "sbm_bench"
-path = "src/bin/sbm_bench.rs"
-
 [dependencies]
 plekton-metrics = { path = "../plekton-metrics", version = "0.1.0" }
-num-traits       = "0.2"
 rand             = "0.8"
 rand_chacha      = "0.3"
 rand_distr       = "0.4"

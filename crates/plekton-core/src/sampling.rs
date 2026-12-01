@@ -83,7 +83,7 @@ fn sample_intra_block(
         use_dc,
     } = *sampling;
     let block_size = nodes.len();
-    if block_size < 2 || p_max <= 0.0 {
+    if block_size < 2 || !(p_max > 0.0 && p_max.is_finite()) {
         return;
     }
     let total = (block_size as u64) * (block_size as u64 - 1) / 2;
@@ -151,7 +151,7 @@ fn sample_inter_block(
     let count_a = nodes_a.len() as u64;
     let count_b = nodes_b.len() as u64;
     let total = count_a * count_b;
-    if total == 0 || p_max <= 0.0 {
+    if total == 0 || !(p_max > 0.0 && p_max.is_finite()) {
         return;
     }
     let p_proposal = p_max.min(1.0);
@@ -357,15 +357,34 @@ pub fn compute_dc_theta(
     let block_mean: Vec<f64> = (0..n_communities)
         .map(|community_idx| {
             block_sum[community_idx]
-                / num_traits::ToPrimitive::to_f64(&(block_nodes[community_idx].len()))
-                    .unwrap_or(0.0)
+                / plekton_metrics::count_to_f64(block_nodes[community_idx].len())
         })
         .collect();
-    let theta: Vec<f64> = raw
-        .iter()
-        .enumerate()
-        .map(|(node_idx, &raw_theta)| raw_theta / block_mean[labels[node_idx]])
-        .collect();
+    // Handle extreme supplied scales where block_sum overflowed to +inf or
+    // block_mean underflowed to 0.0 by rescaling that block by its max weight
+    // first. Normal blocks take the exact original division so goldens stay bit-identical.
+    let mut theta = vec![0.0f64; n_nodes];
+    for (community_idx, community_nodes) in block_nodes.iter().enumerate() {
+        let mean = block_mean[community_idx];
+        if mean > 0.0 && mean.is_finite() {
+            for &node_idx in community_nodes {
+                theta[node_idx] = raw[node_idx] / mean;
+            }
+        } else {
+            let max_w = community_nodes
+                .iter()
+                .map(|&node_idx| raw[node_idx])
+                .fold(0.0f64, f64::max);
+            let scaled_sum: f64 = community_nodes
+                .iter()
+                .map(|&node_idx| raw[node_idx] / max_w)
+                .sum();
+            let scaled_mean = scaled_sum / plekton_metrics::count_to_f64(community_nodes.len());
+            for &node_idx in community_nodes {
+                theta[node_idx] = (raw[node_idx] / max_w) / scaled_mean;
+            }
+        }
+    }
     let block_max_theta: Vec<f64> = (0..n_communities)
         .map(|community_idx| {
             block_nodes[community_idx]
@@ -375,6 +394,51 @@ pub fn compute_dc_theta(
         })
         .collect();
     Ok((theta, block_max_theta))
+}
+
+/// Derives `(p_in, p_out)` matching target `homophily` and `avg_degree` over
+/// arbitrary block sizes.
+///
+/// Uses two separate floating-point operations for `n_float * n_float - sum_sk2`
+/// (no fused `mul_add`) so determinism goldens stay bit-identical.
+#[allow(
+    clippy::suboptimal_flops,
+    reason = "preserves exact two-op IEEE rounding for determinism goldens"
+)]
+pub fn block_edge_probs(
+    block_sizes: &[usize],
+    n_nodes: usize,
+    homophily: f64,
+    avg_degree: f64,
+) -> (f64, f64) {
+    let sum_sk_sk1: f64 = block_sizes
+        .iter()
+        .map(|&block_size| {
+            let sf = plekton_metrics::count_to_f64(block_size);
+            sf * (sf - 1.0)
+        })
+        .sum();
+    let sum_sk2: f64 = block_sizes
+        .iter()
+        .map(|&block_size| {
+            let sf = plekton_metrics::count_to_f64(block_size);
+            sf * sf
+        })
+        .sum();
+    let n_float = plekton_metrics::count_to_f64(n_nodes);
+    let n_squared = n_float * n_float;
+    let cross_pairs = n_squared - sum_sk2;
+    let p_in = if sum_sk_sk1 > 0.0 {
+        (homophily * avg_degree * n_float / sum_sk_sk1).min(1.0)
+    } else {
+        0.0
+    };
+    let p_out = if cross_pairs > 0.0 {
+        ((1.0 - homophily) * avg_degree * n_float / cross_pairs).min(1.0)
+    } else {
+        0.0
+    };
+    (p_in, p_out)
 }
 
 /// Exact IEEE-754 binary exponent `⌊log2(weight)⌋` for a positive finite weight.
@@ -439,7 +503,7 @@ pub fn sample_all_blocks(
         for block_a in 0..n_communities {
             for block_b in block_a..n_communities {
                 let p_base = p_base_for(block_a, block_b);
-                if p_base <= 0.0 {
+                if !(p_base > 0.0 && p_base.is_finite()) {
                     continue;
                 }
                 let sampling = DcSbmSampling {

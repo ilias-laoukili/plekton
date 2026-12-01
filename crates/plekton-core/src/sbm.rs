@@ -263,15 +263,14 @@ pub fn generate_sbm_from_fit(
     let expected_edges = {
         let mut expected_accum: f64 = 0.0;
         for community_a in 0..n_communities {
-            let block_size_a =
-                num_traits::ToPrimitive::to_f64(&(block_nodes[community_a].len())).unwrap_or(0.0);
+            let block_size_a = plekton_metrics::count_to_f64(block_nodes[community_a].len());
             expected_accum = (block_size_a * (block_size_a - 1.0) / 2.0).mul_add(
                 fit.connection
                     .probability(n_communities, community_a, community_a),
                 expected_accum,
             );
             for (offset, block_b) in block_nodes[(community_a + 1)..].iter().enumerate() {
-                let block_size_b = num_traits::ToPrimitive::to_f64(&(block_b.len())).unwrap_or(0.0);
+                let block_size_b = plekton_metrics::count_to_f64(block_b.len());
                 expected_accum = (block_size_a * block_size_b).mul_add(
                     fit.connection.probability(
                         n_communities,
@@ -282,9 +281,29 @@ pub fn generate_sbm_from_fit(
                 );
             }
         }
-        num_traits::ToPrimitive::to_usize(&(expected_accum * 1.15)).unwrap_or(0)
+        let scaled = expected_accum * 1.15;
+        if !scaled.is_finite()
+            || scaled < 0.0
+            || scaled >= plekton_metrics::count_to_f64(usize::MAX)
+        {
+            return Err(SynthGraphError::GenerationFailed(
+                "expected edge count overflows allocatable memory".into(),
+            ));
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked finite and in [0, usize::MAX) above"
+        )]
+        let count = scaled as usize;
+        count
     };
-    let mut edges: Vec<(i64, i64)> = Vec::with_capacity(expected_edges);
+    let mut edges: Vec<(i64, i64)> = Vec::new();
+    edges.try_reserve(expected_edges).map_err(|_| {
+        SynthGraphError::GenerationFailed(format!(
+            "cannot allocate buffer for ~{expected_edges} expected edges"
+        ))
+    })?;
     sample_all_blocks(
         &block_nodes,
         &theta,

@@ -44,7 +44,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use num_traits::ToPrimitive;
 use plekton_metrics::{
     mixing::attribute_mixing, skipped::SkippedMetric, transitivity::transitivity,
 };
@@ -54,6 +53,10 @@ use rand_distr::{Distribution, LogNormal, Normal};
 use serde::{Deserialize, Serialize};
 
 use crate::{sampling::seeded_rng, SynthGraphError};
+
+/// Maximum `n_blocks × n_blocks` entries allowed in undirected IPF tables
+/// (~128 MB per matrix), matching `plekton-fit`'s quadratic budget.
+const MAX_MIXING_BLOCKS_SQ: usize = 16_000_000;
 
 /// Rounds of iterative proportional fitting.
 const FIT_ROUNDS: usize = 30;
@@ -328,6 +331,12 @@ fn undirected_ties(
         *block = *block_index.entry(key).or_insert(next);
     }
     let n_blocks = block_index.len();
+    if n_blocks.saturating_mul(n_blocks) > MAX_MIXING_BLOCKS_SQ {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "mixing_graph induced {n_blocks} attribute-combination blocks ({} matrix entries > {MAX_MIXING_BLOCKS_SQ}); reduce the number of targeted attributes or categories",
+            n_blocks.saturating_mul(n_blocks)
+        )));
+    }
     let mut labels = vec![Vec::new(); n_blocks];
     for (key, &b) in &block_index {
         labels[b].clone_from(key);
@@ -407,7 +416,7 @@ fn validate(request: &MixingRequest) -> Result<(), SynthGraphError> {
     match (&request.degrees, request.mean_degree) {
         (Some(d), _) if d.len() != n => return bad(format!("degrees must have {n} entries")),
         (None, None) => return bad("give degrees or mean_degree".into()),
-        (None, Some(m)) if !(m.is_finite() && m >= 0.0) => {
+        (_, Some(m)) if !(m.is_finite() && m >= 0.0) => {
             return bad("mean_degree must be >= 0".into())
         }
         _ => {}
@@ -458,6 +467,11 @@ fn validate(request: &MixingRequest) -> Result<(), SynthGraphError> {
                 "strength for '{name}', which is not among the attributes"
             ));
         }
+        if let Some((name, val)) = strength.same.iter().find(|(_, v)| !v.is_finite()) {
+            return bad(format!(
+                "strength bonus for '{name}' must be finite, got {val}"
+            ));
+        }
     }
     Ok(())
 }
@@ -495,17 +509,30 @@ fn wanted_degrees(
         d.clone()
     } else {
         let mean = request.mean_degree.unwrap_or(0.0);
-        if mean <= 0.0 {
+        if n == 0 || mean <= 0.0 {
             vec![0; n]
         } else {
             let spread = LogNormal::new(0.0, request.degree_spread)
                 .map_err(|e| SynthGraphError::InvalidParameter(e.to_string()))?;
             let weights: Vec<f64> = (0..n).map(|_| spread.sample(rng)).collect();
             let mean_weight = weights.iter().sum::<f64>() / to_f64(n.max(1));
-            weights
-                .iter()
-                .map(|w| whole((mean * w / mean_weight).round()).max(1))
-                .collect()
+            if !mean_weight.is_finite() || mean_weight <= 0.0 {
+                return Err(SynthGraphError::InvalidParameter(
+                    "degree_spread produced non-finite log-normal weights".into(),
+                ));
+            }
+            let cap = request.max_degree.unwrap_or(usize::MAX);
+            return Ok((0..n)
+                .map(|u| {
+                    groups[u].map_or(0, |g| {
+                        let limit = (sizes[&g] - 1).min(cap);
+                        let raw_d = (mean * weights[u] / mean_weight)
+                            .round()
+                            .clamp(1.0, to_f64(limit));
+                        whole(raw_d).min(limit)
+                    })
+                })
+                .collect());
         }
     };
     let cap = request.max_degree.unwrap_or(usize::MAX);
@@ -804,15 +831,62 @@ const fn pair(u: usize, v: usize) -> (usize, usize) {
     }
 }
 
-fn to_f64(n: usize) -> f64 {
-    n.to_f64().unwrap_or(0.0)
+const fn to_f64(n: usize) -> f64 {
+    plekton_metrics::count_to_f64(n)
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "non-finite and negative inputs return 0; large values clamp to usize::MAX"
+)]
 fn whole(x: f64) -> usize {
-    x.to_usize().unwrap_or(0)
+    if !x.is_finite() || x <= 0.0 {
+        0
+    } else if x >= to_f64(usize::MAX) {
+        usize::MAX
+    } else {
+        x as usize
+    }
 }
 
 // ── Clustering ──────────────────────────────────────────────────────────────
+
+/// Checks whether applying `changes` keeps every attribute's mixing distance
+/// within `slack`, writing the updated distances into `new_distance`.
+fn check_rewire_slack(
+    labels: &[&[usize]],
+    moved: &[HashMap<(usize, usize), i64>],
+    distance: &[i64],
+    changes: &[(usize, usize, i64); 4],
+    slack: f64,
+    new_distance: &mut [i64],
+) -> bool {
+    for (a, l) in labels.iter().enumerate() {
+        let mut local = [((0usize, 0usize), 0i64); 4];
+        let mut local_len = 0usize;
+        for &(p, q, sign) in changes {
+            let cell = pair(l[p], l[q]);
+            if let Some(slot) = local[..local_len].iter_mut().find(|(c, _)| *c == cell) {
+                slot.1 += sign;
+            } else {
+                local[local_len] = (cell, sign);
+                local_len += 1;
+            }
+        }
+        let next_d = local[..local_len]
+            .iter()
+            .fold(distance[a], |sum, &(cell, delta)| {
+                let before = moved[a].get(&cell).copied().unwrap_or(0);
+                sum + (before + delta).abs() - before.abs()
+            });
+        if to_f64(whole_i64(next_d)) > slack {
+            return false;
+        }
+        new_distance[a] = next_d;
+    }
+    true
+}
 
 /// Rewires ties to close triangles until the transitivity reaches `target`.
 ///
@@ -857,6 +931,7 @@ fn close_triangles(
     // Change, per attribute, in the count of ties of each pair of categories.
     let mut moved: Vec<HashMap<(usize, usize), i64>> = vec![HashMap::new(); labels.len()];
     let mut distance = vec![0i64; labels.len()];
+    let mut new_distance = vec![0i64; labels.len()];
     let slack = MIX_SLACK * to_f64(edges.len());
 
     for _ in 0..REWIRE_TRIES * edges.len() {
@@ -881,22 +956,15 @@ fn close_triangles(
             continue;
         }
         // The mixing first: it is cheaper.
-        let changes = [(v, x, -1), (w, y, -1), (v, w, 1), (x, y, 1)];
-        let new_distance: Vec<i64> = labels
-            .iter()
-            .enumerate()
-            .map(|(a, l)| {
-                let mut local: HashMap<(usize, usize), i64> = HashMap::new();
-                for &(p, q, sign) in &changes {
-                    *local.entry(pair(l[p], l[q])).or_insert(0) += sign;
-                }
-                local.into_iter().fold(distance[a], |sum, (cell, delta)| {
-                    let before = moved[a].get(&cell).copied().unwrap_or(0);
-                    sum + (before + delta).abs() - before.abs()
-                })
-            })
-            .collect();
-        if new_distance.iter().any(|&d| to_f64(whole_i64(d)) > slack) {
+        let changes = [(v, x, -1i64), (w, y, -1i64), (v, w, 1i64), (x, y, 1i64)];
+        if !check_rewire_slack(
+            labels,
+            &moved,
+            &distance,
+            &changes,
+            slack,
+            &mut new_distance,
+        ) {
             continue;
         }
         // Then the triangles, removing and adding one tie at a time.
@@ -915,7 +983,7 @@ fn close_triangles(
                     *moved[a].entry(pair(l[p], l[q])).or_insert(0) += sign;
                 }
             }
-            distance = new_distance;
+            distance.copy_from_slice(&new_distance);
         } else {
             remove_tie(x, y, &mut adjacent, &mut ties);
             remove_tie(v, w, &mut adjacent, &mut ties);
@@ -944,7 +1012,7 @@ fn insert_tie(a: usize, b: usize, adjacent: &mut [Vec<usize>], ties: &mut HashSe
 }
 
 fn whole_i64(x: i64) -> usize {
-    x.to_usize().unwrap_or(0)
+    usize::try_from(x).unwrap_or(0)
 }
 
 // ── Directed ties ───────────────────────────────────────────────────────────
@@ -996,6 +1064,24 @@ impl Follow<'_> {
                 }
             }
         }
+        // Renormalise by max finite factor each round so relative weights stay exact
+        // without overflowing to +inf over 30 multiplicative rounds.
+        let max_f = self
+            .factors
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max);
+        if max_f > 0.0 {
+            for f in self.factors.iter_mut().flatten() {
+                if f.is_finite() {
+                    *f /= max_f;
+                } else {
+                    *f = 1.0;
+                }
+            }
+        }
     }
 }
 
@@ -1014,6 +1100,11 @@ fn directed_ties(
     let spread = LogNormal::new(0.0, request.popularity_spread)
         .map_err(|e| SynthGraphError::InvalidParameter(e.to_string()))?;
     let popularity: Vec<f64> = (0..n).map(|_| spread.sample(rng)).collect();
+    if popularity.iter().any(|p| !p.is_finite()) {
+        return Err(SynthGraphError::InvalidParameter(
+            "popularity_spread produced non-finite log-normal weights".into(),
+        ));
+    }
     let mut in_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (u, g) in groups.iter().enumerate() {
         if let Some(g) = g {
@@ -1025,20 +1116,29 @@ fn directed_ties(
     for (name, target) in &request.mixing {
         let (names, per_node) = &codes[name.as_str()];
         let c = names.len();
-        let goal = target.matrix.as_ref().map(|matrix| {
-            let mut m = vec![vec![0.0; c]; c];
-            for (u, row) in matrix {
-                for (v, x) in row {
-                    if let (Some(i), Some(j)) = (
-                        names.iter().position(|s| s == u),
-                        names.iter().position(|s| s == v),
-                    ) {
-                        m[i][j] += x;
+        let goal = match target.matrix.as_ref() {
+            Some(matrix) => {
+                let mut m = vec![vec![0.0; c]; c];
+                for (u, row) in matrix {
+                    for (v, x) in row {
+                        if let (Some(i), Some(j)) = (
+                            names.iter().position(|s| s == u),
+                            names.iter().position(|s| s == v),
+                        ) {
+                            m[i][j] += x;
+                        }
                     }
                 }
+                let goal_total: f64 = m.iter().flatten().sum();
+                if goal_total <= 0.0 {
+                    return Err(SynthGraphError::InvalidParameter(
+                        "a mixing matrix names no category present in the nodes".into(),
+                    ));
+                }
+                Some(m)
             }
-            m
-        });
+            None => None,
+        };
         targeted.push(Follow {
             labels: per_node,
             within: target.within,
@@ -1091,27 +1191,81 @@ fn directed_ties(
         }
     }
 
+    Ok(sample_directed_edges(
+        n,
+        wanted,
+        groups,
+        &in_group,
+        &popularity,
+        &targeted,
+        rng,
+    ))
+}
+
+fn sample_directed_edges(
+    n: usize,
+    wanted: &[usize],
+    groups: &[Option<usize>],
+    in_group: &BTreeMap<usize, Vec<usize>>,
+    popularity: &[f64],
+    targeted: &[Follow<'_>],
+    rng: &mut ChaCha8Rng,
+) -> Vec<(usize, usize)> {
     let mut edges = Vec::new();
+    let mut candidates: Vec<(usize, f64)> = Vec::new();
+    let mut picked: HashSet<usize> = HashSet::new();
+    let mut pending_zero: Vec<(usize, &f64)> = Vec::new();
+    let zero = 0.0_f64;
     for u in 0..n {
         let Some(g) = groups[u] else { continue };
-        let mut candidates: Vec<(usize, f64)> = in_group[&g]
-            .iter()
-            .copied()
-            .filter(|&v| v != u)
-            .map(|v| (v, weight(&targeted, u, v)))
-            .filter(|c| c.1 > 0.0)
-            .collect();
-        for _ in 0..wanted[u] {
-            let Ok(pick) = WeightedIndex::new(candidates.iter().map(|c| c.1)) else {
-                break;
-            };
-            let i = pick.sample(rng);
-            edges.push((u, candidates[i].0));
-            candidates.swap_remove(i);
+        let want = wanted[u];
+        if want == 0 {
+            continue;
+        }
+        candidates.clear();
+        candidates.extend(
+            in_group[&g]
+                .iter()
+                .copied()
+                .filter(|&v| v != u)
+                .map(|v| {
+                    let w = targeted
+                        .iter()
+                        .fold(popularity[v], |acc, t| acc * t.factor(u, v));
+                    (v, w)
+                })
+                .filter(|c| c.1 > 0.0 && c.1.is_finite()),
+        );
+        if want >= candidates.len() {
+            edges.extend(candidates.iter().map(|&(v, _)| (u, v)));
+            continue;
+        }
+        let Ok(mut dist) = WeightedIndex::new(candidates.iter().map(|c| c.1)) else {
+            continue;
+        };
+        picked.clear();
+        pending_zero.clear();
+        let mut misses = 0usize;
+        while picked.len() < want {
+            let i = dist.sample(rng);
+            if picked.insert(i) {
+                edges.push((u, candidates[i].0));
+                pending_zero.push((i, &zero));
+                misses = 0;
+            } else {
+                misses += 1;
+                if misses >= 4 {
+                    if dist.update_weights(&pending_zero).is_err() {
+                        break;
+                    }
+                    pending_zero.clear();
+                    misses = 0;
+                }
+            }
         }
     }
     edges.sort_unstable();
-    Ok(edges)
+    edges
 }
 
 // ── Strengths ───────────────────────────────────────────────────────────────

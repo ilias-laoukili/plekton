@@ -5,7 +5,7 @@
 //! SBM micro-benchmark — measures `generate_sbm_core` wall-time at N=60211.
 //!
 //! Run with:
-//!   cargo run --release -p plekton --bin `sbm_bench`
+//!   cargo run --release -p plekton --example `sbm_bench`
 //!
 //! Prints mean ± stddev over REPS repetitions.
 
@@ -58,13 +58,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total_edge_count += result.canonical_edges.len();
     }
 
-    let mean_milliseconds = sample_milliseconds.iter().sum::<f64>()
-        / num_traits::ToPrimitive::to_f64(&(REPETITIONS)).unwrap_or(0.0);
+    let reps_f64 = f64::from(u32::try_from(REPETITIONS).unwrap_or(1));
+    let mean_milliseconds = sample_milliseconds.iter().sum::<f64>() / reps_f64;
     let variance_milliseconds = sample_milliseconds
         .iter()
         .map(|sample_ms| (sample_ms - mean_milliseconds).powi(2))
         .sum::<f64>()
-        / num_traits::ToPrimitive::to_f64(&(REPETITIONS)).unwrap_or(0.0);
+        / reps_f64;
     let stddev_milliseconds = variance_milliseconds.sqrt();
     let mean_edge_count = total_edge_count / REPETITIONS;
 

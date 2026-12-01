@@ -673,7 +673,6 @@ name = "plekton"
 version = "0.1.0"
 dependencies = [
  "jsonschema",
- "num-traits",
  "plekton-entity",
  "plekton-fit",
  "plekton-metrics",

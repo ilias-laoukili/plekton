@@ -207,8 +207,9 @@ fn warn_about_supplied_fit(params: &ConfigParameters, warnings: &mut Vec<String>
                         if (upper - lower).abs() > 1e-9 {
                             warnings.push(format!(
                                 "b_matrix is not symmetric at [{row},{col}]: \
-                                 {upper} != {lower}"
+                             {upper} != {lower}"
                             ));
+                            break;
                         }
                     }
                 }
@@ -230,6 +231,92 @@ fn warn_about_supplied_fit(params: &ConfigParameters, warnings: &mut Vec<String>
     }
 }
 
+fn warn_about_block_model(model: &str, params: &ConfigParameters, warnings: &mut Vec<String>) {
+    if params.b_matrix.is_none() {
+        if !params.avg_degree.is_finite() || params.avg_degree < 0.0 {
+            warnings.push(format!(
+                "avg_degree ({}) must be finite and >= 0 — generation will refuse",
+                params.avg_degree
+            ));
+        } else if params.avg_degree < 1.0 {
+            warnings.push(format!(
+                "avg_degree ({}) too low — graph likely disconnected",
+                params.avg_degree
+            ));
+        }
+
+        if !params.homophily.is_finite() || !(0.0..=1.0).contains(&params.homophily) {
+            warnings.push(format!(
+                "homophily ({}) must be finite and in [0, 1] — generation will refuse",
+                params.homophily
+            ));
+        } else if (params.homophily - 0.5).abs() < 0.05 {
+            warnings.push(format!(
+                "homophily ({:.2}) near 0.5 — community structure very weak",
+                params.homophily
+            ));
+        }
+
+        let block_size = plekton_metrics::count_to_f64(params.n_nodes)
+            / plekton_metrics::count_to_f64(params.n_communities.max(1));
+        let p_in = if block_size > 1.0 {
+            (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
+        } else {
+            0.0
+        };
+        if p_in > 0.5 {
+            warnings.push(format!("dense intra-block connections (p_in ≈ {p_in:.2})"));
+        }
+    }
+
+    if model == "csbm" {
+        if params.theta.is_some() {
+            warnings
+                .push("csbm does not support per-node theta — generation will refuse".to_owned());
+        }
+        if params.block_sizes.is_some() {
+            warnings.push(
+                "csbm does not support explicit block_sizes — generation will refuse".to_owned(),
+            );
+        }
+        let feat_dim = params.features_dim.unwrap_or(16);
+        let mu = params.mu.unwrap_or(1.0);
+        if mu < 0.5 && feat_dim < 8 {
+            warnings.push(format!(
+                "cSBM features essentially noise (mu={mu:.2}, feat_dim={feat_dim})"
+            ));
+        }
+        if mu > 10.0 {
+            warnings.push(format!(
+                "cSBM mu ({mu:.1}) very large — class separation trivial; \
+                 not a challenging benchmark"
+            ));
+        }
+        if feat_dim > params.n_nodes {
+            warnings.push(format!(
+                "feat_dim ({feat_dim}) exceeds n_nodes ({}) — \
+                 features overdetermined; GNN will overfit trivially",
+                params.n_nodes
+            ));
+        }
+    }
+
+    warn_about_supplied_fit(params, warnings);
+
+    if let Some(theta) = params.theta_exponent {
+        if !theta.is_finite() || theta <= 2.0 {
+            warnings.push(format!(
+                "theta_exponent ({theta}) must be finite and > 2.0 — generation will refuse"
+            ));
+        } else if theta <= 2.1 {
+            warnings.push(format!(
+                "theta_exponent ({theta:.3}) is near the DC-SBM phase transition \
+                 [2.0, 2.1] — degree distribution may be unstable"
+            ));
+        }
+    }
+}
+
 /// Validates a generation config JSON and returns a list of human-readable warnings.
 ///
 /// Never fails or panics. If the JSON cannot be parsed, returns a single warning.
@@ -245,7 +332,13 @@ pub fn validate_config_warn(config_json: &str) -> Vec<String> {
     let is_ba = model == "ba";
     let mut warnings = Vec::new();
 
-    // ── Graph-size checks (always) ────────────────────────────────────────────
+    if !matches!(model, "sbm" | "sbm_classique" | "csbm" | "ba") {
+        warnings.push(format!(
+            "unknown model_type '{model}' (expected 'sbm', 'sbm_classique', 'csbm', or 'ba')"
+        ));
+        return warnings;
+    }
+
     if params.n_nodes < 10 {
         warnings.push(format!(
             "very small graph ({} nodes) — results unreliable; use n_nodes ≥ 10",
@@ -253,85 +346,36 @@ pub fn validate_config_warn(config_json: &str) -> Vec<String> {
         ));
     }
 
-    if params.n_communities > params.n_nodes / 4 {
+    if params.n_communities == 0 || params.n_communities > params.n_nodes {
+        warnings.push(format!(
+            "n_communities ({}) must be in 1..={} — generation will refuse",
+            params.n_communities, params.n_nodes
+        ));
+    } else if params.n_communities > params.n_nodes / 4 {
         warnings.push(format!(
             "blocks too small ({} communities, {} nodes) — community statistics unreliable",
             params.n_communities, params.n_nodes
         ));
     }
 
-    if !is_ba {
-        if params.avg_degree < 1.0 {
+    if is_ba {
+        let m = params.m.unwrap_or(2);
+        let m0 = params.m0.unwrap_or(m);
+        if m == 0 || m0 < m || m0 >= params.n_nodes {
             warnings.push(format!(
-                "avg_degree ({}) too low — graph likely disconnected",
-                params.avg_degree
+                "invalid BA parameters (m={m}, m0={m0}, n_nodes={}) — generation will refuse",
+                params.n_nodes
             ));
         }
-
-        if (params.homophily - 0.5).abs() < 0.05 {
-            warnings.push(format!(
-                "homophily ({:.2}) near 0.5 — community structure very weak",
-                params.homophily
-            ));
-        }
-
-        let block_size = num_traits::ToPrimitive::to_f64(&(params.n_nodes)).unwrap_or(0.0)
-            / num_traits::ToPrimitive::to_f64(&(params.n_communities.max(1))).unwrap_or(0.0);
-        let p_in = if block_size > 1.0 {
-            (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
-        } else {
-            0.0
-        };
-        if p_in > 0.5 {
-            warnings.push(format!("dense intra-block connections (p_in ≈ {p_in:.2})"));
-        }
-
-        if model == "csbm" {
-            let feat_dim = params.features_dim.unwrap_or(16);
-            let mu = params.mu.unwrap_or(1.0);
-
-            if mu < 0.5 && feat_dim < 8 {
-                warnings.push(format!(
-                    "cSBM features essentially noise (mu={mu:.2}, feat_dim={feat_dim})"
-                ));
-            }
-
-            // High mu: classification becomes trivially easy — not a useful benchmark.
-            if mu > 10.0 {
-                warnings.push(format!(
-                    "cSBM mu ({mu:.1}) very large — class separation trivial; \
-                     not a challenging benchmark"
-                ));
-            }
-
-            // Feature dimension exceeds node count: GNN will overfit immediately.
-            if feat_dim > params.n_nodes {
-                warnings.push(format!(
-                    "feat_dim ({feat_dim}) exceeds n_nodes ({}) — \
-                     features overdetermined; GNN will overfit trivially",
-                    params.n_nodes
-                ));
-            }
-        }
-
-        warn_about_supplied_fit(params, &mut warnings);
-
-        // theta_exponent near the phase transition [2.0, 2.1]: degree distribution unstable.
-        if let Some(theta) = params.theta_exponent {
-            if (2.0..=2.1).contains(&theta) {
-                warnings.push(format!(
-                    "theta_exponent ({theta:.3}) is near the DC-SBM phase transition \
-                     [2.0, 2.1] — degree distribution may be unstable"
-                ));
-            }
-        }
+    } else {
+        warn_about_block_model(model, params, &mut warnings);
     }
 
     warnings
 }
 
 /// Validates SBM config scalars and `block_sizes`, then derives `(p_in, p_out)`, using
-/// the unequal-block formula when explicit `block_sizes` are supplied.
+/// the exact unequal-block formula for both balanced and explicit `block_sizes`.
 fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphError> {
     if !params.homophily.is_finite() || !(0.0..=1.0).contains(&params.homophily) {
         return Err(SynthGraphError::InvalidParameter(format!(
@@ -353,57 +397,28 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
                 params.n_communities
             )));
         }
+        return Ok(crate::sampling::block_edge_probs(
+            sizes,
+            params.n_nodes,
+            params.homophily,
+            params.avg_degree,
+        ));
     }
-    Ok(params.block_sizes.as_ref().map_or_else(
-        || {
-            let block_size = num_traits::ToPrimitive::to_f64(&(params.n_nodes)).unwrap_or(0.0)
-                / num_traits::ToPrimitive::to_f64(&(params.n_communities)).unwrap_or(0.0);
-            let p_in = if block_size > 1.0 {
-                (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
-            } else {
-                0.0
-            };
-            let p_out = if params.n_communities > 1 {
-                ((1.0 - params.homophily) * params.avg_degree
-                    / (num_traits::ToPrimitive::to_f64(&(params.n_communities - 1)).unwrap_or(0.0)
-                        * block_size))
-                    .min(1.0)
-            } else {
-                0.0
-            };
-            (p_in, p_out)
-        },
-        |sizes| {
-            let sum_sk_sk1: f64 = sizes
-                .iter()
-                .map(|&s| {
-                    let sf = num_traits::ToPrimitive::to_f64(&s).unwrap_or(0.0);
-                    sf * (sf - 1.0)
-                })
-                .sum();
-            let sum_sk2: f64 = sizes
-                .iter()
-                .map(|&s| {
-                    let sf = num_traits::ToPrimitive::to_f64(&s).unwrap_or(0.0);
-                    sf * sf
-                })
-                .sum();
-            let n_float = num_traits::ToPrimitive::to_f64(&params.n_nodes).unwrap_or(0.0);
-            let n_squared = n_float * n_float;
-            let cross_pairs = n_squared - sum_sk2;
-            let p_in = if sum_sk_sk1 > 0.0 {
-                (params.homophily * params.avg_degree * n_float / sum_sk_sk1).min(1.0)
-            } else {
-                0.0
-            };
-            let p_out = if cross_pairs > 0.0 {
-                ((1.0 - params.homophily) * params.avg_degree * n_float / cross_pairs).min(1.0)
-            } else {
-                0.0
-            };
-            (p_in, p_out)
-        },
-    ))
+    let block_size = plekton_metrics::count_to_f64(params.n_nodes)
+        / plekton_metrics::count_to_f64(params.n_communities);
+    let p_in = if block_size > 1.0 {
+        (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
+    } else {
+        0.0
+    };
+    let p_out = if params.n_communities > 1 {
+        ((1.0 - params.homophily) * params.avg_degree
+            / (plekton_metrics::count_to_f64(params.n_communities - 1) * block_size))
+            .min(1.0)
+    } else {
+        0.0
+    };
+    Ok((p_in, p_out))
 }
 
 /// Parses the canonical config JSON contract,
