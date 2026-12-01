@@ -88,7 +88,7 @@ def to_hetero_data(graph: GraphInput, *, require_features: bool = False) -> Hete
     if require_features:
         why = (document.get("features") or {}).get("why", "")
         msg = (
-            f"the artifact carries no loadable node features (stance={stance!r}). {why} "
+            f"the artifact carries no node features (stance={stance!r}). {why} "
             "Pass require_features=False to work with the structure alone."
         )
         raise FeaturesNotProvidedError(msg)

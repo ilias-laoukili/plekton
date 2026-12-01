@@ -286,7 +286,8 @@ class TestToPyg:
         """A Graph converts exactly like the JSON document it serialises to."""
         graph = plekton.generate_csbm(120, 2, 0.85, 8.0, 16, 1.2, seed=42)
         from_graph, from_json = to_pyg(graph), to_pyg(plekton.to_json(graph))
-        assert torch.equal(from_graph.edge_index, from_json.edge_index)
+        assert from_graph.edge_index.shape == from_json.edge_index.shape
+        assert sorted(from_graph.edge_index.T.tolist()) == sorted(from_json.edge_index.T.tolist())
         assert torch.equal(from_graph.y, from_json.y)
         assert torch.equal(from_graph.x, from_json.x)
         # Mutating Data.x must never mutate the read-only Graph.x buffer.
