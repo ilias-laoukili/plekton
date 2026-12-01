@@ -23,27 +23,34 @@ pub fn select(
     min_per_node: usize,
 ) -> Vec<bool> {
     let n_edges = edges.len();
+    if num_keep >= n_edges {
+        return vec![true; n_edges];
+    }
     let mut mask = vec![false; n_edges];
 
-    // Incident edge indices per node (both endpoints; self-loops counted once).
-    let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for (edge_index, &(u, v)) in edges.iter().enumerate() {
-        incident[u].push(edge_index);
-        if v != u {
-            incident[v].push(edge_index);
-        }
-    }
-
     // Phase 1 — guarantee the top `min_per_node` incident edges of each node.
-    for edges_of_node in &incident {
-        if edges_of_node.is_empty() {
-            continue;
+    if min_per_node > 0 {
+        let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for (edge_index, &(u, v)) in edges.iter().enumerate() {
+            incident[u].push(edge_index);
+            if v != u {
+                incident[v].push(edge_index);
+            }
         }
-        let keep = min_per_node.min(edges_of_node.len());
-        let mut ranked = edges_of_node.clone();
-        ranked.sort_by(|&a, &b| cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b)));
-        for &edge_index in &ranked[..keep] {
-            mask[edge_index] = true;
+
+        for edges_of_node in &mut incident {
+            if edges_of_node.is_empty() {
+                continue;
+            }
+            let keep = min_per_node.min(edges_of_node.len());
+            if keep < edges_of_node.len() {
+                edges_of_node.select_nth_unstable_by(keep - 1, |&a, &b| {
+                    cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b))
+                });
+            }
+            for &edge_index in &edges_of_node[..keep] {
+                mask[edge_index] = true;
+            }
         }
     }
 

@@ -65,9 +65,13 @@ pub mod strategy;
 
 mod ops;
 
-pub use approx_er::{approx_er_scores, ApproxErConfig};
+pub use approx_er::{approx_er_scores, ApproxErConfig, MAX_PROJECTION_ENTRIES};
 pub use backbone::{metric_backbone, proximity_to_distance};
 pub use strategy::{Guard, Metric, Strategy};
+
+use std::cmp::Ordering;
+
+use plekton_metrics::count_to_f64;
 
 /// The outcome of a sparsification call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,17 +121,38 @@ pub enum SparsifyError {
         /// JL dimension (columns of the projection).
         k: usize,
     },
+    /// An edge endpoint lay outside `0..n_nodes`.
+    #[error("edge references node {node}, outside 0..{n_nodes}")]
+    EdgeOutOfRange {
+        /// The out-of-range node id.
+        node: usize,
+        /// Declared node count.
+        n_nodes: usize,
+    },
+    /// Node feature slice length did not equal `n_nodes * feat_dim`.
+    #[error("features length ({actual}) does not match n_nodes * feat_dim ({expected})")]
+    FeatureLengthMismatch {
+        /// Actual slice length supplied.
+        actual: usize,
+        /// Expected length `n_nodes * feat_dim`.
+        expected: usize,
+    },
 }
 
-/// `usize` count -> `f64`, exact for every count below 2^53 (it used to go
-/// through `u32` and saturate at `u32::MAX`).
-#[inline]
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "exact below 2^53, which no edge count gets near"
-)]
-const fn count_to_f64(n: usize) -> f64 {
-    n as f64
+/// Verify every edge endpoint is strictly below `n_nodes`.
+pub(crate) fn check_edge_bounds(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+) -> Result<(), SparsifyError> {
+    for &(u, v) in edges {
+        if u >= n_nodes {
+            return Err(SparsifyError::EdgeOutOfRange { node: u, n_nodes });
+        }
+        if v >= n_nodes {
+            return Err(SparsifyError::EdgeOutOfRange { node: v, n_nodes });
+        }
+    }
+    Ok(())
 }
 
 /// Number of edges to keep for a retention ratio: `⌊n_edges · ratio⌋`.
@@ -148,8 +173,9 @@ fn num_to_keep(n_edges: usize, retention_ratio: f64) -> usize {
 /// [`plekton_metrics::similarity`]).
 ///
 /// # Errors
-/// Returns [`SparsifyError::MissingFeatures`] / [`SparsifyError::ZeroFeatureDim`]
-/// when [`Metric::FeatureCosine`] is requested without valid features.
+/// Returns [`SparsifyError::EdgeOutOfRange`], [`SparsifyError::MissingFeatures`],
+/// [`SparsifyError::ZeroFeatureDim`], or [`SparsifyError::FeatureLengthMismatch`]
+/// on invalid inputs.
 pub fn score_edges(
     metric: Metric,
     n_nodes: usize,
@@ -158,6 +184,7 @@ pub fn score_edges(
     ignore_self_loops: bool,
 ) -> Result<Vec<f64>, SparsifyError> {
     use plekton_metrics::similarity;
+    check_edge_bounds(n_nodes, edges)?;
     let scores = match metric {
         Metric::Jaccard => similarity::jaccard_scores(n_nodes, edges, ignore_self_loops),
         Metric::AdamicAdar => similarity::adamic_adar_scores(n_nodes, edges, ignore_self_loops),
@@ -168,6 +195,13 @@ pub fn score_edges(
             let (feature_rows, feat_dim) = features.ok_or(SparsifyError::MissingFeatures)?;
             if feat_dim == 0 {
                 return Err(SparsifyError::ZeroFeatureDim);
+            }
+            let expected = n_nodes.saturating_mul(feat_dim);
+            if feature_rows.len() != expected {
+                return Err(SparsifyError::FeatureLengthMismatch {
+                    actual: feature_rows.len(),
+                    expected,
+                });
             }
             similarity::feature_cosine_scores(edges, feature_rows, feat_dim)
         }
@@ -205,6 +239,7 @@ pub fn sparsify(
             edges: edges.len(),
         });
     }
+    check_edge_bounds(n_nodes, edges)?;
 
     let num_keep = num_to_keep(edges.len(), retention_ratio);
 
@@ -248,6 +283,10 @@ pub fn sparsify_with_metric(
     ignore_self_loops: bool,
     guard: Guard,
 ) -> Result<SparsifyResult, SparsifyError> {
+    let ratio = strategy.retention_ratio();
+    if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+        return Err(SparsifyError::InvalidRatio(ratio));
+    }
     let scores = score_edges(metric, n_nodes, edges, features, ignore_self_loops)?;
     sparsify(n_nodes, edges, &scores, &strategy, guard)
 }
@@ -278,6 +317,9 @@ pub fn sparsify_resistance_sampled(
     config: &ApproxErConfig,
     guard: Guard,
 ) -> Result<SparsifyResult, SparsifyError> {
+    if !retention_ratio.is_finite() || retention_ratio <= 0.0 || retention_ratio > 1.0 {
+        return Err(SparsifyError::InvalidRatio(retention_ratio));
+    }
     let scores = approx_er_scores(n_nodes, edges, config)?;
     let strategy = Strategy::Sampled {
         retention_ratio,
@@ -304,6 +346,9 @@ pub fn sparsify_metric_backbone(
     epsilon: f64,
     ignore_self_loops: bool,
 ) -> Result<SparsifyResult, SparsifyError> {
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err(SparsifyError::InvalidTolerance(epsilon));
+    }
     let scores = score_edges(metric, n_nodes, edges, features, ignore_self_loops)?;
     let distances = proximity_to_distance(&scores, false);
     metric_backbone(n_nodes, edges, &distances, epsilon)
@@ -327,11 +372,11 @@ fn restore_isolates(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], ma
             kept_degree[node] += 1;
         }
         let score = scores[edge_index];
-        best_incident[node] = match best_incident[node] {
-            Some(current) if !score.is_finite() => Some(current),
-            Some(current) if current.0.is_finite() && current.0 >= score => Some(current),
-            _ => Some((score, edge_index)),
-        };
+        if best_incident[node]
+            .is_none_or(|current| ops::cmp_score_desc(score, current.0) == Ordering::Less)
+        {
+            best_incident[node] = Some((score, edge_index));
+        }
     };
 
     for (edge_index, &(u, v)) in edges.iter().enumerate() {
@@ -543,5 +588,76 @@ mod tests {
             !res.kept_mask[1],
             "NaN edge 1 must not override finite edge 0"
         );
+    }
+
+    #[test]
+    fn isolates_guard_prefers_pos_inf_over_finite_and_rejects_bad_bounds() {
+        let edges = [(0, 1), (0, 2), (1, 2)];
+        let scores = [0.5, f64::INFINITY, 1.0];
+        let strategy = Strategy::Threshold {
+            retention_ratio: 0.34,
+            keep_lowest: true,
+        };
+        let res = sparsify(3, &edges, &scores, &strategy, Guard::Isolates).unwrap();
+        assert!(res.kept_mask[1], "+Inf edge 1 must beat finite edge 0");
+
+        assert_eq!(
+            sparsify(2, &[(0, 5)], &[1.0], &strategy, Guard::Off),
+            Err(SparsifyError::EdgeOutOfRange {
+                node: 5,
+                n_nodes: 2
+            })
+        );
+        assert_eq!(
+            score_edges(
+                Metric::FeatureCosine,
+                4,
+                &[(0, 3)],
+                Some((&[1.0_f32, 0.0], 2)),
+                true
+            ),
+            Err(SparsifyError::FeatureLengthMismatch {
+                actual: 2,
+                expected: 8
+            })
+        );
+    }
+
+    #[test]
+    fn convenience_wrappers_and_degree_aware_phase2_work() {
+        let config = ApproxErConfig {
+            epsilon: 0.3,
+            max_dim: Some(16),
+            seed: 42,
+            ..ApproxErConfig::default()
+        };
+        let rs = sparsify_resistance_sampled(4, &EDGES, 0.5, &config, Guard::Isolates).unwrap();
+        assert!(rs.kept_edges.len() >= 2);
+        assert!(matches!(
+            sparsify_resistance_sampled(4, &EDGES, 0.0, &config, Guard::Off),
+            Err(SparsifyError::InvalidRatio(_))
+        ));
+
+        let bb = sparsify_metric_backbone(4, &EDGES, None, Metric::Jaccard, 1e-9, true).unwrap();
+        assert_ne!(bb.kept_edges, [] as [(usize, usize); 0]);
+        assert!(matches!(
+            sparsify_metric_backbone(4, &EDGES, None, Metric::Jaccard, -1.0, true),
+            Err(SparsifyError::InvalidTolerance(_))
+        ));
+
+        // DegreeAware Phase 2: min_per_node=0 leaves all selection to global budget.
+        let scores = [0.1, 0.9, 0.2, 0.8];
+        let da = sparsify(
+            4,
+            &EDGES,
+            &scores,
+            &Strategy::DegreeAware {
+                retention_ratio: 0.5,
+                min_per_node: 0,
+            },
+            Guard::Off,
+        )
+        .unwrap();
+        assert_eq!(da.kept_mask, vec![false, true, false, true]);
     }
 }

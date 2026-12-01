@@ -58,7 +58,7 @@ pub fn proximity_to_distance(scores: &[f64], is_distance_metric: bool) -> Vec<f6
             } else if is_distance_metric {
                 s.max(0.0) / s_max
             } else {
-                (1.0 - s / s_max).max(0.0)
+                (1.0 - s.max(0.0) / s_max).clamp(0.0, 1.0)
             }
         })
         .collect()
@@ -95,11 +95,10 @@ pub fn metric_backbone(
             return Err(SparsifyError::InvalidDistance(weight));
         }
     }
+    crate::check_edge_bounds(n_nodes, edges)?;
 
-    // Weighted adjacency for Dijkstra; and edge indices grouped by canonical
-    // source so each source runs Dijkstra at most once.
+    // Weighted adjacency for Dijkstra.
     let mut adjacency: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
-    let mut edges_of_source: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for (edge_index, &(u, v)) in edges.iter().enumerate() {
         if u == v {
             continue;
@@ -107,25 +106,45 @@ pub fn metric_backbone(
         let weight = distances[edge_index];
         adjacency[u].push((v, weight));
         adjacency[v].push((u, weight));
-        edges_of_source[u].push(edge_index);
     }
 
-    // For each source with outgoing edges, run Dijkstra once and test its edges.
+    // Assign each edge to its higher-degree endpoint so hubs run one Dijkstra
+    // instead of every leaf running its own (e.g., 1 Dijkstra on any star graph).
+    let mut edges_of_source: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_nodes];
+    for (edge_index, &(u, v)) in edges.iter().enumerate() {
+        if u == v {
+            continue;
+        }
+        if adjacency[u].len() >= adjacency[v].len() {
+            edges_of_source[u].push((edge_index, v));
+        } else {
+            edges_of_source[v].push((edge_index, u));
+        }
+    }
+
+    // For each source with assigned edges, run bounded Dijkstra using a reusable
+    // per-thread stamped distance buffer (O(visited) per source instead of O(N)).
     let decisions: Vec<(usize, bool)> = (0..n_nodes)
         .into_par_iter()
         .filter(|&source| !edges_of_source[source].is_empty())
-        .flat_map_iter(|source| {
-            let max_w = edges_of_source[source]
-                .iter()
-                .map(|&idx| distances[idx])
-                .fold(0.0_f64, f64::max);
-            let dist = dijkstra(&adjacency, source, n_nodes, max_w + epsilon);
-            edges_of_source[source].iter().map(move |&edge_index| {
-                let (_, target) = edges[edge_index];
-                let keep = distances[edge_index] <= dist[target] + epsilon;
-                (edge_index, keep)
-            })
-        })
+        .map_init(
+            || DijkstraScratch::new(n_nodes),
+            |scratch, source| {
+                let max_w = edges_of_source[source]
+                    .iter()
+                    .map(|&(idx, _)| distances[idx])
+                    .fold(0.0_f64, f64::max);
+                scratch.run(&adjacency, source, max_w);
+                edges_of_source[source]
+                    .iter()
+                    .map(|&(edge_index, target)| {
+                        let keep = distances[edge_index] <= scratch.dist(target) + epsilon;
+                        (edge_index, keep)
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .flatten()
         .collect();
 
     let mut mask = vec![false; edges.len()];
@@ -145,47 +164,74 @@ pub fn metric_backbone(
     })
 }
 
-/// Single-source shortest paths over a non-negative weighted graph (Dijkstra
-/// with a binary heap). Unreachable nodes retain `f64::INFINITY`.
-fn dijkstra(
-    adjacency: &[Vec<(usize, f64)>],
-    source: usize,
-    n_nodes: usize,
-    limit: f64,
-) -> Vec<f64> {
-    let mut dist = vec![f64::INFINITY; n_nodes];
-    dist[source] = 0.0;
+/// Reusable per-thread workspace for bounded Dijkstra.
+///
+/// A generation stamp avoids re-initialising all `n_nodes` entries per source,
+/// keeping per-source work `O(visited)` instead of `O(N)`.
+struct DijkstraScratch {
+    stamps: Vec<u32>,
+    dists: Vec<f64>,
+    stamp: u32,
+    heap: BinaryHeap<HeapEntry>,
+}
 
-    let mut heap = BinaryHeap::new();
-    heap.push(HeapEntry {
-        dist: 0.0,
-        node: source,
-    });
-
-    while let Some(HeapEntry {
-        dist: current,
-        node,
-    }) = heap.pop()
-    {
-        if current > limit {
-            break;
-        }
-        if current > dist[node] {
-            continue;
-        }
-        for &(neighbour, weight) in &adjacency[node] {
-            let candidate = current + weight;
-            if candidate < dist[neighbour] {
-                dist[neighbour] = candidate;
-                heap.push(HeapEntry {
-                    dist: candidate,
-                    node: neighbour,
-                });
-            }
+impl DijkstraScratch {
+    fn new(n_nodes: usize) -> Self {
+        Self {
+            stamps: vec![0; n_nodes],
+            dists: vec![f64::INFINITY; n_nodes],
+            stamp: 0,
+            heap: BinaryHeap::new(),
         }
     }
 
-    dist
+    #[inline]
+    fn dist(&self, node: usize) -> f64 {
+        if self.stamps[node] == self.stamp {
+            self.dists[node]
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn run(&mut self, adjacency: &[Vec<(usize, f64)>], source: usize, limit: f64) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamps.fill(0);
+            self.stamp = 1;
+        }
+        self.heap.clear();
+        self.stamps[source] = self.stamp;
+        self.dists[source] = 0.0;
+        self.heap.push(HeapEntry {
+            dist: 0.0,
+            node: source,
+        });
+
+        while let Some(HeapEntry {
+            dist: current,
+            node,
+        }) = self.heap.pop()
+        {
+            if current > limit {
+                break;
+            }
+            if current > self.dist(node) {
+                continue;
+            }
+            for &(neighbour, weight) in &adjacency[node] {
+                let candidate = current + weight;
+                if candidate <= limit && candidate < self.dist(neighbour) {
+                    self.stamps[neighbour] = self.stamp;
+                    self.dists[neighbour] = candidate;
+                    self.heap.push(HeapEntry {
+                        dist: candidate,
+                        node: neighbour,
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Min-heap entry for Dijkstra (ordered so the smallest distance pops first).
@@ -282,5 +328,23 @@ mod tests {
             metric_backbone(3, &edges, &[1.0, 1.0], -1e-6),
             Err(SparsifyError::InvalidTolerance(_))
         ));
+    }
+
+    #[test]
+    fn proximity_to_distance_clamps_negative_similarities_into_unit_interval() {
+        let d = proximity_to_distance(&[-1.0, 1e-315], false);
+        assert_eq!(d, vec![1.0, 0.0]);
+        assert!(d.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn rejects_out_of_range_edges() {
+        assert_eq!(
+            metric_backbone(2, &[(0, 5)], &[1.0], 0.0),
+            Err(SparsifyError::EdgeOutOfRange {
+                node: 5,
+                n_nodes: 2
+            })
+        );
     }
 }

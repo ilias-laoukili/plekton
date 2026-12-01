@@ -59,6 +59,12 @@ const LAPLACIAN_REGULARISATION: f64 = 1e-6;
 /// Lower bound applied to returned resistances (avoids exact zeros from noise).
 const RESISTANCE_FLOOR: f64 = 1e-10;
 
+/// Maximum `n_nodes × k` entries allowed in the JL projection (~2 GB for `f64`).
+///
+/// Checked before allocation so OS memory overcommit cannot OOM-kill the process;
+/// pass `max_dim` to stay under budget on very large graphs.
+pub const MAX_PROJECTION_ENTRIES: usize = 250_000_000;
+
 /// Configuration for [`approx_er_scores`].
 #[derive(Debug, Clone, Copy)]
 pub struct ApproxErConfig {
@@ -129,6 +135,10 @@ pub fn approx_er_scores(
     if config.epsilon <= 0.0 || !config.epsilon.is_finite() {
         return Err(SparsifyError::InvalidEpsilon(config.epsilon));
     }
+    if !config.cg_tol.is_finite() || config.cg_tol < 0.0 {
+        return Err(SparsifyError::InvalidTolerance(config.cg_tol));
+    }
+    crate::check_edge_bounds(n_nodes, edges)?;
 
     let n_edges = edges.len();
     if n_edges == 0 || n_nodes == 0 {
@@ -151,17 +161,20 @@ pub fn approx_er_scores(
     let mut projection = build_projection(n_nodes, edges, k, config.seed)?;
 
     // Solve L_reg · z_j = y_j in place for each column j (independent → parallel),
-    // avoiding a second n_nodes × k allocation alongside `projection`.
-    projection.par_chunks_mut(n_nodes).for_each(|column| {
-        let solved = conjugate_gradient(
-            &neighbours,
-            &degree,
-            column,
-            config.max_cg_iters,
-            config.cg_tol,
-        );
-        column.copy_from_slice(&solved);
-    });
+    // reusing per-thread scratch vectors so CG never allocates 4×N per column.
+    projection.par_chunks_mut(n_nodes).for_each_init(
+        || CgScratch::new(n_nodes),
+        |scratch, column| {
+            conjugate_gradient_into(
+                &neighbours,
+                &degree,
+                column,
+                config.max_cg_iters,
+                config.cg_tol,
+                scratch,
+            );
+        },
+    );
 
     // R_eff(u, v) ≈ ‖Z[u] − Z[v]‖² over the k projected dimensions.
     Ok(edges
@@ -205,6 +218,9 @@ fn build_projection(
 ) -> Result<Vec<f64>, SparsifyError> {
     let too_large = || SparsifyError::ProjectionTooLarge { n_nodes, k };
     let len = n_nodes.checked_mul(k).ok_or_else(too_large)?;
+    if len > MAX_PROJECTION_ENTRIES {
+        return Err(too_large());
+    }
     let mut projection: Vec<f64> = Vec::new();
     projection.try_reserve_exact(len).map_err(|_| too_large())?;
     projection.resize(len, 0.0);
@@ -226,23 +242,41 @@ fn build_projection(
     Ok(projection)
 }
 
-/// Solve `(L + reg·I) x = b` by conjugate gradient, where `L` is the graph
-/// Laplacian described by `neighbours` and `degree`.
+/// Per-thread scratch buffers for [`conjugate_gradient_into`].
+struct CgScratch {
+    x: Vec<f64>,
+    residual: Vec<f64>,
+    direction: Vec<f64>,
+    ap: Vec<f64>,
+}
+
+impl CgScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            x: vec![0.0; n],
+            residual: vec![0.0; n],
+            direction: vec![0.0; n],
+            ap: vec![0.0; n],
+        }
+    }
+}
+
+/// Solve `(L + reg·I) x = b` by conjugate gradient, writing `x` back into `b`.
 ///
 /// The Laplacian is applied matrix-free: `(L x)[i] = deg(i)·x[i] − Σ_{j∈N(i)} x[j]`.
-/// Returns the solution vector; iterates until the residual norm drops below
-/// `tol` or `max_iters` is reached.
+/// Iterates until the residual norm drops below `tol` or `max_iters` is reached.
 #[allow(
     clippy::suboptimal_flops,
     reason = "plain mul+add (no FMA) keeps CG rounding identical across platforms"
 )]
-fn conjugate_gradient(
+fn conjugate_gradient_into(
     neighbours: &[Vec<usize>],
     degree: &[f64],
-    b: &[f64],
+    b: &mut [f64],
     max_iters: usize,
     tol: f64,
-) -> Vec<f64> {
+    scratch: &mut CgScratch,
+) {
     let n = b.len();
     let matvec = |x: &[f64], out: &mut [f64]| {
         for i in 0..n {
@@ -252,35 +286,34 @@ fn conjugate_gradient(
     };
     let dot = |a: &[f64], c: &[f64]| -> f64 { a.iter().zip(c).map(|(x, y)| x * y).sum() };
 
-    let mut x = vec![0.0; n];
-    let mut residual = b.to_vec(); // r = b − A·0
-    let mut direction = residual.clone();
-    let mut rs_old = dot(&residual, &residual);
-    let mut ap = vec![0.0; n];
+    scratch.x.fill(0.0);
+    scratch.residual.copy_from_slice(b); // r = b − A·0
+    scratch.direction.copy_from_slice(b);
+    let mut rs_old = dot(&scratch.residual, &scratch.residual);
 
     for _ in 0..max_iters {
         if rs_old.sqrt() < tol {
             break;
         }
-        matvec(&direction, &mut ap);
-        let denom = dot(&direction, &ap);
+        matvec(&scratch.direction, &mut scratch.ap);
+        let denom = dot(&scratch.direction, &scratch.ap);
         if denom.abs() < f64::MIN_POSITIVE {
             break;
         }
         let alpha = rs_old / denom;
         for i in 0..n {
-            x[i] += alpha * direction[i];
-            residual[i] -= alpha * ap[i];
+            scratch.x[i] += alpha * scratch.direction[i];
+            scratch.residual[i] -= alpha * scratch.ap[i];
         }
-        let rs_new = dot(&residual, &residual);
+        let rs_new = dot(&scratch.residual, &scratch.residual);
         let beta = rs_new / rs_old;
         for i in 0..n {
-            direction[i] = residual[i] + beta * direction[i];
+            scratch.direction[i] = scratch.residual[i] + beta * scratch.direction[i];
         }
         rs_old = rs_new;
     }
 
-    x
+    b.copy_from_slice(&scratch.x);
 }
 
 #[cfg(test)]

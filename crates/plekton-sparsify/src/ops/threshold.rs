@@ -14,18 +14,24 @@ use super::cmp_score_asc;
 /// If `num_keep >= scores.len()` every edge is kept.
 pub fn select(scores: &[f64], num_keep: usize, keep_lowest: bool) -> Vec<bool> {
     let n_edges = scores.len();
+    if num_keep == 0 {
+        return vec![false; n_edges];
+    }
     if num_keep >= n_edges {
         return vec![true; n_edges];
     }
 
     let mut order: Vec<usize> = (0..n_edges).collect();
     let selected = if keep_lowest {
-        order.sort_by(|&a, &b| cmp_score_asc(scores[a], scores[b]).then(a.cmp(&b)));
+        order.select_nth_unstable_by(num_keep - 1, |&a, &b| {
+            cmp_score_asc(scores[a], scores[b]).then(a.cmp(&b))
+        });
         &order[..num_keep]
     } else {
         // Ascending order with NaN first so the highest-scoring tail never picks NaN
         // over finite scores while preserving historical tie-breaking on finite ties.
-        order.sort_by(|&a, &b| {
+        let split = n_edges - num_keep;
+        order.select_nth_unstable_by(split, |&a, &b| {
             let score_ord = match (scores[a].is_nan(), scores[b].is_nan()) {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Less,
@@ -34,7 +40,7 @@ pub fn select(scores: &[f64], num_keep: usize, keep_lowest: bool) -> Vec<bool> {
             };
             score_ord.then(a.cmp(&b))
         });
-        &order[n_edges - num_keep..]
+        &order[split..]
     };
 
     let mut mask = vec![false; n_edges];

@@ -44,6 +44,9 @@ fn sampling_rng(seed: u64) -> ChaCha8Rng {
 /// edge is kept.
 pub fn select(scores: &[f64], num_keep: usize, seed: u64) -> Vec<bool> {
     let n_edges = scores.len();
+    if num_keep == 0 {
+        return vec![false; n_edges];
+    }
     if num_keep >= n_edges {
         return vec![true; n_edges];
     }
@@ -61,7 +64,7 @@ pub fn select(scores: &[f64], num_keep: usize, seed: u64) -> Vec<bool> {
         .collect();
 
     // Largest keys win; ties break by ascending index for determinism.
-    keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    keyed.select_nth_unstable_by(num_keep - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
     let mut mask = vec![false; n_edges];
     for &(_, edge_index) in &keyed[..num_keep] {
