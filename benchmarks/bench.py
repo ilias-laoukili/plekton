@@ -24,7 +24,6 @@ import importlib.util
 import json
 import os
 import platform
-import resource
 import statistics
 import subprocess
 import sys
@@ -32,10 +31,20 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
+
+_RESOURCE: Any
+try:
+    import resource as _resource
+
+    _RESOURCE = _resource
+except ImportError:  # pragma: no cover - Windows
+    _RESOURCE = None
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+_T = TypeVar("_T")
 
 _K = 5
 _AVG_DEGREE = 10.0
@@ -56,27 +65,34 @@ class BenchRow:
 
 
 def _peak_mib() -> float:
-    """Peak resident set size of the current process in MiB."""
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    """Peak resident set size of the current process in MiB, or NaN on Windows."""
+    if _RESOURCE is None:
+        return float("nan")
+    peak = float(_RESOURCE.getrusage(_RESOURCE.RUSAGE_SELF).ru_maxrss)
     divisor = float(2**20) if sys.platform == "darwin" else float(2**10)
     return peak / divisor
 
 
-def _time_median_ms(fn: Callable[[], object], reps: int) -> float:
-    """Warm up once, then return the median wall-clock duration in milliseconds."""
+def _time_median_ms(fn: Callable[[], _T], reps: int) -> tuple[float, _T]:
+    """Warm up once, then return ``(median_ms, last_result)``."""
     fn()
     samples: list[float] = []
+    last: _T | None = None
     was_enabled = gc.isenabled()
     gc.disable()
     try:
         for _ in range(reps):
+            last = None
             start = time.perf_counter()
-            fn()
+            last = fn()
             samples.append((time.perf_counter() - start) * 1_000.0)
     finally:
         if was_enabled:
             gc.enable()
-    return statistics.median(samples)
+    if last is None:
+        msg = "reps must be >= 1"
+        raise ValueError(msg)
+    return statistics.median(samples), last
 
 
 def _sbm_probs(n_nodes: int) -> tuple[float, float]:
@@ -136,8 +152,10 @@ def _worker_sbm(n_nodes: int, reps: int) -> BenchRow:
     import plekton  # noqa: PLC0415
 
     p_in, p_out = _sbm_probs(n_nodes)
-    graph = plekton.generate_sbm(n_nodes, _K, p_in, p_out, seed=_SEED)
-    ms = _time_median_ms(lambda: plekton.generate_sbm(n_nodes, _K, p_in, p_out, seed=_SEED), reps)
+    ms, graph = _time_median_ms(
+        lambda: plekton.generate_sbm(n_nodes, _K, p_in, p_out, seed=_SEED),
+        reps,
+    )
     return BenchRow("SBM (sparse)", "plekton", n_nodes, graph.n_edges, ms, _peak_mib())
 
 
@@ -145,8 +163,7 @@ def _worker_dcsbm(n_nodes: int, reps: int) -> BenchRow:
     import plekton  # noqa: PLC0415
 
     p_in, p_out = _sbm_probs(n_nodes)
-    graph = plekton.generate_sbm(n_nodes, _K, p_in, p_out, theta_exponent=2.5, seed=_SEED)
-    ms = _time_median_ms(
+    ms, graph = _time_median_ms(
         lambda: plekton.generate_sbm(n_nodes, _K, p_in, p_out, theta_exponent=2.5, seed=_SEED),
         reps,
     )
@@ -163,16 +180,7 @@ def _worker_dcsbm(n_nodes: int, reps: int) -> BenchRow:
 def _worker_csbm(n_nodes: int, reps: int) -> BenchRow:
     import plekton  # noqa: PLC0415
 
-    graph = plekton.generate_csbm(
-        n_nodes,
-        _K,
-        _HOMOPHILY,
-        _AVG_DEGREE,
-        feat_dim=32,
-        mu=1.5,
-        seed=_SEED,
-    )
-    ms = _time_median_ms(
+    ms, graph = _time_median_ms(
         lambda: plekton.generate_csbm(
             n_nodes,
             _K,
@@ -190,8 +198,7 @@ def _worker_csbm(n_nodes: int, reps: int) -> BenchRow:
 def _worker_ba(n_nodes: int, reps: int) -> BenchRow:
     import plekton  # noqa: PLC0415
 
-    graph = plekton.generate_ba(n_nodes, m=5, m0=5, n_communities=_K, seed=_SEED)
-    ms = _time_median_ms(
+    ms, graph = _time_median_ms(
         lambda: plekton.generate_ba(n_nodes, m=5, m0=5, n_communities=_K, seed=_SEED),
         reps,
     )
@@ -204,8 +211,10 @@ def _worker_nx_sbm(n_nodes: int, reps: int) -> BenchRow:
     p_in, p_out = _sbm_probs(n_nodes)
     block_sizes = [n_nodes // _K] * _K
     probs = [[p_in if i == j else p_out for j in range(_K)] for i in range(_K)]
-    graph = nx.stochastic_block_model(block_sizes, probs, seed=_SEED)
-    ms = _time_median_ms(lambda: nx.stochastic_block_model(block_sizes, probs, seed=_SEED), reps)
+    ms, graph = _time_median_ms(
+        lambda: nx.stochastic_block_model(block_sizes, probs, seed=_SEED),
+        reps,
+    )
     return BenchRow(
         "SBM (sparse)",
         "networkx",
@@ -226,14 +235,7 @@ def _worker_mixing(n_nodes: int, reps: int) -> BenchRow:
     degrees = [6] * n_nodes
     attrs = {"sex": sex, "age": age}
     targets = {"sex": {"within": 0.2}, "age": {"within": 0.75}}
-    res = plekton.mixing_graph(
-        n_nodes,
-        attributes=attrs,
-        degrees=degrees,
-        mixing=targets,
-        seed=_SEED,
-    )
-    ms = _time_median_ms(
+    ms, res = _time_median_ms(
         lambda: plekton.mixing_graph(
             n_nodes,
             attributes=attrs,
@@ -258,7 +260,7 @@ def _worker_sparsify(n_nodes: int, reps: int) -> BenchRow:
 
     p_in, p_out = _sbm_probs(n_nodes)
     graph = plekton.generate_sbm(n_nodes, _K, p_in, p_out, seed=_SEED)
-    ms = _time_median_ms(
+    ms, _ = _time_median_ms(
         lambda: plekton.sparsify.approx_effective_resistance(graph, seed=_SEED),
         reps,
     )
