@@ -32,7 +32,11 @@ where
 {
     let mut out = Extraction::default();
     let mut seen = 0usize;
+    let mut raw_lines = 0usize;
+    let mut first_line = true;
     let mut raw: Vec<u8> = Vec::new();
+    // Cap total raw lines (including blank ones) so an infinite stream of empty lines cannot spin.
+    let max_raw_lines = limits.max_records.saturating_mul(2).max(1_024);
 
     loop {
         raw.clear();
@@ -57,9 +61,24 @@ where
                 knob: "MAX_LINE_BYTES",
             });
         }
+        raw_lines += 1;
+        if raw_lines > max_raw_lines {
+            return Err(AdapterError::TooLarge {
+                seen: raw_lines,
+                limit: max_raw_lines,
+                unit: "raw lines",
+                knob: "max_records",
+            });
+        }
 
-        let line = String::from_utf8_lossy(&raw);
-        let line = line.trim();
+        let decoded = String::from_utf8_lossy(&raw);
+        let stripped = if first_line {
+            first_line = false;
+            decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded)
+        } else {
+            &decoded
+        };
+        let line = stripped.trim();
         if line.is_empty() {
             continue;
         }

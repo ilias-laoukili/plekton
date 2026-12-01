@@ -7,10 +7,8 @@
 //! accounts, devices, or any domain-specific entity types identically.
 //! processes, or two kinds invented in a test, and a test proves exactly that.
 
-use std::collections::BTreeMap;
-
-use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{AdapterError, Attrs, Entity, Extraction, Limits, Relation};
 
@@ -190,7 +188,10 @@ pub fn build_bounded(
         let disagrees = entities.get(existing).is_some_and(|kept: &Entity| {
             kept.kind != entity.kind || attrs_conflict(&kept.attrs, &entity.attrs)
         });
-        if disagrees && diagnostics.conflicting_entity_ids.len() < MAX_EXAMPLES {
+        if disagrees
+            && diagnostics.conflicting_entity_ids.len() < MAX_EXAMPLES
+            && !diagnostics.conflicting_entity_ids.contains(&entity.id)
+        {
             diagnostics.conflicting_entity_ids.push(entity.id);
         }
     }
@@ -208,7 +209,9 @@ pub fn build_bounded(
                 } else {
                     relation.src
                 };
-                diagnostics.unresolved_examples.push(missing);
+                if !diagnostics.unresolved_examples.contains(&missing) {
+                    diagnostics.unresolved_examples.push(missing);
+                }
             }
             continue;
         };
@@ -238,7 +241,7 @@ pub fn build_bounded(
     })
 }
 
-/// [`build_bounded`] with the default limits, for callers that hold small inputs.
+/// [`build_bounded`] with unbounded limits (`usize::MAX`), for callers that hold small inputs.
 ///
 /// # Panics
 /// Never in practice — but it discards the limit error, so prefer [`build_bounded`] on any
@@ -342,20 +345,26 @@ fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Me
         }
     }
 
-    // Stable order: degree descending, then id ascending. The tie-break is what makes the
-    // reported hubs identical across runs on equal-degree nodes.
-    let mut ranked: Vec<usize> = (0..n).collect();
-    ranked.sort_by(|&a, &b| {
+    // Stable order: degree descending, then id ascending. Select only top_hubs in O(N + k log k).
+    let cmp_hub = |&a: &usize, &b: &usize| {
         let (da, db) = (degree.get(a).copied(), degree.get(b).copied());
         db.cmp(&da).then_with(|| {
             let left = entities.get(a).map(|e| e.id.as_str());
             let right = entities.get(b).map(|e| e.id.as_str());
             left.cmp(&right)
         })
-    });
+    };
+    let mut ranked: Vec<usize> = (0..n).collect();
+    let keep_hubs = top_hubs.min(n);
+    if keep_hubs > 0 && keep_hubs < n {
+        ranked.select_nth_unstable_by(keep_hubs - 1, cmp_hub);
+        ranked[..keep_hubs].sort_by(cmp_hub);
+    } else if keep_hubs > 0 {
+        ranked.sort_by(cmp_hub);
+    }
     let top: Vec<Hub> = ranked
         .iter()
-        .take(top_hubs)
+        .take(keep_hubs)
         .filter_map(|&i| {
             let entity = entities.get(i)?;
             Some(Hub {
@@ -366,41 +375,49 @@ fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Me
         })
         .collect();
 
+    // Simple undirected edges (no self-loops, no duplicate/parallel relations)
+    // for all simple-graph metrics.
+    let mut simple_edges: Vec<(usize, usize)> = edges
+        .iter()
+        .filter(|&&(u, v)| u != v && u < n && v < n)
+        .map(|&(u, v)| (u.min(v), u.max(v)))
+        .collect();
+    simple_edges.sort_unstable();
+    simple_edges.dedup();
+
     // Recorded so a reader can tell "not applicable" from "too big to compute" — both of
     // which otherwise arrive as a bare null.
     let mut metrics_skipped = skipped_by_size(n, edges.len(), kind_index.len());
 
-    let transitivity = plekton_metrics::transitivity::transitivity(n, edges);
+    let transitivity = plekton_metrics::transitivity::transitivity(n, &simple_edges);
     if transitivity.is_none() && n <= plekton_metrics::transitivity::TRANSITIVITY_THRESHOLD {
         metrics_skipped.push(SkippedMetric::undefined(
             "transitivity",
             "no node has two neighbours, so there is no open triplet to be a fraction of",
         ));
     }
-    let degree_assortativity = plekton_metrics::assortativity::degree_assortativity(n, edges);
+    let degree_assortativity =
+        plekton_metrics::assortativity::degree_assortativity(n, &simple_edges);
     if degree_assortativity.is_none() {
-        metrics_skipped.push(SkippedMetric::undefined(
-            "degree_assortativity",
-            "every relation joins the same degree pair, so there is no variance to correlate",
-        ));
+        let reason = if simple_edges.is_empty() {
+            "there are no simple relations to correlate"
+        } else {
+            "every relation joins the same degree pair, so there is no variance to correlate"
+        };
+        metrics_skipped.push(SkippedMetric::undefined("degree_assortativity", reason));
     }
 
-    let mut simple_edges: Vec<(usize, usize)> = edges
-        .iter()
-        .filter(|&&(u, v)| u != v)
-        .map(|&(u, v)| (u.min(v), u.max(v)))
-        .collect();
-    simple_edges.sort_unstable();
-    simple_edges.dedup();
+    let (connected_components, largest) = component_stats(n, &simple_edges);
 
     Metrics {
         n_entities: n,
         n_relations: edges.len(),
-        connected_components: plekton_metrics::components::count_components(n, edges),
-        largest_component: largest_component(n, edges),
+        connected_components,
+        largest_component: largest,
         density: plekton_metrics::density::density(n, simple_edges.len()),
         clustering_coefficient: plekton_metrics::clustering::compute_clustering_coefficient(
-            n, edges,
+            n,
+            &simple_edges,
         ),
         transitivity,
         degree_assortativity,
@@ -418,48 +435,40 @@ fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Me
 }
 
 /// Union-find root, with path halving so repeated lookups stay near-flat.
-fn find(parent: &mut [usize], mut node: usize) -> usize {
-    while parent.get(node).copied().unwrap_or(node) != node {
-        let grandparent = parent
-            .get(parent.get(node).copied().unwrap_or(node))
-            .copied()
-            .unwrap_or(node);
-        if let Some(slot) = parent.get_mut(node) {
-            *slot = grandparent;
-        }
-        node = grandparent;
+const fn find(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
     }
     node
 }
 
-/// Size of the biggest connected component, via union-find.
-///
-/// `graph-metrics` counts components but does not size them, and the difference between one
-/// giant component and many small ones is most of what "is this graph connected?" means.
-fn largest_component(n: usize, edges: &[(usize, usize)]) -> usize {
+/// Connected-component count and largest component size in one union-find pass.
+fn component_stats(n: usize, edges: &[(usize, usize)]) -> (usize, usize) {
     if n == 0 {
-        return 0;
+        return (0, 0);
     }
     let mut parent: Vec<usize> = (0..n).collect();
+    let mut size: Vec<usize> = vec![1; n];
+    let mut components = n;
+    let mut largest = 1usize;
 
     for &(a, b) in edges {
-        if a >= n || b >= n {
+        if a >= n || b >= n || a == b {
             continue;
         }
         let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
         if ra != rb {
-            if let Some(slot) = parent.get_mut(ra) {
-                *slot = rb;
+            parent[ra] = rb;
+            size[rb] += size[ra];
+            components -= 1;
+            if size[rb] > largest {
+                largest = size[rb];
             }
         }
     }
 
-    let mut sizes: HashMap<usize, usize> = HashMap::new();
-    for node in 0..n {
-        let root = find(&mut parent, node);
-        *sizes.entry(root).or_insert(0) += 1;
-    }
-    sizes.values().copied().max().unwrap_or(0)
+    (components, largest)
 }
 
 #[cfg(test)]

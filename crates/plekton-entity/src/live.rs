@@ -158,20 +158,24 @@ impl LiveWindow {
     /// that refuses to start is less useful than one that tells you its width.
     #[must_use]
     pub fn new(seconds: f64, top_hubs: usize, limits: Limits) -> Self {
-        let seconds = if seconds.is_finite() && seconds > 0.0 {
-            seconds
+        let clamped_s = if seconds.is_finite() && seconds > 0.0 {
+            seconds.clamp(1e-9, 9_223_372_036.0)
         } else {
             1.0
         };
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "a window in seconds is far inside i64 nanoseconds, and the truncation is \
-                      sub-nanosecond"
+            reason = "clamped_s is in [1e-9, 9.22e9], strictly inside i64 nanoseconds"
         )]
-        let window_nanos = (seconds * 1e9) as i64;
+        let window_nanos = ((clamped_s * 1e9) as i64).max(1);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "window width in seconds is diagnostic metadata"
+        )]
+        let seconds = window_nanos as f64 / 1e9;
         Self {
             seconds,
-            window_nanos: window_nanos.max(1),
+            window_nanos,
             top_hubs,
             limits,
             start: None,
@@ -219,10 +223,11 @@ impl LiveWindow {
             return self.absorb(timed).map(|()| None);
         }
 
-        // Past the window. Close it, then open the one this observation belongs to — skipping
-        // any empty windows between, since a window with nothing in it is not a sample.
-        let closed = self.close_current(start)?;
+        // Past the window. Close it, then advance the window start even if building
+        // the closed window failed so stale dropped counts and timestamps never leak.
+        let closed = self.close_current(start);
         self.start = Some(timed.at_nanos);
+        let closed = closed?;
         self.absorb(timed)?;
         Ok(Some(closed))
     }
@@ -230,23 +235,55 @@ impl LiveWindow {
     /// Add to the open window, refusing before allocating past the budget.
     fn absorb(&mut self, timed: Timed) -> Result<(), LiveError> {
         // PROJECT FIRST. Nothing below this line grows the window past the ceiling.
-        let projected = self.pending.relations.len() + timed.relations.len();
-        if projected > MAX_WINDOW_RELATIONS {
+        let projected_rels = self
+            .pending
+            .relations
+            .len()
+            .saturating_add(timed.relations.len());
+        if projected_rels > MAX_WINDOW_RELATIONS {
             return Err(LiveError::WindowBudget {
-                projected,
+                projected: projected_rels,
                 budget: MAX_WINDOW_RELATIONS,
                 window_s: self.seconds,
             });
         }
+        let projected_records = self.pending.records_parsed.saturating_add(1);
+        if projected_records > self.limits.max_records {
+            return Err(LiveError::Build(AdapterError::TooLarge {
+                seen: projected_records,
+                limit: self.limits.max_records,
+                unit: "records in one window",
+                knob: "max_records",
+            }));
+        }
+        let max_pending_entities = self
+            .limits
+            .max_entities
+            .max(MAX_WINDOW_RELATIONS)
+            .saturating_mul(2);
+        let projected_entities = self
+            .pending
+            .entities
+            .len()
+            .saturating_add(timed.entities.len());
+        if projected_entities > max_pending_entities {
+            return Err(LiveError::Build(AdapterError::TooLarge {
+                seen: projected_entities,
+                limit: max_pending_entities,
+                unit: "entity observations in one window",
+                knob: "max_entities",
+            }));
+        }
         self.pending.entities.extend(timed.entities);
         self.pending.relations.extend(timed.relations);
-        self.pending.records_parsed += 1;
+        self.pending.records_parsed = projected_records;
         Ok(())
     }
 
     /// Close the open window and hand back its graph.
     fn close_current(&mut self, start: i64) -> Result<Closed, LiveError> {
         let extraction = std::mem::take(&mut self.pending);
+        let dropped = std::mem::take(&mut self.dropped);
         let mut graph =
             build_bounded(extraction, self.top_hubs, self.limits).map_err(LiveError::Build)?;
         let entities = graph.metrics.n_entities;
@@ -258,15 +295,27 @@ impl LiveWindow {
             graph.metrics.transitivity = None;
             graph.metrics.degree_assortativity = None;
             graph.metrics.clustering_coefficient = None;
-            graph.metrics.metrics_skipped.push(SkippedMetric::new(
-                "transitivity, degree_assortativity, clustering_coefficient",
-                format!(
-                    "this window holds {entities} entit(ies) and {relations} relation(s), \
-                     below the {MIN_WINDOW_ENTITIES}/{MIN_WINDOW_RELATIONS} floor at which \
-                     whole-graph structure is interpretable. Widen the window rather than \
-                     reading these"
-                ),
-            ));
+            let withheld = [
+                "transitivity",
+                "degree_assortativity",
+                "clustering_coefficient",
+            ];
+            graph
+                .metrics
+                .metrics_skipped
+                .retain(|s| !withheld.contains(&s.metric.as_str()));
+            let reason = format!(
+                "this window holds {entities} entit(ies) and {relations} relation(s), \
+                 below the {MIN_WINDOW_ENTITIES}/{MIN_WINDOW_RELATIONS} floor at which \
+                 whole-graph structure is interpretable. Widen the window rather than \
+                 reading these"
+            );
+            for metric in withheld {
+                graph
+                    .metrics
+                    .metrics_skipped
+                    .push(SkippedMetric::new(metric, reason.clone()));
+            }
         }
 
         let closed = Closed {
@@ -275,7 +324,7 @@ impl LiveWindow {
             window_index: self.index,
             window_start_nanos: start,
             graph,
-            dropped: std::mem::take(&mut self.dropped),
+            dropped,
         };
         self.index += 1;
         Ok(closed)
@@ -289,7 +338,10 @@ impl LiveWindow {
         let Some(start) = self.start.take() else {
             return Ok(None);
         };
-        if self.pending.entities.is_empty() && self.pending.relations.is_empty() {
+        if self.pending.entities.is_empty()
+            && self.pending.relations.is_empty()
+            && self.dropped.is_empty()
+        {
             return Ok(None);
         }
         self.close_current(start).map(Some)

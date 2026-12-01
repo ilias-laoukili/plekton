@@ -219,16 +219,20 @@ fn instant(at: &str, base: &str) -> Result<i64, JoinError> {
             .and_then(|stamp| stamp.timestamp_nanos_opt())
             .ok_or_else(unparseable),
         "unix_seconds" => {
+            // `i64::MAX` is 2^63 - 1; 2^63 as f64 is exact (`9.223372036854776e18`),
+            // so strict `<` guarantees the cast cannot saturate.
+            const MIN_NS: f64 = -9_223_372_036_854_775_808.0;
+            const MAX_NS_EXCL: f64 = 9_223_372_036_854_775_808.0;
             let seconds: f64 = at.parse().map_err(|_| unparseable())?;
-            if !seconds.is_finite() {
+            let nanos = seconds * 1e9;
+            if !nanos.is_finite() || !(MIN_NS..MAX_NS_EXCL).contains(&nanos) {
                 return Err(unparseable());
             }
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "a wall clock in seconds is far inside i64 nanoseconds, and the \
-                          truncation is sub-nanosecond"
+                reason = "range-checked strictly inside i64 nanoseconds above"
             )]
-            Ok((seconds * 1e9) as i64)
+            Ok(nanos as i64)
         }
         _ => Err(JoinError::IncomparableTimeBase {
             domain: String::new(),
@@ -254,19 +258,31 @@ fn observations(extraction: &Extraction) -> Result<Reduced, JoinError> {
     let mut out = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     for relation in &extraction.relations {
-        let (Some(at), Some(base)) = (
-            relation.attrs.get(AT).and_then(serde_json::Value::as_str),
-            relation
-                .attrs
-                .get(TIME_BASE)
-                .and_then(serde_json::Value::as_str),
-        ) else {
+        let Some(at_val) = relation.attrs.get(AT) else {
             continue;
+        };
+        let at_owned: String;
+        let at: &str = match at_val {
+            serde_json::Value::String(s) => s.as_str(),
+            serde_json::Value::Number(n) => {
+                at_owned = n.to_string();
+                at_owned.as_str()
+            }
+            _ => continue,
         };
         sources.push(relation.src.clone());
         let Some(qualified) = parse(&relation.dst) else {
             return Err(JoinError::UnqualifiedId {
                 id: relation.dst.clone(),
+            });
+        };
+        let Some(base) = relation
+            .attrs
+            .get(TIME_BASE)
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(JoinError::UnstatedTimeBase {
+                domain: qualified.domain.to_owned(),
             });
         };
         match base {
@@ -410,13 +426,14 @@ pub fn co_occurrence(
             };
             pairs.insert(pair);
             let mut edge = Relation::new(&other.id, &sorted[right].id, kind);
-            let gap_ns = sorted[right].at_nanos.saturating_sub(other.at_nanos);
-            edge.attrs.insert(
-                "gap_s".to_owned(),
-                serde_json::json!(
-                    f64::from(i32::try_from(gap_ns / 1_000_000).unwrap_or(i32::MAX)) / 1000.0
-                ),
-            );
+            let delta_nanos = i128::from(sorted[right].at_nanos) - i128::from(other.at_nanos);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "gap_s is a floating-point diagnostic in seconds"
+            )]
+            let gap_seconds = delta_nanos as f64 / 1e9;
+            edge.attrs
+                .insert("gap_s".to_owned(), serde_json::json!(gap_seconds));
             edges.push(edge);
         }
     }
@@ -516,11 +533,8 @@ pub fn calibrate(
             max_under_chance: 0,
         });
     };
-    let span = last.at_nanos.saturating_sub(first.at_nanos);
-    if span <= 0 || rounds == 0 {
-        // Every observation shares one instant, so there is nothing to rotate: shifting a
-        // single point in time by anything lands on the same point. Reported as zero rounds
-        // rather than as a mean of zero, which would read as "chance produces nothing".
+    let span_wide = i128::from(last.at_nanos) - i128::from(first.at_nanos);
+    if span_wide <= 0 || rounds == 0 {
         return Ok(Calibration {
             observed,
             rounds: 0,
@@ -529,45 +543,45 @@ pub fn calibrate(
         });
     }
 
+    // Assign dense domain ids once so each calibration round works on `(at_nanos, domain_id)`
+    // instead of cloning every `Observed`'s three heap Strings per round.
     let anchor_domain = first.domain.as_str();
-    let non_anchor: std::collections::BTreeSet<&str> = sorted
+    let mut domain_ids: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    domain_ids.insert(anchor_domain, 0);
+    for o in &sorted {
+        let next = domain_ids.len();
+        domain_ids.entry(o.domain.as_str()).or_insert(next);
+    }
+    let n_domains = domain_ids.len();
+    let compact_rows: Vec<(i64, usize)> = sorted
         .iter()
-        .map(|o| o.domain.as_str())
-        .filter(|&d| d != anchor_domain)
-        .collect();
-    let domain_slot: std::collections::HashMap<&str, usize> = non_anchor
-        .into_iter()
-        .enumerate()
-        .map(|(idx, domain)| (domain, idx))
+        .map(|o| (o.at_nanos, domain_ids[o.domain.as_str()]))
         .collect();
 
-    let span_wide = i128::from(span);
+    let mut shifted: Vec<(i64, usize)> = Vec::with_capacity(compact_rows.len());
+    let mut per_domain = vec![0usize; n_domains];
+    let modulus = span_wide + 1;
     let mut total = 0usize;
     let mut max = 0usize;
     for round in 1..=rounds {
         let round_wide = i128::try_from(round).unwrap_or(1);
-        let mut shifted: Vec<Observed> = sorted
-            .iter()
-            .map(|observation| {
-                let mut moved = observation.clone();
-                if let Some(&slot) = domain_slot.get(moved.domain.as_str()) {
-                    // Distinct denominator `rounds + 1 + slot` per non-anchor domain guarantees
-                    // every offset is strictly in (0, span), never overflows i64, and breaks
-                    // lockstep alignment when 3+ domains are present.
-                    let denom =
-                        i128::try_from(rounds.saturating_add(1).saturating_add(slot)).unwrap_or(2);
-                    let offset = (span_wide * round_wide) / denom;
-                    let from_start = i128::from(moved.at_nanos.saturating_sub(first.at_nanos));
-                    let rotated = (from_start + offset) % span_wide;
-                    moved.at_nanos = first
-                        .at_nanos
-                        .saturating_add(i64::try_from(rotated).unwrap_or(0));
-                }
-                moved
-            })
-            .collect();
-        shifted.sort_by(|a, b| a.at_nanos.cmp(&b.at_nanos).then_with(|| a.id.cmp(&b.id)));
-        let count = project(&shifted, window_nanos);
+        shifted.clear();
+        for &(at_nanos, dom_id) in &compact_rows {
+            let new_ns = if dom_id == 0 {
+                at_nanos
+            } else {
+                let slot = dom_id - 1;
+                let denom =
+                    i128::try_from(rounds.saturating_add(1).saturating_add(slot)).unwrap_or(2);
+                let offset = ((span_wide * round_wide) / denom).max(1);
+                let from_start = i128::from(at_nanos) - i128::from(first.at_nanos);
+                let rotated = (from_start + offset) % modulus;
+                i64::try_from(i128::from(first.at_nanos) + rotated).unwrap_or(at_nanos)
+            };
+            shifted.push((new_ns, dom_id));
+        }
+        shifted.sort_unstable_by_key(|&(at_nanos, _)| at_nanos);
+        let count = project_compact(&shifted, window_nanos, &mut per_domain);
         total = total.saturating_add(count);
         max = max.max(count);
     }
@@ -583,6 +597,26 @@ pub fn calibrate(
         mean_under_chance: mean,
         max_under_chance: max,
     })
+}
+
+/// Fast sliding-window cross-domain pair counter over compact `(at_nanos, domain_id)` rows.
+fn project_compact(sorted: &[(i64, usize)], window_nanos: i64, counts: &mut [usize]) -> usize {
+    counts.fill(0);
+    let mut left = 0usize;
+    let mut in_window = 0usize;
+    let mut pairs = 0usize;
+    for right in 0..sorted.len() {
+        let (right_ns, right_dom) = sorted[right];
+        while right_ns.saturating_sub(sorted[left].0) > window_nanos {
+            counts[sorted[left].1] -= 1;
+            in_window -= 1;
+            left += 1;
+        }
+        pairs = pairs.saturating_add(in_window - counts[right_dom]);
+        counts[right_dom] += 1;
+        in_window += 1;
+    }
+    pairs
 }
 
 #[cfg(test)]

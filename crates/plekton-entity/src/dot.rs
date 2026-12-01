@@ -38,6 +38,7 @@ fn escape(text: &str) -> String {
         .replace('"', "\\\"")
         .replace('\r', "\\r")
         .replace('\n', "\\n")
+        .replace('\0', "\\0")
 }
 
 /// The part of an id a reader reads, for the label.
@@ -57,7 +58,7 @@ fn short_label(id: &str) -> &str {
 /// reader will see. Below it, saying nothing is right.
 fn dominating_hub(graph: &StructuredGraph) -> Option<(&str, usize)> {
     let hub = graph.metrics.top_hubs.first()?;
-    (graph.metrics.n_relations >= 2 && hub.degree * 2 > graph.metrics.n_relations)
+    (graph.metrics.n_relations >= 2 && hub.degree.saturating_mul(2) > graph.metrics.n_relations)
         .then_some((hub.id.as_str(), hub.degree))
 }
 
@@ -101,7 +102,7 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
     // advice, because the point is to know before spending a render rather than after seeing the
     // result. Only when a node actually dominates — a standing warning is one nobody reads.
     if let Some(hub) = dominating_hub(graph) {
-        let safe_hub = hub.0.replace(['\r', '\n'], " ");
+        let safe_hub = hub.0.replace(['\r', '\n', '\0'], " ");
         let _ = writeln!(
             out,
             "// ONE HUB: `{}` touches {} of the {} relations here, so this will lay out as a \
@@ -116,18 +117,21 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
     out.push_str("  edge  [color=\"#88888899\", fontname=\"Helvetica\", fontsize=8];\n\n");
 
     // Colour by kind, assigned in the order kinds first appear so the same input always
-    // yields the same file — a diff between two renderings has to mean the graph changed.
+    // yields the same file — O(N) via HashMap while keeping deterministic first-seen order.
     let mut kinds: Vec<&str> = Vec::new();
+    let mut kind_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for entity in &graph.entities {
-        if !kinds.contains(&entity.kind.as_str()) {
-            kinds.push(entity.kind.as_str());
-        }
+        let kind = entity.kind.as_str();
+        kind_index.entry(kind).or_insert_with(|| {
+            let idx = kinds.len();
+            kinds.push(kind);
+            idx
+        });
     }
     let colour_of = |kind: &str| -> &'static str {
-        kinds
-            .iter()
-            .position(|known| *known == kind)
-            .map_or(PALETTE[0], |index| PALETTE[index % PALETTE.len()])
+        kind_index
+            .get(kind)
+            .map_or(PALETTE[0], |&index| PALETTE[index % PALETTE.len()])
     };
 
     for (index, entity) in graph.entities.iter().enumerate() {

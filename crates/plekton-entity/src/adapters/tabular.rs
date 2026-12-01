@@ -19,6 +19,7 @@ use std::io::BufRead;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::adapters::lines::MAX_LINE_BYTES;
 use crate::model::{Adapter, AdapterError, Entity, Extraction, Limits, Relation};
 
 /// One column that becomes an entity.
@@ -69,46 +70,10 @@ pub struct TabularConfig {
     pub delimiter: Option<String>,
 }
 
-/// Reads delimited tables under a caller-supplied column mapping.
-#[derive(Debug, Clone)]
-pub struct TabularAdapter {
-    config: TabularConfig,
-}
-
-impl TabularAdapter {
-    /// The kind declared for a column, when one is.
-    fn kind_of(&self, column: &str) -> Option<&str> {
-        self.config
-            .entities
-            .iter()
-            .find(|spec| spec.column == column)
-            .map(|spec| spec.kind.as_str())
-    }
-
-    /// `<domain>:<kind>:<value>`, with the domain the caller declared.
-    ///
-    /// Both halves come from a config file at run time. The separator is stripped from them
-    /// rather than refused, because a caller who wrote `kind: "ip:host"` meant one kind and
-    /// refusing the whole run over a punctuation choice helps nobody — while letting it through
-    /// would make the id parse into a different domain than the one declared.
-    fn qualify(&self, kind: &str, value: &str) -> String {
-        let domain = self.config.domain.replace(crate::namespace::SEPARATOR, "_");
-        let kind = kind.replace(crate::namespace::SEPARATOR, "_");
-        format!(
-            "{domain}{}{kind}{}{value}",
-            crate::namespace::SEPARATOR,
-            crate::namespace::SEPARATOR
-        )
-    }
-
-    /// Build an adapter for `config`.
-    ///
-    /// # Errors
-    /// [`AdapterError::Unusable`] if the mapping could not produce anything — no entity
-    /// columns at all, or a delimiter that is not a single byte. A mapping that yields
-    /// nothing is a mistake worth reporting up front rather than an empty graph later.
-    pub fn new(config: TabularConfig) -> Result<Self, AdapterError> {
-        if config.domain.trim().is_empty() {
+impl TabularConfig {
+    /// Validate invariants shared by [`TabularAdapter`] and [`super::jsonl::JsonlAdapter`].
+    pub(crate) fn validate(&self) -> Result<(), AdapterError> {
+        if self.domain.trim().is_empty() {
             return Err(AdapterError::Unusable(
                 "the mapping declares no `domain`, and a table has none of its own. Every id \
                  this adapter mints is `<domain>:<kind>:<value>`, and the domain is the one part \
@@ -118,20 +83,83 @@ impl TabularAdapter {
                     .to_owned(),
             ));
         }
-        if config.entities.is_empty() {
+        if self.entities.is_empty() {
             return Err(AdapterError::Unusable(
                 "the mapping declares no entity columns, so no graph could be built; \
                  give at least one { column, kind }"
                     .to_owned(),
             ));
         }
-        if let Some(delimiter) = &config.delimiter {
+        for spec in &self.entities {
+            if spec.column.trim().is_empty() || spec.kind.trim().is_empty() {
+                return Err(AdapterError::Unusable(
+                    "every entity mapping requires a non-empty `column` and `kind`".to_owned(),
+                ));
+            }
+        }
+        for spec in &self.relations {
+            if self.kind_of(&spec.from).is_none() || self.kind_of(&spec.to).is_none() {
+                return Err(AdapterError::Unusable(format!(
+                    "the relation `{}` joins `{}` to `{}`, and at least one of those is not \
+                     declared as an entity column. An endpoint whose kind nothing states \
+                     cannot be namespaced the same way its entity is, so the edge would name \
+                     an entity this adapter never emits.",
+                    spec.kind, spec.from, spec.to
+                )));
+            }
+        }
+        if let Some(delimiter) = &self.delimiter {
             if delimiter.len() != 1 {
                 return Err(AdapterError::Unusable(format!(
                     "delimiter must be exactly one byte, got {delimiter:?}"
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// The kind declared for a column, when one is.
+    pub(crate) fn kind_of(&self, column: &str) -> Option<&str> {
+        self.entities
+            .iter()
+            .find(|spec| spec.column == column)
+            .map(|spec| spec.kind.as_str())
+    }
+
+    /// `<domain>:<kind>:` prefix with structural separators sanitised to `_`.
+    pub(crate) fn qualify_prefix(&self, kind: &str) -> String {
+        let domain = self.domain.replace(crate::namespace::SEPARATOR, "_");
+        let kind = kind.replace(crate::namespace::SEPARATOR, "_");
+        format!(
+            "{domain}{}{kind}{}",
+            crate::namespace::SEPARATOR,
+            crate::namespace::SEPARATOR
+        )
+    }
+
+    /// `<domain>:<kind>:<value>`, with separators in domain/kind sanitised to `_`.
+    pub(crate) fn qualify(&self, kind: &str, value: &str) -> String {
+        let mut out = self.qualify_prefix(kind);
+        out.push_str(value);
+        out
+    }
+}
+
+/// Reads delimited tables under a caller-supplied column mapping.
+#[derive(Debug, Clone)]
+pub struct TabularAdapter {
+    config: TabularConfig,
+}
+
+impl TabularAdapter {
+    /// Build an adapter for `config`.
+    ///
+    /// # Errors
+    /// [`AdapterError::Unusable`] if the mapping is incomplete or invalid (missing domain,
+    /// no entity columns, empty column/kind, undeclared relation endpoint, or multi-byte
+    /// delimiter).
+    pub fn new(config: TabularConfig) -> Result<Self, AdapterError> {
+        config.validate()?;
         Ok(Self { config })
     }
 
@@ -145,100 +173,134 @@ impl TabularAdapter {
     }
 }
 
-/// Drops a leading UTF-8 BOM, passing everything else through untouched.
-///
-/// Excel, `PowerShell` and several SIEM exporters prefix their CSV with `EF BB BF`. The `csv`
-/// crate treats it as part of the first header name, so a mapping naming that column fails
-/// to match and the caller is told their column does not exist — about the least helpful
-/// true statement available.
-struct BomStripper<'a> {
+/// Drops a leading UTF-8 BOM (even across 1–2 byte buffered reads) and caps total
+/// unread bytes per CSV record so a single giant line or unclosed quote cannot OOM.
+struct BoundedCsvReader<'a> {
     inner: &'a mut dyn BufRead,
-    checked: bool,
+    bom_checked: bool,
+    prefix: [u8; 3],
+    prefix_pos: usize,
+    prefix_len: usize,
+    record_bytes: usize,
+    record_limit: usize,
+    limit_hit: bool,
 }
 
-impl<'a> BomStripper<'a> {
-    fn new(inner: &'a mut dyn BufRead) -> Self {
+impl<'a> BoundedCsvReader<'a> {
+    fn new(inner: &'a mut dyn BufRead, record_limit: usize) -> Self {
         Self {
             inner,
-            checked: false,
+            bom_checked: false,
+            prefix: [0; 3],
+            prefix_pos: 0,
+            prefix_len: 0,
+            record_bytes: 0,
+            record_limit,
+            limit_hit: false,
         }
     }
-}
 
-impl std::io::Read for BomStripper<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if !self.checked {
-            self.checked = true;
-            let head = self.inner.fill_buf()?;
-            if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                self.inner.consume(3);
+    const fn reset_record_budget(&mut self) {
+        self.record_bytes = 0;
+    }
+
+    fn check_bom(&mut self) -> std::io::Result<()> {
+        self.bom_checked = true;
+        while self.prefix_len < 3 {
+            let n = self.inner.read(&mut self.prefix[self.prefix_len..3])?;
+            if n == 0 {
+                break;
             }
+            self.prefix_len += n;
         }
-        self.inner.read(buf)
+        if self.prefix_len == 3 && self.prefix == [0xEF, 0xBB, 0xBF] {
+            self.prefix_len = 0;
+        }
+        Ok(())
     }
 }
 
-/// Value of `column` in this row, or `None` when absent or empty.
-fn cell<'a>(
-    row: &'a csv::StringRecord,
-    headers: &csv::StringRecord,
-    column: &str,
-) -> Option<&'a str> {
-    let position = headers.iter().position(|header| header == column)?;
-    row.get(position).filter(|value| !value.is_empty())
+impl std::io::Read for BoundedCsvReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.bom_checked {
+            self.check_bom()?;
+        }
+        if self.record_bytes > self.record_limit {
+            self.limit_hit = true;
+            return Err(std::io::Error::other("CSV record exceeded byte limit"));
+        }
+        let max_chunk = (self.record_limit + 1)
+            .saturating_sub(self.record_bytes)
+            .min(buf.len());
+        let n = if self.prefix_pos < self.prefix_len {
+            let avail = (self.prefix_len - self.prefix_pos).min(max_chunk);
+            buf[..avail].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + avail]);
+            self.prefix_pos += avail;
+            avail
+        } else {
+            self.inner.read(&mut buf[..max_chunk])?
+        };
+        self.record_bytes = self.record_bytes.saturating_add(n);
+        if self.record_bytes > self.record_limit {
+            self.limit_hit = true;
+            return Err(std::io::Error::other("CSV record exceeded byte limit"));
+        }
+        Ok(n)
+    }
 }
 
-/// Copy the named columns into an attribute map, skipping absent ones.
-fn gather(
-    row: &csv::StringRecord,
-    headers: &csv::StringRecord,
-    columns: &[String],
-) -> crate::Attrs {
+/// Value at pre-resolved `index`, or `None` when absent or empty.
+fn cell_at(row: &csv::StringRecord, index: usize) -> Option<&str> {
+    row.get(index).filter(|value| !value.is_empty())
+}
+
+/// Copy pre-resolved `(name, column_index)` attributes from `row`.
+fn gather_at(row: &csv::StringRecord, cols: &[(String, usize)]) -> crate::Attrs {
     let mut attrs = crate::Attrs::new();
-    for column in columns {
-        if let Some(value) = cell(row, headers, column) {
-            attrs.insert(column.clone(), Value::String(value.to_owned()));
+    for (name, index) in cols {
+        if let Some(value) = cell_at(row, *index) {
+            attrs.insert(name.clone(), Value::String(value.to_owned()));
         }
     }
     attrs
 }
 
-impl Adapter for TabularAdapter {
-    fn name(&self) -> &'static str {
-        "tabular"
-    }
+struct ResolvedEntity {
+    col: usize,
+    prefix: String,
+    kind: String,
+    attrs: Vec<(String, usize)>,
+}
 
-    fn extract_from(
+struct ResolvedRelation {
+    from_col: usize,
+    from_prefix: String,
+    to_col: usize,
+    to_prefix: String,
+    kind: String,
+    attrs: Vec<(String, usize)>,
+}
+
+struct ResolvedMapping {
+    entities: Vec<ResolvedEntity>,
+    relations: Vec<ResolvedRelation>,
+}
+
+impl TabularConfig {
+    fn resolve_headers(
         &self,
-        input: &mut dyn BufRead,
-        limits: Limits,
-    ) -> Result<Extraction, AdapterError> {
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(self.delimiter())
-            // Ragged rows are normal in exported data and must not abort the read.
-            .flexible(true)
-            // Excel and PowerShell both write a UTF-8 BOM. Without this the first header
-            // becomes "\u{feff}user", every mapping that names `user` fails to match, and
-            // the error blames the caller for a file that looks perfectly correct.
-            .trim(csv::Trim::Headers)
-            .from_reader(BomStripper::new(input));
-
-        let headers = reader
-            .headers()
-            .map_err(|e| AdapterError::Unusable(format!("could not read the header row: {e}")))?
-            .clone();
-
-        // A mapping naming a column the table does not have would otherwise produce an
-        // empty graph with no explanation. Refusing up front says which column is wrong.
+        headers: &csv::StringRecord,
+    ) -> Result<ResolvedMapping, AdapterError> {
+        let col_index = |name: &str| headers.iter().position(|h| h == name);
         let mut missing: Vec<&str> = Vec::new();
-        for entity in &self.config.entities {
-            if !headers.iter().any(|header| header == entity.column) {
+        for entity in &self.entities {
+            if col_index(&entity.column).is_none() {
                 missing.push(&entity.column);
             }
         }
-        for relation in &self.config.relations {
+        for relation in &self.relations {
             for column in [&relation.from, &relation.to] {
-                if !headers.iter().any(|header| header == column) {
+                if col_index(column).is_none() {
                     missing.push(column);
                 }
             }
@@ -251,13 +313,125 @@ impl Adapter for TabularAdapter {
             )));
         }
 
+        let resolve_attrs = |names: &[String]| -> Vec<(String, usize)> {
+            names
+                .iter()
+                .filter_map(|name| col_index(name).map(|idx| (name.clone(), idx)))
+                .collect()
+        };
+        let entities = self
+            .entities
+            .iter()
+            .filter_map(|spec| {
+                Some(ResolvedEntity {
+                    col: col_index(&spec.column)?,
+                    prefix: self.qualify_prefix(&spec.kind),
+                    kind: spec.kind.clone(),
+                    attrs: resolve_attrs(&spec.attrs),
+                })
+            })
+            .collect();
+        let relations = self
+            .relations
+            .iter()
+            .filter_map(|spec| {
+                Some(ResolvedRelation {
+                    from_col: col_index(&spec.from)?,
+                    from_prefix: self.qualify_prefix(self.kind_of(&spec.from)?),
+                    to_col: col_index(&spec.to)?,
+                    to_prefix: self.qualify_prefix(self.kind_of(&spec.to)?),
+                    kind: spec.kind.clone(),
+                    attrs: resolve_attrs(&spec.attrs),
+                })
+            })
+            .collect();
+        Ok(ResolvedMapping {
+            entities,
+            relations,
+        })
+    }
+}
+
+fn qualify_with_prefix(prefix: &str, value: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + value.len());
+    out.push_str(prefix);
+    out.push_str(value);
+    out
+}
+
+impl Adapter for TabularAdapter {
+    fn name(&self) -> &'static str {
+        "tabular"
+    }
+
+    fn extract_from(
+        &self,
+        input: &mut dyn BufRead,
+        limits: Limits,
+    ) -> Result<Extraction, AdapterError> {
+        // Guard against a single unbounded header/row via a per-record byte cap.
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(self.delimiter())
+            .flexible(true)
+            .trim(csv::Trim::Headers)
+            .from_reader(BoundedCsvReader::new(input, MAX_LINE_BYTES));
+
+        let headers = match reader.headers() {
+            Ok(h) => h.clone(),
+            Err(e) => {
+                if reader.get_ref().limit_hit {
+                    return Err(AdapterError::TooLarge {
+                        seen: MAX_LINE_BYTES + 1,
+                        limit: MAX_LINE_BYTES,
+                        unit: "bytes in one CSV row",
+                        knob: "MAX_LINE_BYTES",
+                    });
+                }
+                return Err(AdapterError::Unusable(format!(
+                    "could not read the header row: {e}"
+                )));
+            }
+        };
+        reader.get_mut().reset_record_budget();
+
+        let mapping = self.config.resolve_headers(&headers)?;
         let mut out = Extraction::default();
         let mut seen = 0usize;
-        for record in reader.records() {
+        let mut row = csv::StringRecord::new();
+        loop {
+            reader.get_mut().reset_record_budget();
+            match reader.read_record(&mut row) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(err) => {
+                    if reader.get_ref().limit_hit {
+                        return Err(AdapterError::TooLarge {
+                            seen: MAX_LINE_BYTES + 1,
+                            limit: MAX_LINE_BYTES,
+                            unit: "bytes in one CSV row",
+                            knob: "MAX_LINE_BYTES",
+                        });
+                    }
+                    if matches!(err.kind(), csv::ErrorKind::Io(_)) {
+                        return Err(AdapterError::Unusable(format!(
+                            "could not read CSV input: {err}"
+                        )));
+                    }
+                    seen += 1;
+                    if seen > limits.max_records {
+                        return Err(AdapterError::TooLarge {
+                            seen,
+                            limit: limits.max_records,
+                            unit: "rows",
+                            knob: "max_records",
+                        });
+                    }
+                    out.skip("unreadable row");
+                    continue;
+                }
+            }
             seen += 1;
             if seen > limits.max_records {
-                // Refused rather than truncated: metrics on a prefix of a table describe a
-                // graph nobody has. See `Limits`.
                 return Err(AdapterError::TooLarge {
                     seen,
                     limit: limits.max_records,
@@ -265,51 +439,31 @@ impl Adapter for TabularAdapter {
                     knob: "max_records",
                 });
             }
-            let Ok(row) = record else {
-                out.skip("unreadable row");
-                continue;
-            };
 
             let mut used = false;
-            for spec in &self.config.entities {
-                let Some(id) = cell(&row, &headers, &spec.column) else {
+            for spec in &mapping.entities {
+                let Some(id) = cell_at(&row, spec.col) else {
                     continue;
                 };
                 out.entities.push(Entity {
-                    id: self.qualify(&spec.kind, id),
+                    id: qualify_with_prefix(&spec.prefix, id),
                     kind: spec.kind.clone(),
-                    attrs: gather(&row, &headers, &spec.attrs),
+                    attrs: gather_at(&row, &spec.attrs),
                 });
                 used = true;
             }
 
-            for spec in &self.config.relations {
-                let (Some(from), Some(to)) = (
-                    cell(&row, &headers, &spec.from),
-                    cell(&row, &headers, &spec.to),
-                ) else {
+            for spec in &mapping.relations {
+                let (Some(from), Some(to)) =
+                    (cell_at(&row, spec.from_col), cell_at(&row, spec.to_col))
+                else {
                     continue;
                 };
-                // An endpoint's id has to be minted exactly as its entity was, so the KIND comes
-                // from the entity column of the same name rather than from the relation. A
-                // relation naming a column no entity column declares was already a dangling
-                // reference; it is refused by name now instead of producing one.
-                let (Some(from_kind), Some(to_kind)) =
-                    (self.kind_of(&spec.from), self.kind_of(&spec.to))
-                else {
-                    return Err(AdapterError::Unusable(format!(
-                        "the relation `{}` joins `{}` to `{}`, and at least one of those is not \
-                         declared as an entity column. An endpoint whose kind nothing states \
-                         cannot be namespaced the same way its entity is, so the edge would name \
-                         an entity this adapter never emits.",
-                        spec.kind, spec.from, spec.to
-                    )));
-                };
                 out.relations.push(Relation {
-                    src: self.qualify(from_kind, from),
-                    dst: self.qualify(to_kind, to),
+                    src: qualify_with_prefix(&spec.from_prefix, from),
+                    dst: qualify_with_prefix(&spec.to_prefix, to),
                     kind: spec.kind.clone(),
-                    attrs: gather(&row, &headers, &spec.attrs),
+                    attrs: gather_at(&row, &spec.attrs),
                 });
                 used = true;
             }
@@ -317,9 +471,6 @@ impl Adapter for TabularAdapter {
             if used {
                 out.records_parsed += 1;
             } else {
-                // The row parsed fine; it just had nothing in the mapped columns. Counted,
-                // because a table where most rows are empty in the mapped columns is a
-                // mapping problem the caller should see.
                 out.skip("row had no value in any mapped column");
             }
         }

@@ -64,7 +64,7 @@ pub fn extract(
                  \"relations\":[{{\"from\":\"user\",\"to\":\"item\",\"kind\":\"bought\"}}]}}"
             )));
         };
-        serde_json::from_value(cfg.clone()).map_err(|error| {
+        serde::Deserialize::deserialize(cfg).map_err(|error| {
             SourceError::Unsupported(format!("the config mapping is not usable: {error}"))
         })
     };

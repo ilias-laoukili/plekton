@@ -84,8 +84,8 @@ impl std::error::Error for QualifyError {}
 ///
 /// # Errors
 ///
-/// [`QualifyError`] when the domain or the kind is empty or contains the separator. The value is
-/// never refused — an identity a source minted is not this function's to judge.
+/// [`QualifyError`] when `domain`, `kind`, or `value` is empty, or when `domain` or `kind`
+/// contains the separator (a value may contain separators, e.g. IPv6 or MAC addresses).
 pub fn qualify(domain: &str, kind: &str, value: &str) -> Result<String, QualifyError> {
     for (field, part) in [("domain", domain), ("kind", kind)] {
         if part.is_empty() {
@@ -97,6 +97,9 @@ pub fn qualify(domain: &str, kind: &str, value: &str) -> Result<String, QualifyE
                 value: part.to_owned(),
             });
         }
+    }
+    if value.is_empty() {
+        return Err(QualifyError::Empty { field: "value" });
     }
     Ok(format!("{domain}{SEPARATOR}{kind}{SEPARATOR}{value}"))
 }
@@ -165,6 +168,10 @@ mod tests {
         assert!(matches!(
             qualify("", "host", "::1"),
             Err(QualifyError::Empty { field: "domain" })
+        ));
+        assert!(matches!(
+            qualify("ip", "host", ""),
+            Err(QualifyError::Empty { field: "value" })
         ));
     }
 

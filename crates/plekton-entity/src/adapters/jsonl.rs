@@ -12,10 +12,7 @@ use std::io::BufRead;
 use serde_json::Value;
 
 use crate::{
-    adapters::{
-        lines::for_each_line,
-        tabular::{TabularAdapter, TabularConfig},
-    },
+    adapters::{lines::for_each_line, tabular::TabularConfig},
     model::{Adapter, AdapterError, Entity, Extraction, Limits, Relation},
 };
 
@@ -26,27 +23,15 @@ pub struct JsonlAdapter {
 }
 
 impl JsonlAdapter {
-    /// Construct a JSONL adapter from the same field-mapping config as [`TabularAdapter`].
+    /// Construct a JSONL adapter from the same field-mapping config as
+    /// [`crate::adapters::tabular::TabularAdapter`].
     ///
     /// # Errors
     /// Returns [`AdapterError::Unusable`] if the mapping is invalid (missing domain,
-    /// no entity declarations, or empty column names).
+    /// no entity declarations, empty column/kind, or undeclared relation endpoints).
     pub fn new(config: TabularConfig) -> Result<Self, AdapterError> {
-        // Reuse TabularAdapter's validation rules so CSV and JSONL enforce identical invariants.
-        let _ = TabularAdapter::new(config.clone())?;
+        config.validate()?;
         Ok(Self { config })
-    }
-
-    fn kind_of(&self, field: &str) -> Option<&str> {
-        self.config
-            .entities
-            .iter()
-            .find(|spec| spec.column == field)
-            .map(|spec| spec.kind.as_str())
-    }
-
-    fn qualify(&self, kind: &str, raw: &str) -> String {
-        crate::namespace::qualify(&self.config.domain, kind, raw).unwrap_or_else(|_| raw.to_owned())
     }
 
     fn field_as_string(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
@@ -75,7 +60,7 @@ impl JsonlAdapter {
             let Some(raw) = Self::field_as_string(&obj, &spec.column) else {
                 continue;
             };
-            let mut entity = Entity::new(self.qualify(&spec.kind, &raw), spec.kind.clone());
+            let mut entity = Entity::new(self.config.qualify(&spec.kind, &raw), spec.kind.clone());
             for attr in &spec.attrs {
                 if let Some(val) = obj.get(attr) {
                     if !val.is_null() {
@@ -94,12 +79,14 @@ impl JsonlAdapter {
             ) else {
                 continue;
             };
-            let src_id = self
-                .kind_of(&spec.from)
-                .map_or_else(|| src_raw.clone(), |k| self.qualify(k, &src_raw));
-            let dst_id = self
-                .kind_of(&spec.to)
-                .map_or_else(|| dst_raw.clone(), |k| self.qualify(k, &dst_raw));
+            let (Some(src_kind), Some(dst_kind)) = (
+                self.config.kind_of(&spec.from),
+                self.config.kind_of(&spec.to),
+            ) else {
+                continue;
+            };
+            let src_id = self.config.qualify(src_kind, &src_raw);
+            let dst_id = self.config.qualify(dst_kind, &dst_raw);
             let mut rel = Relation::new(src_id, dst_id, spec.kind.clone());
             for attr in &spec.attrs {
                 if let Some(val) = obj.get(attr) {

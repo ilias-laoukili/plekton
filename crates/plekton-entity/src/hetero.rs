@@ -91,14 +91,15 @@ pub fn to_hetero(graph: &StructuredGraph) -> HeteroGraph {
     }
 
     // id -> (type, index within that type)
-    let mut position: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
+    let mut position: std::collections::HashMap<&str, (&str, usize)> =
+        std::collections::HashMap::with_capacity(graph.entities.len());
     for (kind, ids) in &nodes {
         for (index, id) in ids.iter().enumerate() {
             position.insert(id.as_str(), (kind.as_str(), index));
         }
     }
 
-    let mut buckets: BTreeMap<(String, String, String), [Vec<usize>; 2]> = BTreeMap::new();
+    let mut buckets: BTreeMap<(&str, &str, &str), [Vec<usize>; 2]> = BTreeMap::new();
     for relation in &graph.relations {
         let (Some(&(src_type, src_index)), Some(&(dst_type, dst_index))) = (
             position.get(relation.src.as_str()),
@@ -109,13 +110,8 @@ pub fn to_hetero(graph: &StructuredGraph) -> HeteroGraph {
             // dangling reference into a thing that exists.
             continue;
         };
-        let key = (
-            src_type.to_owned(),
-            relation.kind.clone(),
-            dst_type.to_owned(),
-        );
         let entry = buckets
-            .entry(key)
+            .entry((src_type, relation.kind.as_str(), dst_type))
             .or_insert_with(|| [Vec::new(), Vec::new()]);
         entry[0].push(src_index);
         entry[1].push(dst_index);
@@ -124,9 +120,9 @@ pub fn to_hetero(graph: &StructuredGraph) -> HeteroGraph {
     let edges = buckets
         .into_iter()
         .map(|((src_type, relation, dst_type), edge_index)| EdgeType {
-            src_type,
-            relation,
-            dst_type,
+            src_type: src_type.to_owned(),
+            relation: relation.to_owned(),
+            dst_type: dst_type.to_owned(),
             edge_index,
         })
         .collect();
