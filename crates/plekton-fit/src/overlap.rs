@@ -52,13 +52,7 @@ pub fn detect_overlapping(
     } else {
         threshold.clamp(f64::MIN_POSITIVE, 1.0)
     };
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for &(source, target) in edges {
-        if source < n_nodes && target < n_nodes && source != target {
-            adjacency[source].push(target);
-            adjacency[target].push(source);
-        }
-    }
+    let adjacency = crate::partition::undirected_adjacency(edges, n_nodes);
 
     // Every node starts by holding its own label once.
     let mut memory: Vec<BTreeMap<usize, usize>> = (0..n_nodes)
@@ -66,6 +60,8 @@ pub fn detect_overlapping(
         .collect();
     let mut held: Vec<usize> = vec![1; n_nodes];
     let mut order: Vec<usize> = (0..n_nodes).collect();
+    let mut heard: Vec<usize> = Vec::new();
+    let mut tied: Vec<usize> = Vec::new();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
     for _ in 0..rounds {
@@ -74,19 +70,31 @@ pub fn detect_overlapping(
             if adjacency[listener].is_empty() {
                 continue;
             }
-            let mut heard: BTreeMap<usize, usize> = BTreeMap::new();
+            heard.clear();
             for &speaker in &adjacency[listener] {
-                let label = speak(&memory[speaker], held[speaker], &mut rng);
-                *heard.entry(label).or_insert(0) += 1;
+                heard.push(speak(&memory[speaker], held[speaker], &mut rng));
             }
-            // Most spoken label; a tie is broken by a draw from the seed, so a
-            // node heard equally by two groups remembers both.
-            let top = heard.values().copied().max().unwrap_or(0);
-            let tied: Vec<usize> = heard
-                .iter()
-                .filter(|&(_, &count)| count == top)
-                .map(|(&label, _)| label)
-                .collect();
+            heard.sort_unstable();
+            // Most spoken label(s) in ascending id order; ties broken by RNG draw.
+            tied.clear();
+            let mut top = 0usize;
+            let mut idx = 0usize;
+            while idx < heard.len() {
+                let label = heard[idx];
+                let mut end = idx + 1;
+                while end < heard.len() && heard[end] == label {
+                    end += 1;
+                }
+                let count = end - idx;
+                if count > top {
+                    top = count;
+                    tied.clear();
+                    tied.push(label);
+                } else if count == top {
+                    tied.push(label);
+                }
+                idx = end;
+            }
             if let Some(&label) = tied.choose(&mut rng) {
                 *memory[listener].entry(label).or_insert(0) += 1;
                 held[listener] += 1;
@@ -109,14 +117,28 @@ pub fn detect_overlapping(
         .collect();
     communities.sort();
     communities.dedup();
+
+    // Inverted index: any strict superset of `c` must contain every member of `c`,
+    // so checking only communities containing `c`'s least-frequent member drops
+    // subset pruning from O(C^2) to O(C * avg_memberships).
+    let mut node_comms: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for (comm_idx, members) in communities.iter().enumerate() {
+        for &node in members {
+            node_comms[node].push(comm_idx);
+        }
+    }
     let nested: Vec<bool> = communities
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            communities
+            let pivot = c
                 .iter()
-                .enumerate()
-                .any(|(j, other)| i != j && other.len() > c.len() && is_subset(c, other))
+                .copied()
+                .min_by_key(|&node| node_comms[node].len())
+                .unwrap_or(0);
+            node_comms[pivot]
+                .iter()
+                .any(|&j| j != i && communities[j].len() > c.len() && is_subset(c, &communities[j]))
         })
         .collect();
     let communities: Vec<Vec<usize>> = communities
@@ -202,5 +224,15 @@ mod tests {
             detect_overlapping(&edges, 8, 11, 30, 0.2),
             detect_overlapping(&edges, 8, 11, 30, 0.2)
         );
+    }
+
+    #[test]
+    fn empty_graph_and_zero_rounds_return_no_communities() {
+        let empty = detect_overlapping(&[], 0, 1, 20, 0.3);
+        assert_eq!(empty.communities, Vec::<Vec<usize>>::new());
+        assert_eq!(empty.memberships, Vec::<Vec<usize>>::new());
+
+        let zero_rounds = detect_overlapping(&[(0, 1), (1, 2)], 3, 1, 0, 0.3);
+        assert_eq!(zero_rounds.communities, Vec::<Vec<usize>>::new());
     }
 }

@@ -247,6 +247,22 @@ fn a_partition_finer_than_the_budget_is_refused_before_allocating() -> TestResul
 }
 
 #[test]
+fn sparse_and_max_declared_labels_are_compacted_safely() -> TestResult {
+    let fitted = fit(&[(0, 1)], 2, declared(&[0, 5_000]))?;
+    assert_eq!(fitted.n_blocks(), 2);
+    assert_eq!(fitted.block_sizes, vec![1, 1]);
+    assert!(fitted.blocks_per_node() <= 1.0);
+
+    let max_part = declared(&[usize::MAX]);
+    assert_eq!(max_part.n_blocks(), usize::MAX);
+    let fitted_max = fit(&[], 1, max_part)?;
+    assert_eq!(fitted_max.n_blocks(), 1);
+
+    assert_eq!(fit(&[], 0, declared(&[])), Err(FitError::NoBlocks));
+    Ok(())
+}
+
+#[test]
 fn the_refusal_says_to_coarsen_rather_than_to_raise_the_ceiling() -> TestResult {
     let labels: Vec<usize> = (0..2_001).collect();
     let err = fit(&[], 2_001, declared(&labels))

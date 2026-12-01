@@ -267,31 +267,64 @@ fn estimate_theta(
         block_degree_sum[labels[node]] += count_to_f64(node_degree);
     }
 
-    let mut order: Vec<usize> = (0..degree.len()).collect();
-    order.sort_by_key(|&node| (labels[node], node));
-
-    let theta = order
-        .iter()
-        .map(|&node| {
-            let block = labels[node];
-            let mean = block_degree_sum[block] / count_to_f64(block_sizes[block]);
-            if mean > 0.0 {
-                count_to_f64(degree[node]) / mean
-            } else {
-                1.0
-            }
-        })
-        .collect();
-
+    let mut block_mean = vec![0f64; n_blocks];
     for (block, &sum) in block_degree_sum.iter().enumerate() {
         if sum == 0.0 {
             notes.push(FitNote::BlockHasNoEdges {
                 block,
                 size: block_sizes[block],
             });
+        } else {
+            block_mean[block] = sum / count_to_f64(block_sizes[block]);
+        }
+    }
+
+    // Place each node's θ in generator node order (grouped by block, preserving
+    // original node order within each block) in O(N + K) without sorting.
+    let mut cursor = vec![0usize; n_blocks];
+    let mut offset = 0usize;
+    for (block, &size) in block_sizes.iter().enumerate() {
+        cursor[block] = offset;
+        offset += size;
+    }
+
+    let mut theta = vec![1.0f64; degree.len()];
+    for (node, &node_degree) in degree.iter().enumerate() {
+        let block = labels[node];
+        let pos = cursor[block];
+        cursor[block] += 1;
+        let mean = block_mean[block];
+        if mean > 0.0 {
+            theta[pos] = count_to_f64(node_degree) / mean;
         }
     }
     theta
+}
+
+/// Ensure a declared partition's labels are dense `0..K` with no empty blocks.
+/// Already-dense partitions (including reordered ones like `[1, 1, 0, 0]`) stay
+/// untouched; sparse or huge ids like `[0, 5000]` are compacted deterministically.
+fn ensure_dense_partition(partition: Partition) -> Partition {
+    let Partition::Declared { attribute, labels } = partition else {
+        return partition;
+    };
+    let n_nodes = labels.len();
+    let already_dense = labels.iter().copied().max().is_none_or(|max| {
+        if max >= n_nodes {
+            return false;
+        }
+        let mut present = vec![false; max + 1];
+        for &lbl in &labels {
+            present[lbl] = true;
+        }
+        present.into_iter().all(|seen| seen)
+    });
+    let labels = if already_dense {
+        labels
+    } else {
+        compact(&labels)
+    };
+    Partition::Declared { attribute, labels }
 }
 
 /// Estimates block sizes, a mixing matrix and a per-node θ from an edge list.
@@ -308,13 +341,14 @@ pub fn fit(
     n_nodes: usize,
     partition: Partition,
 ) -> Result<Fit, FitError> {
-    let labels = partition.labels();
-    if labels.len() != n_nodes {
+    if partition.labels().len() != n_nodes {
         return Err(FitError::LabelCount {
-            labels: labels.len(),
+            labels: partition.labels().len(),
             n_nodes,
         });
     }
+    let partition = ensure_dense_partition(partition);
+    let labels = partition.labels();
     let n_blocks = partition.n_blocks();
     if n_blocks == 0 {
         return Err(FitError::NoBlocks);

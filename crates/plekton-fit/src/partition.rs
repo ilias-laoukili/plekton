@@ -83,7 +83,11 @@ impl Partition {
     /// The number of blocks, i.e. one more than the largest label.
     #[must_use]
     pub fn n_blocks(&self) -> usize {
-        self.labels().iter().copied().max().map_or(0, |max| max + 1)
+        self.labels()
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |max| max.saturating_add(1))
     }
 
     /// A one-word provenance for the passport: `declared` or `detected`.
@@ -109,6 +113,18 @@ pub fn compact(raw: &[usize]) -> Vec<usize> {
         .collect()
 }
 
+/// Undirected adjacency list for community detectors (skips self-loops and out-of-range ids).
+pub(crate) fn undirected_adjacency(edges: &[(usize, usize)], n_nodes: usize) -> Vec<Vec<usize>> {
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for &(source, target) in edges {
+        if source < n_nodes && target < n_nodes && source != target {
+            adjacency[source].push(target);
+            adjacency[target].push(source);
+        }
+    }
+    adjacency
+}
+
 /// Detects blocks by asynchronous label propagation.
 ///
 /// Near-linear per round, which is why it is here first: it is the cheapest
@@ -129,13 +145,7 @@ pub fn detect_label_propagation(
     seed: u64,
     max_rounds: usize,
 ) -> Partition {
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for &(source, target) in edges {
-        if source < n_nodes && target < n_nodes && source != target {
-            adjacency[source].push(target);
-            adjacency[target].push(source);
-        }
-    }
+    let adjacency = undirected_adjacency(edges, n_nodes);
 
     let mut labels: Vec<usize> = (0..n_nodes).collect();
     let mut order: Vec<usize> = (0..n_nodes).collect();
@@ -176,7 +186,7 @@ pub fn detect_label_propagation(
             if run_count > best_count {
                 best_label = run_label;
             }
-            if best_label != usize::MAX && labels[node] != best_label {
+            if labels[node] != best_label {
                 labels[node] = best_label;
                 changed = true;
             }
