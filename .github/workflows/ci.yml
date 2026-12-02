@@ -91,17 +91,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install torch (CPU), torch_geometric, networkx and the test tools
+      - name: Install torch (CPU), torch_geometric, networkx, scipy and the test tools
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install maturin numpy pytest mypy torch_geometric networkx
+          pip install maturin numpy pytest mypy torch_geometric networkx scipy
       - name: Build and install Python wheel
         run: |
           maturin build --release --out target/wheels
           pip install --no-deps --force-reinstall target/wheels/plekton-*.whl
       - name: Show the extras under test
-        run: python -c "import networkx, torch, torch_geometric; print(torch.__version__, torch_geometric.__version__, networkx.__version__)"
+        run: python -c "import networkx, scipy, torch, torch_geometric; print(torch.__version__, torch_geometric.__version__, networkx.__version__, scipy.__version__)"
       # Elsewhere torch is absent and ignore_missing_imports makes it Any; here mypy
       # checks pyg.py, hetero.py and distributions.py against torch's own types.
       # torch_geometric ships no py.typed marker, so it stays Any even here.

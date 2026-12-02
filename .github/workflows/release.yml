@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_testpypi:
+        description: "Publish built distributions to TestPyPI via OIDC"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +34,11 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist --compatibility manylinux_2_28
           manylinux: auto
+      - name: Smoke-test wheel
+        shell: bash
+        run: |
+          pip install numpy dist/plekton-*.whl
+          python -c "import plekton; g = plekton.generate_sbm(40, 2, 0.25, 0.02, seed=0); assert g.n_nodes == 40; s = plekton.sparsify.approx_effective_resistance(g, max_dim=16, seed=0); assert s.shape == (g.n_edges,)"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.target }}
@@ -52,6 +62,11 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --out dist
+      - name: Smoke-test wheel
+        shell: bash
+        run: |
+          pip install numpy dist/plekton-*.whl
+          python -c "import plekton; g = plekton.generate_sbm(40, 2, 0.25, 0.02, seed=0); assert g.n_nodes == 40; s = plekton.sparsify.approx_effective_resistance(g, max_dim=16, seed=0); assert s.shape == (g.n_edges,)"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.target }}
@@ -67,6 +82,11 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           args: --release --out dist
+      - name: Smoke-test wheel
+        shell: bash
+        run: |
+          pip install numpy dist/plekton-*.whl
+          python -c "import plekton; g = plekton.generate_sbm(40, 2, 0.25, 0.02, seed=0); assert g.n_nodes == 40; s = plekton.sparsify.approx_effective_resistance(g, max_dim=16, seed=0); assert s.shape == (g.n_edges,)"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-windows
@@ -100,3 +120,36 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  publish-pypi:
+    needs: [linux, macos, windows, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-testpypi:
+    needs: [linux, macos, windows, sdist]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_testpypi
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/

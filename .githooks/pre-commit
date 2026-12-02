@@ -31,8 +31,8 @@ cargo clippy --workspace --exclude plekton-python --all-targets -- -D warnings \
     || refuse "cargo clippy failed."
 cargo test --workspace --exclude plekton-python -q \
     || refuse "cargo test failed."
-cargo check -p plekton-python \
-    || refuse "cargo check -p plekton-python failed."
+cargo clippy -p plekton-python -- -D warnings \
+    || refuse "cargo clippy -p plekton-python failed."
 
 # 4. Python checks (run whenever a local .venv or system ruff/mypy/pytest is available).
 VENV_BIN=""

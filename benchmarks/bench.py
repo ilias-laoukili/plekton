@@ -64,10 +64,43 @@ class BenchRow:
     peak_mib: float
 
 
-def _peak_mib() -> float:
-    """Peak resident set size of the current process in MiB, or NaN on Windows."""
-    if _RESOURCE is None:
+def _win32_peak_mib() -> float:
+    """Read peak working set size on Windows via stdlib ctypes (zero extra deps)."""
+    if sys.platform != "win32":
         return float("nan")
+    try:
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        class _ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009
+        proc = kernel32.GetCurrentProcess()
+        if not kernel32.K32GetProcessMemoryInfo(proc, ctypes.byref(counters), counters.cb):
+            return float("nan")
+        return float(counters.PeakWorkingSetSize) / float(2**20)
+    except (AttributeError, OSError):
+        return float("nan")
+
+
+def _peak_mib() -> float:
+    """Peak resident set size of the current process in MiB."""
+    if _RESOURCE is None:
+        return _win32_peak_mib()
     peak = float(_RESOURCE.getrusage(_RESOURCE.RUSAGE_SELF).ru_maxrss)
     divisor = float(2**20) if sys.platform == "darwin" else float(2**10)
     return peak / divisor
@@ -384,7 +417,8 @@ def _write_json(
         "machine": machine,
         "results": [asdict(row) for row in rows],
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(payload, indent=2) + "\n")
 
 
 def main() -> None:
