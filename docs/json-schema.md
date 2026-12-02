@@ -29,7 +29,7 @@ Machine-readable schemas live in [`schemas/graph.schema.json`](../schemas/graph.
 
 | Value | Model |
 |---|---|
-| `"sbm_classique"` or `"sbm"` | Stochastic Block Model / DC-SBM |
+| `"sbm"` | Stochastic Block Model / DC-SBM |
 | `"csbm"` | Contextual SBM (topology + node features) |
 | `"ba"` | Barabási–Albert preferential attachment |
 

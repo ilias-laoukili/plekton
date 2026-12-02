@@ -24,7 +24,7 @@ use crate::SynthGraphError;
 // We binary-search for the largest row s.t. cumul(row) ≤ flat_idx.
 
 /// Maps a flat upper-triangle index to `(row, col)` with `row < col < matrix_size`.
-fn decode_upper_tri(flat_idx: u64, matrix_size: usize) -> (usize, usize) {
+fn decode_upper_tri(flat_idx: u64, matrix_size: usize) -> Option<(usize, usize)> {
     debug_assert!(matrix_size >= 2);
     let size64 = matrix_size as u64;
     let cumul = |row: u64| row * (2 * size64 - 1 - row) / 2;
@@ -40,9 +40,10 @@ fn decode_upper_tri(flat_idx: u64, matrix_size: usize) -> (usize, usize) {
             hi = mid - 1;
         }
     }
-    let row = usize::try_from(lo).unwrap_or(usize::MAX);
-    let col = row + 1 + usize::try_from(flat_idx - cumul(lo)).unwrap_or(usize::MAX);
-    (row, col)
+    let row = usize::try_from(lo).ok()?;
+    let col_offset = usize::try_from(flat_idx - cumul(lo)).ok()?;
+    let col = row.checked_add(1)?.checked_add(col_offset)?;
+    (col < matrix_size).then_some((row, col))
 }
 
 // Geometric skip sampling helpers
@@ -100,7 +101,9 @@ fn sample_intra_block(
 
     let mut pair_idx: u64 = geom.sample(rng);
     while pair_idx < total {
-        let (row, col) = decode_upper_tri(pair_idx, block_size);
+        let Some((row, col)) = decode_upper_tri(pair_idx, block_size) else {
+            break;
+        };
         let node_u = nodes[row];
         let node_v = nodes[col];
 
@@ -165,8 +168,12 @@ fn sample_inter_block(
 
     let mut pair_idx: u64 = geom.sample(rng);
     while pair_idx < total {
-        let row = usize::try_from(pair_idx / count_b).unwrap_or(usize::MAX);
-        let col = usize::try_from(pair_idx % count_b).unwrap_or(usize::MAX);
+        let (Ok(row), Ok(col)) = (
+            usize::try_from(pair_idx / count_b),
+            usize::try_from(pair_idx % count_b),
+        ) else {
+            break;
+        };
         let node_u = nodes_a[row];
         let node_v = nodes_b[col];
 
@@ -595,7 +602,7 @@ mod tests {
 
     #[test]
     fn decode_upper_tri_n2_k0() {
-        assert_eq!(decode_upper_tri(0, 2), (0, 1));
+        assert_eq!(decode_upper_tri(0, 2), Some((0, 1)));
     }
 
     #[test]
@@ -604,7 +611,7 @@ mod tests {
         for (flat_idx, &(expected_row, expected_col)) in expected.iter().enumerate() {
             assert_eq!(
                 decode_upper_tri(flat_idx as u64, 4),
-                (expected_row, expected_col),
+                Some((expected_row, expected_col)),
                 "flat_idx={flat_idx} should map to ({expected_row},{expected_col})"
             );
         }
@@ -612,7 +619,7 @@ mod tests {
 
     #[test]
     fn decode_upper_tri_last_entry_n3() {
-        assert_eq!(decode_upper_tri(2, 3), (1, 2));
+        assert_eq!(decode_upper_tri(2, 3), Some((1, 2)));
     }
 
     #[test]

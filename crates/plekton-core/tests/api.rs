@@ -577,7 +577,7 @@ fn validate_survives_invalid_json() {
 
 #[test]
 fn validate_warns_low_avg_degree() {
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":100,"n_communities":3,"homophily":0.8,"avg_degree":0.5}}"#;
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":100,"n_communities":3,"homophily":0.8,"avg_degree":0.5}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         warnings.iter().any(|w| w.contains("avg_degree")),
@@ -587,7 +587,7 @@ fn validate_warns_low_avg_degree() {
 
 #[test]
 fn validate_warns_near_random_homophily() {
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":100,"n_communities":3,"homophily":0.51,"avg_degree":5.0}}"#;
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":100,"n_communities":3,"homophily":0.51,"avg_degree":5.0}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         warnings.iter().any(|w| w.contains("homophily")),
@@ -597,7 +597,7 @@ fn validate_warns_near_random_homophily() {
 
 #[test]
 fn validate_warns_blocks_too_small() {
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":8,"n_communities":4,"homophily":0.8,"avg_degree":3.0}}"#;
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":8,"n_communities":4,"homophily":0.8,"avg_degree":3.0}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         warnings.iter().any(|w| w.contains("blocks too small")),
@@ -629,7 +629,7 @@ fn validate_ba_skips_homophily_and_avgdegree_checks() {
 
 #[test]
 fn validate_warns_very_small_graph() {
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":5,"n_communities":2,"homophily":0.8,"avg_degree":2.0}}"#;
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":5,"n_communities":2,"homophily":0.8,"avg_degree":2.0}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         warnings.iter().any(|w| w.contains("very small")),
@@ -639,7 +639,7 @@ fn validate_warns_very_small_graph() {
 
 #[test]
 fn validate_no_small_graph_warning_at_ten() {
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":10,"n_communities":2,"homophily":0.8,"avg_degree":3.0}}"#;
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":10,"n_communities":2,"homophily":0.8,"avg_degree":3.0}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         !warnings.iter().any(|w| w.contains("very small")),
@@ -669,7 +669,7 @@ fn validate_warns_feat_dim_exceeds_n_nodes() {
 
 #[test]
 fn validate_warns_theta_near_phase_transition() {
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":200,"n_communities":3,"homophily":0.8,"avg_degree":5.0,"theta_exponent":2.05}}"#;
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":200,"n_communities":3,"homophily":0.8,"avg_degree":5.0,"theta_exponent":2.05}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         warnings.iter().any(|w| w.contains("phase transition")),
@@ -679,7 +679,7 @@ fn validate_warns_theta_near_phase_transition() {
 
 #[test]
 fn validate_no_theta_warning_outside_transition() {
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":200,"n_communities":3,"homophily":0.8,"avg_degree":5.0,"theta_exponent":2.5}}"#;
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":200,"n_communities":3,"homophily":0.8,"avg_degree":5.0,"theta_exponent":2.5}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         !warnings.iter().any(|w| w.contains("phase transition")),
@@ -724,7 +724,8 @@ fn ba_config_without_block_params_pre_validates() {
 fn block_models_still_require_their_own_parameters() {
     // The relaxation must not weaken the block models: n_communities is genuinely
     // used by every model (BA included, for community labels), so it stays required.
-    let json = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":100,"homophily":0.8,"avg_degree":5.0}}"#;
+    let json =
+        r#"{"model_type":"sbm","parameters":{"n_nodes":100,"homophily":0.8,"avg_degree":5.0}}"#;
     let warnings = validate_config_warn(json);
     assert!(
         warnings
@@ -951,4 +952,12 @@ fn arrays_to_graph_output_refuses_non_canonical_edges_and_nan_features() {
         Some((&[f32::NAN, 1.0], 1))
     )
     .is_err());
+}
+
+#[test]
+fn legacy_sbm_classique_model_type_is_rejected() {
+    let legacy = r#"{"model_type":"sbm_classique","parameters":{"n_nodes":20,"n_communities":2,"homophily":0.8,"avg_degree":4.0}}"#;
+    let warnings = plekton::validate_config_warn(legacy);
+    assert!(warnings.iter().any(|w| w.contains("unknown model_type")));
+    assert!(plekton::generate_from_config_native(legacy).is_err());
 }

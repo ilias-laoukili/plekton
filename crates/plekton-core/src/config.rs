@@ -24,7 +24,7 @@ use crate::{
 /// Config-driven generation request parsed from the TUI JSON input.
 #[derive(Deserialize)]
 pub struct GenerationConfig {
-    /// Backbone generator to invoke: `"sbm_classique"`, `"sbm"`, `"csbm"`, or `"ba"`.
+    /// Backbone generator to invoke: `"sbm"`, `"csbm"`, or `"ba"`.
     pub model_type: String,
     /// Optional fixed PRNG seed; omit for entropy seeding.
     pub seed: Option<u64>,
@@ -126,7 +126,7 @@ pub struct ConfigParameters {
 /// # JSON input format
 /// ```json
 /// {
-///   "model_type": "sbm_classique" | "sbm" | "csbm",
+///   "model_type": "sbm" | "csbm" | "ba",
 ///   "seed": 42,
 ///   "parameters": {
 ///     "n_nodes": 500, "n_communities": 5,
@@ -332,9 +332,9 @@ pub fn validate_config_warn(config_json: &str) -> Vec<String> {
     let is_ba = model == "ba";
     let mut warnings = Vec::new();
 
-    if !matches!(model, "sbm" | "sbm_classique" | "csbm" | "ba") {
+    if !matches!(model, "sbm" | "csbm" | "ba") {
         warnings.push(format!(
-            "unknown model_type '{model}' (expected 'sbm', 'sbm_classique', 'csbm', or 'ba')"
+            "unknown model_type '{model}' (expected 'sbm', 'csbm', or 'ba')"
         ));
         return warnings;
     }
@@ -438,7 +438,7 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
 
     let params = &config.parameters;
     match config.model_type.as_str() {
-        "sbm_classique" | "sbm" => {
+        "sbm" => {
             let (p_in, p_out) = sbm_edge_probs(params)?;
             // A supplied theta and a drawn one are different requests, so a config
             // carrying both is refused here rather than resolved by branch order.
@@ -514,7 +514,7 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
             Ok(serde_json::to_string_pretty(&graph)?)
         }
         other => Err(SynthGraphError::InvalidParameter(format!(
-            "Unknown model_type: '{other}'. Use 'sbm_classique', 'sbm', 'csbm', or 'ba'"
+            "Unknown model_type: '{other}'. Use 'sbm', 'csbm', or 'ba'"
         ))),
     }
 }

@@ -24,6 +24,19 @@ const NO_LABELS: &str = "the graph carries no labels; every node is written in c
 
 // Helpers: core result → GraphOutput
 
+/// Convert internally generated `(i64, i64)` edges into validated `usize` pairs,
+/// dropping any out-of-range or negative entries without sentinel fallback.
+fn edges_to_usize(canonical_edges: &[(i64, i64)], n_nodes: usize) -> Vec<(usize, usize)> {
+    canonical_edges
+        .iter()
+        .filter_map(|&(src, dst)| {
+            let u = usize::try_from(src).ok()?;
+            let v = usize::try_from(dst).ok()?;
+            (u < n_nodes && v < n_nodes).then_some((u, v))
+        })
+        .collect()
+}
+
 /// Computes graph metrics from the canonical edge list by delegating to
 /// `plekton-metrics`.
 ///
@@ -32,31 +45,21 @@ const NO_LABELS: &str = "the graph carries no labels; every node is written in c
 /// `None` (paired with a [`SkippedMetric`] entry in [`assemble_graph_output`]).
 fn compute_metrics(
     n_nodes: usize,
-    edges: &[(i64, i64)],
+    edges_usize: &[(usize, usize)],
 ) -> (Option<f64>, usize, Option<f64>, Option<f64>, Option<f64>) {
     if n_nodes == 0 {
         // No node: no mean degree and no density to speak of, and no component.
         return (None, 0, None, None, None);
     }
 
-    let n_edges = edges.len();
+    let n_edges = edges_usize.len();
     let avg_degree =
         2.0 * plekton_metrics::count_to_f64(n_edges) / plekton_metrics::count_to_f64(n_nodes);
 
-    let edges_usize: Vec<(usize, usize)> = edges
-        .iter()
-        .map(|&(src, dst)| {
-            (
-                usize::try_from(src).unwrap_or(usize::MAX),
-                usize::try_from(dst).unwrap_or(usize::MAX),
-            )
-        })
-        .collect();
-
-    let n_components = count_components(n_nodes, &edges_usize);
-    let transitivity_global = transitivity(n_nodes, &edges_usize);
+    let n_components = count_components(n_nodes, edges_usize);
+    let transitivity_global = transitivity(n_nodes, edges_usize);
     let density = graph_density(n_nodes, n_edges);
-    let assortativity = degree_assortativity(n_nodes, &edges_usize);
+    let assortativity = degree_assortativity(n_nodes, edges_usize);
 
     (
         Some(avg_degree),
@@ -73,12 +76,12 @@ fn compute_metrics(
 /// `homophily` is the measured value, or the reason there is none.
 fn assemble_graph_output(
     n_nodes: usize,
-    canonical_edges: &[(i64, i64)],
+    edges_usize: &[(usize, usize)],
     homophily: Result<f64, &'static str>,
     nodes: Vec<NodeJson>,
 ) -> GraphOutput {
     let (avg_degree_actual, n_components, transitivity_global, density, assortativity) =
-        compute_metrics(n_nodes, canonical_edges);
+        compute_metrics(n_nodes, edges_usize);
 
     // In field order, so the reasons come in the order of the nulls they explain.
     let mut metrics_skipped = Vec::new();
@@ -130,7 +133,7 @@ fn assemble_graph_output(
         metadata: Metadata {
             schema: crate::types::GRAPH_SCHEMA_ID.to_string(),
             n_nodes,
-            n_edges: canonical_edges.len(),
+            n_edges: edges_usize.len(),
             homophily,
             avg_degree_actual,
             n_components: Some(n_components),
@@ -145,12 +148,9 @@ fn assemble_graph_output(
             feature_schema: None,
         },
         nodes,
-        edges: canonical_edges
+        edges: edges_usize
             .iter()
-            .map(|&(src, dst)| EdgeJson {
-                source: usize::try_from(src).unwrap_or(usize::MAX),
-                target: usize::try_from(dst).unwrap_or(usize::MAX),
-            })
+            .map(|&(source, target)| EdgeJson { source, target })
             .collect(),
     }
 }
@@ -180,6 +180,7 @@ pub fn arrays_to_graph_output(
             labels.len()
         )));
     }
+    let mut edges_usize = Vec::with_capacity(canonical_edges.len());
     let mut seen_edges = std::collections::HashSet::with_capacity(canonical_edges.len());
     for &(src, dst) in canonical_edges {
         let Ok(u) = usize::try_from(src) else {
@@ -207,6 +208,7 @@ pub fn arrays_to_graph_output(
                 "duplicate canonical edge ({u}, {v})"
             )));
         }
+        edges_usize.push((u, v));
     }
 
     let community = |node_idx: usize| labels.map_or(0, |labels| labels[node_idx]);
@@ -251,7 +253,7 @@ pub fn arrays_to_graph_output(
     };
     Ok(assemble_graph_output(
         n_nodes,
-        canonical_edges,
+        &edges_usize,
         homophily,
         nodes,
     ))
@@ -267,9 +269,10 @@ pub fn sbm_result_to_graph_output(result: &SbmCoreResult) -> GraphOutput {
             features: None,
         })
         .collect();
+    let edges_usize = edges_to_usize(&result.canonical_edges, result.n_nodes);
     assemble_graph_output(
         result.n_nodes,
-        &result.canonical_edges,
+        &edges_usize,
         result.effective_h.ok_or(NO_EDGES),
         nodes,
     )
@@ -290,9 +293,10 @@ pub fn csbm_result_to_graph_output(result: &CsbmCoreResult) -> GraphOutput {
             }
         })
         .collect();
+    let edges_usize = edges_to_usize(&result.canonical_edges, result.n_nodes);
     assemble_graph_output(
         result.n_nodes,
-        &result.canonical_edges,
+        &edges_usize,
         result.effective_h.ok_or(NO_EDGES),
         nodes,
     )
@@ -453,7 +457,7 @@ mod tests {
     #[test]
     fn compute_metrics_triangle() -> Result<(), Box<dyn std::error::Error>> {
         // 3 nodes forming a triangle: (0,1), (1,2), (0,2)
-        let edges = vec![(0i64, 1i64), (1i64, 2i64), (0i64, 2i64)];
+        let edges = vec![(0, 1), (1, 2), (0, 2)];
         let (avg, comps, clust, density, assort) = compute_metrics(3, &edges);
         let avg = avg.ok_or("expected a mean degree")?;
         assert!((avg - 2.0).abs() < 1e-9, "avg_degree={avg}");
@@ -475,7 +479,7 @@ mod tests {
     #[test]
     fn compute_metrics_two_components() {
         // 4 nodes: (0,1) and (2,3) — two separate edges
-        let edges = vec![(0i64, 1i64), (2i64, 3i64)];
+        let edges = vec![(0, 1), (2, 3)];
         let (_, comps, _, _, _) = compute_metrics(4, &edges);
         assert_eq!(comps, 2);
     }
@@ -490,7 +494,7 @@ mod tests {
     #[test]
     fn compute_metrics_path_graph() -> Result<(), Box<dyn std::error::Error>> {
         // Path 0-1-2: no triangles → clustering = 0
-        let edges = vec![(0i64, 1i64), (1i64, 2i64)];
+        let edges = vec![(0, 1), (1, 2)];
         let (avg, comps, clust, density, _assort) = compute_metrics(3, &edges);
         let avg = avg.ok_or("expected a mean degree")?;
         assert!((avg - 4.0 / 3.0).abs() < 1e-9, "avg_degree={avg}");
@@ -507,7 +511,7 @@ mod tests {
     #[test]
     fn compute_metrics_star_is_disassortative() -> Result<(), Box<dyn std::error::Error>> {
         // Star K_{1,3}: hub (node 0) degree=3, leaves degree=1 → r < 0
-        let edges = vec![(0i64, 1i64), (0i64, 2i64), (0i64, 3i64)];
+        let edges = vec![(0, 1), (0, 2), (0, 3)];
         let (_, _, _, _, assort) = compute_metrics(4, &edges);
         assert!(
             assort.ok_or("expected a value")? < 0.0,
@@ -519,14 +523,7 @@ mod tests {
     #[test]
     fn compute_metrics_density_complete_k4() -> Result<(), Box<dyn std::error::Error>> {
         // K4: 6 edges, N=4 → density = 6 / (4*3/2) = 1.0
-        let edges = vec![
-            (0i64, 1i64),
-            (0i64, 2i64),
-            (0i64, 3i64),
-            (1i64, 2i64),
-            (1i64, 3i64),
-            (2i64, 3i64),
-        ];
+        let edges = vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
         let (_, _, _, density, _) = compute_metrics(4, &edges);
         assert!(
             (density.ok_or("expected a value")? - 1.0).abs() < 1e-9,

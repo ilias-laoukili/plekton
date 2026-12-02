@@ -50,11 +50,15 @@ import json
 import operator
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import plekton as _rs
 from plekton._seed import derive_seed, resolve_seed
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 def _base_seed(base: dict[str, Any], base_seed: int | None) -> int | None:
@@ -74,15 +78,42 @@ def _base_seed(base: dict[str, Any], base_seed: int | None) -> int | None:
     return chosen
 
 
-def _validate_count_per_config(count_per_config: int) -> int:
-    if isinstance(count_per_config, bool):
-        msg = "count_per_config must be an integer >= 1, not a bool"
+def _validate_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool):
+        msg = f"{name} must be an integer >= 1, not a bool"
         raise TypeError(msg)
-    count = operator.index(count_per_config)
-    if count < 1:
-        msg = "count_per_config must be >= 1"
+    parsed = operator.index(value)
+    if parsed < 1:
+        msg = f"{name} must be >= 1"
         raise ValueError(msg)
-    return count
+    return parsed
+
+
+def _build_configs(
+    base: dict[str, Any],
+    sweep_params: dict[str, list[Any]],
+    count: int,
+    root: int | None,
+) -> list[dict[str, Any]]:
+    keys = sorted(sweep_params.keys())
+    combos = list(itertools.product(*[sweep_params[key] for key in keys]))
+    configs: list[dict[str, Any]] = []
+    for combo in combos:
+        for replica in range(count):
+            config = copy.deepcopy(base)
+            config.setdefault("parameters", {})
+            for k, v in zip(keys, combo, strict=True):
+                config["parameters"][k] = v
+            config["seed"] = (
+                resolve_seed(None) if root is None else derive_seed(root, config, replica)
+            )
+            configs.append(config)
+    return configs
+
+
+def _generate_entry(config: dict[str, Any]) -> dict[str, Any]:
+    graph_json = _rs.generate_from_config(json.dumps(config))
+    return {"config": config, "graph": json.loads(graph_json)}
 
 
 def sweep(
@@ -91,6 +122,9 @@ def sweep(
     count_per_config: int = 1,
     base_seed: int | None = None,
     output_path: str | Path | None = None,
+    *,
+    keep_in_memory: bool = True,
+    workers: int = 1,
 ) -> list[dict[str, Any]]:
     """Generate graphs over a cross-product of parameter values.
 
@@ -120,22 +154,27 @@ def sweep(
           survive an interruption.
         - Any other extension (e.g. ``.json``) — a pretty-printed JSON
           array written atomically when the sweep finishes.
-
-        In both cases the in-memory list is also returned.
+    keep_in_memory:
+        When ``True`` (default), return all entries as a list. Set to ``False``
+        with a ``.jsonl`` / ``.ndjson`` ``output_path`` to stream large sweeps in
+        constant memory (returns ``[]``).
+    workers:
+        Number of worker threads (default ``1``). Because the Rust generator
+        releases the GIL, ``workers > 1`` generates configurations in parallel
+        while preserving deterministic output order.
 
     Returns
     -------
     list[dict]
-        One entry per generated graph: ``{"config": {...}, "graph": {...}}``.
-        ``config`` reflects the actual parameters used (including seed).
-        ``graph`` is the parsed JSON output from the Rust engine.
+        One entry per generated graph: ``{"config": {...}, "graph": {...}}``,
+        or ``[]`` when ``keep_in_memory=False``.
 
     Raises
     ------
     ValueError
-        If ``count_per_config < 1``, if ``base_seed`` and the ``"seed"`` of
-        ``base`` are both given and differ, or if a seeded configuration holds a
-        NaN or an infinity, which has no JSON form to derive a seed from.
+        If ``count_per_config < 1``, ``workers < 1``, ``keep_in_memory=False``
+        without a ``.jsonl`` / ``.ndjson`` ``output_path``, if ``base_seed`` and
+        ``base["seed"]`` contradict each other, or if a seeded config holds NaN/Inf.
 
     Examples
     --------
@@ -152,56 +191,52 @@ def sweep(
     15
 
     """
-    count = _validate_count_per_config(count_per_config)
+    count = _validate_positive_int(count_per_config, "count_per_config")
+    n_workers = _validate_positive_int(workers, "workers")
+    if not isinstance(keep_in_memory, bool):
+        msg = f"keep_in_memory must be a bool, got {type(keep_in_memory).__name__}"
+        raise TypeError(msg)
     root = _base_seed(base, base_seed)
 
-    keys = sorted(sweep_params.keys())
-    combos = list(itertools.product(*[sweep_params[key] for key in keys]))
+    out_path = None if output_path is None else Path(output_path)
+    jsonl_mode = out_path is not None and out_path.suffix.lower() in {".jsonl", ".ndjson"}
+    if not keep_in_memory and not jsonl_mode:
+        msg = "keep_in_memory=False requires a .jsonl or .ndjson output_path"
+        raise ValueError(msg)
+
+    configs = _build_configs(base, sweep_params, count, root)
     results: list[dict[str, Any]] = []
-
-    # ── Determine output mode ─────────────────────────────────────────────────
-    _jsonl_mode = False
-    _out_path: Path | None = None
-    _jsonl_file = None  # open file handle for streaming mode
-
-    if output_path is not None:
-        _out_path = Path(output_path)
-        _out_path.parent.mkdir(parents=True, exist_ok=True)
-        _jsonl_mode = _out_path.suffix.lower() in {".jsonl", ".ndjson"}
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # newline="\n" on every write: text mode would otherwise write \r\n on Windows.
-    with contextlib.ExitStack() as _stack:
-        if _jsonl_mode and _out_path is not None:
-            _jsonl_file = _stack.enter_context(
-                _out_path.open("w", encoding="utf-8", newline="\n"),
-            )
-        for combo in combos:
-            for replica in range(count):
-                config = copy.deepcopy(base)
-                config.setdefault("parameters", {})
-                for k, v in zip(keys, combo, strict=True):
-                    config["parameters"][k] = v
-                config["seed"] = (
-                    resolve_seed(None) if root is None else derive_seed(root, config, replica)
-                )
+    with contextlib.ExitStack() as stack:
+        jsonl_file = (
+            stack.enter_context(out_path.open("w", encoding="utf-8", newline="\n"))
+            if jsonl_mode and out_path is not None
+            else None
+        )
+        entries: Iterable[dict[str, Any]]
+        if n_workers > 1 and len(configs) > 1:
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=n_workers))
+            entries = pool.map(_generate_entry, configs)
+        else:
+            entries = (_generate_entry(cfg) for cfg in configs)
 
-                graph_json = _rs.generate_from_config(json.dumps(config))
-                entry = {"config": config, "graph": json.loads(graph_json)}
+        for entry in entries:
+            if keep_in_memory:
                 results.append(entry)
+            if jsonl_file is not None:
+                jsonl_file.write(json.dumps(entry, separators=(",", ":")) + "\n")
+                jsonl_file.flush()
 
-                # ── Stream to JSONL immediately ───────────────────────────────
-                if _jsonl_file is not None:
-                    _jsonl_file.write(json.dumps(entry, separators=(",", ":")) + "\n")
-                    _jsonl_file.flush()
-
-    # ── Write JSON array atomically (non-streaming mode) ──────────────────────
-    if _out_path is not None and not _jsonl_mode:
-        fd, tmp_name = tempfile.mkstemp(dir=_out_path.parent, suffix=".tmp")
+    if out_path is not None and not jsonl_mode:
+        fd, tmp_name = tempfile.mkstemp(dir=out_path.parent, suffix=".tmp")
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 json.dump(results, handle, indent=2)
-            tmp_path.replace(_out_path)
+            tmp_path.replace(out_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise

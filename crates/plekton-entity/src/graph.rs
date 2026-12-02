@@ -29,7 +29,7 @@ pub struct StructuredGraph {
     pub diagnostics: Diagnostics,
 }
 
-/// Structural measurements, all from `graph-metrics` on a plain edge list.
+/// Structural measurements, all from `plekton-metrics` on a plain edge list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     /// Entities after de-duplication.
@@ -51,7 +51,7 @@ pub struct Metrics {
     /// Triangle-based transitivity, or `None` when the graph is too large to count
     /// triangles on, or has no open triplet to close.
     ///
-    /// The threshold used to be re-applied here, because `graph-metrics` answered `0.0`
+    /// The threshold used to be re-applied here, because `plekton-metrics` answered `0.0`
     /// above it and that reads as "no triangles" when the truth is "not computed".
     /// It now answers `None` itself, so this is a straight pass-through and the reason
     /// lives in `metrics_skipped`.
@@ -89,7 +89,7 @@ pub struct Metrics {
 
 /// A measurement that was not taken, and why.
 ///
-/// Re-exported from `graph-metrics`, where it lives now: three crates were writing the same
+/// Re-exported from `plekton-metrics`, where it lives now: three crates were writing the same
 /// two strings into their own copy of this struct, and the whole point of the type is that
 /// one `null` should not be able to mean several different things.
 pub use plekton_metrics::skipped::SkippedMetric;
@@ -317,11 +317,11 @@ fn skipped_by_size(n: usize, n_relations: usize, n_kinds: usize) -> Vec<SkippedM
     skipped
 }
 
-/// Measure the graph. Every number here comes from `graph-metrics` or is a count.
+/// Measure the graph. Every number here comes from `plekton-metrics` or is a count.
 fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Metrics {
     let n = entities.len();
 
-    // The kind partition, passed *in* to homophily exactly as `graph-metrics` expects an
+    // The kind partition, passed *in* to homophily exactly as `plekton-metrics` expects an
     // assignment. Keeping it a parameter is what will let a real community detector replace
     // it later as a change of data rather than of architecture.
     let mut kind_index: HashMap<&str, usize> = HashMap::new();

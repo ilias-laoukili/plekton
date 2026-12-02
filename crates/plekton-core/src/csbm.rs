@@ -613,8 +613,12 @@ fn close_triangles(
     let initial_len = edges.len();
     for edge_idx in 0..initial_len {
         let (src, dst) = edges[edge_idx];
-        let endpoint_a = usize::try_from(src).unwrap_or(usize::MAX);
-        let endpoint_b = usize::try_from(dst).unwrap_or(usize::MAX);
+        let (Ok(endpoint_a), Ok(endpoint_b)) = (usize::try_from(src), usize::try_from(dst)) else {
+            continue;
+        };
+        if endpoint_a >= adj.len() || endpoint_b >= adj.len() {
+            continue;
+        }
         if rng.gen::<f64>() < p_triangle {
             let (hub, other) = if rng.gen::<bool>() {
                 (endpoint_a, endpoint_b)
@@ -770,8 +774,12 @@ fn sample_csbm_edges(
     };
     if need_adj {
         for &(src, dst) in &edges {
-            let src_idx = usize::try_from(src).unwrap_or(usize::MAX);
-            let dst_idx = usize::try_from(dst).unwrap_or(usize::MAX);
+            let (Ok(src_idx), Ok(dst_idx)) = (usize::try_from(src), usize::try_from(dst)) else {
+                continue;
+            };
+            if src_idx >= n_nodes || dst_idx >= n_nodes {
+                continue;
+            }
             if config.p_triangle > 0.0 {
                 let key = (src_idx.min(dst_idx), src_idx.max(dst_idx));
                 if edge_set.insert(key) {

@@ -55,7 +55,7 @@ _PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "sbm-balanced": {
-        "model_type": "sbm_classique",
+        "model_type": "sbm",
         "parameters": {
             "n_nodes": 500,
             "n_communities": 4,
@@ -94,7 +94,7 @@ _PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "sbm-many-comm": {
-        "model_type": "sbm_classique",
+        "model_type": "sbm",
         "parameters": {
             "n_nodes": 2000,
             "n_communities": 20,

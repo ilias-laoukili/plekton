@@ -43,7 +43,7 @@ requires_plekton = pytest.mark.skipif(
 # ─── Shared fixture ───────────────────────────────────────────────────────────
 
 _BASE_CONFIG: dict[str, object] = {
-    "model_type": "sbm_classique",
+    "model_type": "sbm",
     "parameters": {
         "n_nodes": 50,
         "n_communities": 2,
@@ -155,16 +155,16 @@ def test_a_seed_is_the_same_in_two_processes() -> None:
 def test_the_seed_is_the_sha256_of_the_canonical_entry() -> None:
     """The hashed bytes, written out: canonical JSON of base seed, config, replica."""
     config = {
-        "model_type": "sbm_classique",
+        "model_type": "sbm",
         "seed": 123,  # left out of the hash: it is what the hash produces
         "parameters": {"n_nodes": 50, "n_communities": 2, "homophily": 0.5, "avg_degree": 4.0},
     }
     payload = (
-        b'[7,{"model_type":"sbm_classique","parameters":'
+        b'[7,{"model_type":"sbm","parameters":'
         b'{"avg_degree":4.0,"homophily":0.5,"n_communities":2,"n_nodes":50}},1]'
     )
     expected = int.from_bytes(hashlib.sha256(payload).digest()[:8], "big")
-    assert derive_seed(7, config, 1) == expected == 7_923_242_528_039_645_024
+    assert derive_seed(7, config, 1) == expected == 8_799_697_347_060_915_590
 
 
 def test_the_whole_config_counts() -> None:
@@ -282,3 +282,46 @@ def test_without_base_seed_every_graph_records_the_seed_it_ran_with() -> None:
     assert all(isinstance(seed, int) for seed in seeds), seeds
     replay = json.loads(_rs.generate_from_config(json.dumps(results[0]["config"])))
     assert replay == results[0]["graph"]
+
+
+@requires_plekton
+def test_sweep_streaming_without_memory_and_parallel_workers(tmp_path: Path) -> None:
+    """keep_in_memory=False streams JSONL in O(1) RAM; workers>1 matches sequential order."""
+    out = tmp_path / "stream.jsonl"
+    seq = sweep(
+        base=copy.deepcopy(_BASE_CONFIG),
+        sweep_params={"homophily": [0.2, 0.5, 0.8]},
+        count_per_config=2,
+        base_seed=11,
+        workers=1,
+    )
+    par = sweep(
+        base=copy.deepcopy(_BASE_CONFIG),
+        sweep_params={"homophily": [0.2, 0.5, 0.8]},
+        count_per_config=2,
+        base_seed=11,
+        workers=2,
+    )
+    assert par == seq
+
+    streamed = sweep(
+        base=copy.deepcopy(_BASE_CONFIG),
+        sweep_params={"homophily": [0.2, 0.5, 0.8]},
+        count_per_config=2,
+        base_seed=11,
+        output_path=out,
+        keep_in_memory=False,
+        workers=2,
+    )
+    assert streamed == []
+    disk = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert disk == seq
+
+    with pytest.raises(ValueError, match="jsonl"):
+        sweep(
+            base=copy.deepcopy(_BASE_CONFIG),
+            sweep_params={"homophily": [0.5]},
+            keep_in_memory=False,
+        )
+    with pytest.raises(ValueError, match="workers"):
+        sweep(base=copy.deepcopy(_BASE_CONFIG), sweep_params={"homophily": [0.5]}, workers=0)
