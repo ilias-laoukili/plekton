@@ -136,8 +136,9 @@ pub(crate) fn undirected_adjacency(edges: &[(usize, usize)], n_nodes: usize) -> 
 /// labels go to the smallest label id. Two runs with the same seed and the same
 /// edge list give the same partition (pinned by `tests/determinism_golden.rs`).
 ///
-/// Isolated nodes keep their own singleton label, which is the honest answer:
-/// nothing in the graph places them.
+/// Isolated nodes share a single dedicated block (distinct from every connected
+/// component's block) so sparse graphs with thousands of degree-0 nodes do not
+/// blow up the `K×K` mixing-matrix budget.
 #[must_use]
 pub fn detect_label_propagation(
     edges: &[(usize, usize)],
@@ -147,7 +148,18 @@ pub fn detect_label_propagation(
 ) -> Partition {
     let adjacency = undirected_adjacency(edges, n_nodes);
 
-    let mut labels: Vec<usize> = (0..n_nodes).collect();
+    // Every isolated node gets the shared sentinel `n_nodes` (outside `0..n_nodes`)
+    // before `compact`, so connected nodes keep `0..n_nodes` untouched while all
+    // degree-0 nodes collapse into one honest empty-edge block.
+    let mut labels: Vec<usize> = (0..n_nodes)
+        .map(|node| {
+            if adjacency[node].is_empty() {
+                n_nodes
+            } else {
+                node
+            }
+        })
+        .collect();
     let mut order: Vec<usize> = (0..n_nodes).collect();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut rounds_used = 0;

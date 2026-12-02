@@ -359,6 +359,22 @@ fn an_isolated_node_keeps_its_own_block() {
 }
 
 #[test]
+fn many_isolated_nodes_share_one_detected_block_within_budget() -> TestResult {
+    // 2,500 isolated nodes + 1 connected edge would exceed MAX_MIXING_ENTRIES if
+    // each isolated node kept its own singleton block.
+    let n_nodes = 2_502;
+    let partition = detect_label_propagation(&[(0, 1)], n_nodes, 7, 10);
+    assert_eq!(partition.n_blocks(), 2);
+    let fitted = fit(&[(0, 1)], n_nodes, partition)?;
+    assert_eq!(fitted.n_blocks(), 2);
+    assert!(fitted
+        .notes
+        .iter()
+        .any(|note| matches!(note, FitNote::BlockHasNoEdges { size: 2_500, .. })));
+    Ok(())
+}
+
+#[test]
 fn a_declared_partition_says_which_attribute_it_came_from() -> TestResult {
     let (edges, labels) = two_triangles();
     let partition = Partition::Declared {
