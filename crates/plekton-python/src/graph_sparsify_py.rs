@@ -10,8 +10,8 @@
 use ndarray::Array1;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use plekton_sparsify::{
-    approx_er_scores, metric_backbone as backbone_select, proximity_to_distance, score_edges,
-    sparsify, ApproxErConfig, Guard, Metric, SparsifyError, Strategy,
+    approx_er_scores, metric_backbone as backbone_select, proximity_to_distance_with, score_edges,
+    sparsify, ApproxErConfig, Guard, Metric, ProximityTransform, SparsifyError, Strategy,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
@@ -174,7 +174,7 @@ fn select_mask<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (edges, n_nodes, distances, epsilon, distances_are_similarity))]
+#[pyo3(signature = (edges, n_nodes, distances, epsilon, distances_are_similarity, similarity_transform = "linear"))]
 fn metric_backbone_mask<'py>(
     py: Python<'py>,
     edges: PyReadonlyArray2<'py, i64>,
@@ -182,25 +182,28 @@ fn metric_backbone_mask<'py>(
     distances: PyReadonlyArray1<'py, f64>,
     epsilon: f64,
     distances_are_similarity: bool,
+    similarity_transform: &str,
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
     let edge_pairs = read_edges(&edges, n_nodes)?;
     let raw = distances
         .as_slice()
         .map_err(|_| PyValueError::new_err("distances must be C-contiguous"))?
         .to_vec();
-    if distances_are_similarity {
-        if let Some(&bad) = raw.iter().find(|v| !v.is_finite()) {
+    let transform = match similarity_transform {
+        "linear" => ProximityTransform::Linear,
+        "inverse" => ProximityTransform::Inverse,
+        other => {
             return Err(PyValueError::new_err(format!(
-                "similarity score must be finite, got {bad}"
+                "unknown similarity_transform '{other}' (expected linear, inverse)"
             )));
         }
-    }
+    };
 
     let result = py
         .allow_threads(|| {
             let owned;
             let weights: &[f64] = if distances_are_similarity {
-                owned = proximity_to_distance(&raw, false);
+                owned = proximity_to_distance_with(&raw, transform)?;
                 &owned
             } else {
                 &raw

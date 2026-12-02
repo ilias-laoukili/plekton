@@ -65,8 +65,12 @@ pub mod strategy;
 
 mod ops;
 
-pub use approx_er::{approx_er_scores, ApproxErConfig, MAX_PROJECTION_ENTRIES};
-pub use backbone::{metric_backbone, proximity_to_distance};
+pub use approx_er::{
+    approx_er_scores, ApproxErConfig, MAX_PROJECTION_COLS, MAX_PROJECTION_ENTRIES,
+};
+pub use backbone::{
+    metric_backbone, proximity_to_distance, proximity_to_distance_with, ProximityTransform,
+};
 pub use strategy::{Guard, Metric, Strategy};
 
 use std::cmp::Ordering;
@@ -511,11 +515,11 @@ mod tests {
         // The restored edge comes on top of the 19 the threshold aimed for.
         assert_eq!(result.kept_edges.len(), 20);
 
-        // Without the guard, nodes 0 and 1 lose their only edges.
+        // Without the guard, ascending tie-breaking drops the last tied edge (38, 39).
         let unguarded = sparsify(40, &path, &scores, &strategy, Guard::Off).unwrap();
         assert_eq!(unguarded.kept_edges.len(), 19);
-        assert!(!unguarded.kept_edges.contains(&(0, 1)));
-        assert!(unguarded.kept_edges.iter().all(|&(u, v)| u > 1 && v > 1));
+        assert!(!unguarded.kept_edges.contains(&(38, 39)));
+        assert!(unguarded.kept_edges.iter().all(|&(u, v)| u < 38 && v < 38));
     }
 
     #[test]

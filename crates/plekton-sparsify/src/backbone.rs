@@ -33,6 +33,50 @@ use rayon::prelude::*;
 
 use crate::{SparsifyError, SparsifyResult};
 
+/// Mapping from non-negative similarity scores to edge distances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProximityTransform {
+    /// Linear inversion: `d = 1 − s / s_max` in `[0, 1]` (accepts `s = 0`).
+    #[default]
+    Linear,
+    /// Simas & Rocha (2015) inverse isomorphism on normalised similarities:
+    /// `d = (s_max / s) − 1` in `[0, ∞)` (requires strictly positive finite scores).
+    Inverse,
+}
+
+/// Convert per-edge similarity scores into distances using the chosen [`ProximityTransform`].
+///
+/// # Errors
+/// - [`SparsifyError::InvalidDistance`] if any score is non-finite, or (for
+///   [`ProximityTransform::Inverse`]) if any score is `≤ 0`.
+pub fn proximity_to_distance_with(
+    scores: &[f64],
+    transform: ProximityTransform,
+) -> Result<Vec<f64>, SparsifyError> {
+    for &s in scores {
+        if !s.is_finite() {
+            return Err(SparsifyError::InvalidDistance(s));
+        }
+        if transform == ProximityTransform::Inverse && s <= 0.0 {
+            return Err(SparsifyError::InvalidDistance(s));
+        }
+    }
+    let s_max = scores.iter().copied().fold(0.0_f64, f64::max);
+    if s_max <= 0.0 {
+        return Ok(vec![1.0; scores.len()]);
+    }
+    Ok(match transform {
+        ProximityTransform::Linear => scores
+            .iter()
+            .map(|&s| (1.0 - s.max(0.0) / s_max).clamp(0.0, 1.0))
+            .collect(),
+        ProximityTransform::Inverse => scores
+            .iter()
+            .map(|&s| ((s_max / s) - 1.0).max(0.0))
+            .collect(),
+    })
+}
+
 /// Convert per-edge similarity (or distance) scores into distances in `[0, 1]`.
 ///
 /// For a **similarity** metric (Jaccard, Adamic-Adar, feature cosine — higher
@@ -130,12 +174,13 @@ pub fn metric_backbone(
         .map_init(
             || DijkstraScratch::new(n_nodes),
             |scratch, source| {
-                let max_w = edges_of_source[source]
+                let assigned = &edges_of_source[source];
+                let max_w = assigned
                     .iter()
                     .map(|&(idx, _)| distances[idx])
                     .fold(0.0_f64, f64::max);
-                scratch.run(&adjacency, source, max_w);
-                edges_of_source[source]
+                scratch.run(&adjacency, source, assigned, max_w);
+                assigned
                     .iter()
                     .map(|&(edge_index, target)| {
                         let keep = distances[edge_index] <= scratch.dist(target) + epsilon;
@@ -171,6 +216,7 @@ pub fn metric_backbone(
 struct DijkstraScratch {
     stamps: Vec<u32>,
     dists: Vec<f64>,
+    target_stamps: Vec<u32>,
     stamp: u32,
     heap: BinaryHeap<HeapEntry>,
 }
@@ -180,6 +226,7 @@ impl DijkstraScratch {
         Self {
             stamps: vec![0; n_nodes],
             dists: vec![f64::INFINITY; n_nodes],
+            target_stamps: vec![0; n_nodes],
             stamp: 0,
             heap: BinaryHeap::new(),
         }
@@ -194,11 +241,25 @@ impl DijkstraScratch {
         }
     }
 
-    fn run(&mut self, adjacency: &[Vec<(usize, f64)>], source: usize, limit: f64) {
+    fn run(
+        &mut self,
+        adjacency: &[Vec<(usize, f64)>],
+        source: usize,
+        targets: &[(usize, usize)],
+        limit: f64,
+    ) {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
             self.stamps.fill(0);
+            self.target_stamps.fill(0);
             self.stamp = 1;
+        }
+        let mut remaining_targets = 0usize;
+        for &(_, target) in targets {
+            if self.target_stamps[target] != self.stamp {
+                self.target_stamps[target] = self.stamp;
+                remaining_targets += 1;
+            }
         }
         self.heap.clear();
         self.stamps[source] = self.stamp;
@@ -218,6 +279,15 @@ impl DijkstraScratch {
             }
             if current > self.dist(node) {
                 continue;
+            }
+            if self.target_stamps[node] == self.stamp {
+                // First pop settles `node` at its exact shortest distance; clear its
+                // target stamp so duplicate pops (if any) never double-decrement.
+                self.target_stamps[node] = 0;
+                remaining_targets -= 1;
+                if remaining_targets == 0 {
+                    break;
+                }
             }
             for &(neighbour, weight) in &adjacency[node] {
                 let candidate = current + weight;
@@ -346,5 +416,25 @@ mod tests {
                 n_nodes: 2
             })
         );
+    }
+
+    #[test]
+    fn proximity_to_distance_with_linear_and_inverse_transforms() {
+        let linear =
+            proximity_to_distance_with(&[1.0, 0.5, 0.0], ProximityTransform::Linear).unwrap();
+        assert_eq!(linear, vec![0.0, 0.5, 1.0]);
+
+        let inverse =
+            proximity_to_distance_with(&[1.0, 0.5, 0.25], ProximityTransform::Inverse).unwrap();
+        assert_eq!(inverse, vec![0.0, 1.0, 3.0]);
+
+        assert!(matches!(
+            proximity_to_distance_with(&[1.0, 0.0], ProximityTransform::Inverse),
+            Err(SparsifyError::InvalidDistance(_))
+        ));
+        assert!(matches!(
+            proximity_to_distance_with(&[1.0, f64::NAN], ProximityTransform::Linear),
+            Err(SparsifyError::InvalidDistance(_))
+        ));
     }
 }

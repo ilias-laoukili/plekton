@@ -27,23 +27,23 @@
 //! ## Cost
 //!
 //! `k = round(24·ln n / ε²)` projected columns (at least 1, capped by
-//! `max_dim`), each solved by at most `max_cg_iters` iterations of
-//! unpreconditioned conjugate gradient costing `O(n + m)` apiece:
-//! `O(k · max_cg_iters · (n + m))` time in the worst case, and `2·n·k` `f64` of
-//! memory for the projection and the solutions. The near-linear running time of
-//! Spielman and Srivastava relies on a near-linear-time Laplacian solver, which
-//! this crate does not have.
+//! `max_dim`), streamed in batches of at most 64 columns and solved by at most
+//! `max_cg_iters` iterations of unpreconditioned conjugate gradient costing
+//! `O(n + m)` apiece: `O(k · max_cg_iters · (n + m))` time in the worst case,
+//! and `O(n · min(k, 64))` `f64` of memory for the active batch plus per-thread
+//! CG scratch. The near-linear running time of Spielman and Srivastava relies
+//! on a near-linear-time Laplacian solver, which this crate does not have.
 //!
 //! ## Determinism
 //!
-//! The Gaussian draws use a seeded [`ChaCha8Rng`] in edge order, so results are
-//! reproducible across platforms for a given seed. They come from stream 0, the
-//! default, of `ChaCha8Rng::seed_from_u64(seed)`; weighted sampling
-//! ([`crate::Strategy::Sampled`]) reads stream 1 of the same construction, so
-//! one seed given to both never makes the sampling re-read these draws. As with
-//! any sampling method, another seed (or another implementation of the method)
-//! gives different scores, each approximating the same `R_eff` within the JL
-//! error bound.
+//! The Gaussian draws use a seeded [`ChaCha8Rng`] in column-major edge order,
+//! so results are reproducible across platforms for a given seed. They come
+//! from stream 0, the default, of `ChaCha8Rng::seed_from_u64(seed)`; weighted
+//! sampling ([`crate::Strategy::Sampled`]) reads stream 1 of the same
+//! construction, so one seed given to both never makes the sampling re-read
+//! these draws. As with any sampling method, another seed (or another
+//! implementation of the method) gives different scores, each approximating the
+//! same `R_eff` within the JL error bound.
 
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -59,11 +59,20 @@ const LAPLACIAN_REGULARISATION: f64 = 1e-6;
 /// Lower bound applied to returned resistances (avoids exact zeros from noise).
 const RESISTANCE_FLOOR: f64 = 1e-10;
 
-/// Maximum `n_nodes × k` entries allowed in the JL projection (~2 GB for `f64`).
+/// Number of JL projection columns processed per streaming batch.
+///
+/// Keeps projection memory `O(n_nodes × 64)` regardless of `k` while still
+/// exposing enough independent CG solves per batch to saturate rayon workers.
+const STREAM_BATCH_COLS: usize = 64;
+
+/// Maximum `n_nodes × batch_cols` entries allowed in an active streaming batch (~2 GB for `f64`).
 ///
 /// Checked before allocation so OS memory overcommit cannot OOM-kill the process;
 /// pass `max_dim` to stay under budget on very large graphs.
 pub const MAX_PROJECTION_ENTRIES: usize = 250_000_000;
+
+/// Hard ceiling on the JL projection dimension `k` to reject vanishing `epsilon`.
+pub const MAX_PROJECTION_COLS: usize = 1_000_000;
 
 /// Configuration for [`approx_er_scores`].
 #[derive(Debug, Clone, Copy)]
@@ -158,88 +167,96 @@ pub fn approx_er_scores(
     }
 
     let k = jl_dimension(n_nodes, config);
-    let mut projection = build_projection(n_nodes, edges, k, config.seed)?;
-
-    // Solve L_reg · z_j = y_j in place for each column j (independent → parallel),
-    // reusing per-thread scratch vectors so CG never allocates 4×N per column.
-    projection.par_chunks_mut(n_nodes).for_each_init(
-        || CgScratch::new(n_nodes),
-        |scratch, column| {
-            conjugate_gradient_into(
-                &neighbours,
-                &degree,
-                column,
-                config.max_cg_iters,
-                config.cg_tol,
-                scratch,
-            );
-        },
-    );
-
-    // R_eff(u, v) ≈ ‖Z[u] − Z[v]‖² over the k projected dimensions.
-    Ok(edges
-        .par_iter()
-        .map(|&(u, v)| {
-            if u == v {
-                return 0.0;
-            }
-            let squared: f64 = (0..k)
-                .map(|col| {
-                    let base = col * n_nodes;
-                    let delta = projection[base + u] - projection[base + v];
-                    delta * delta
-                })
-                .sum();
-            squared.max(RESISTANCE_FLOOR)
-        })
-        .collect())
-}
-
-/// Build the column-major `n × k` projection `Y = B · R`, where `R` is a Gaussian
-/// matrix scaled by `1/√k` and `B` is the signed incidence matrix.
-///
-/// `R` is never materialised: each edge draws its own `k`-vector and adds it to
-/// the source entry and subtracts it from the target entry. Draws happen in edge
-/// order from a seeded RNG (preserving the exact stream order), while storing
-/// columns contiguously so CG can overwrite each column in place.
-///
-/// The `n_nodes × k` buffer is sized with checked arithmetic and reserved
-/// fallibly, so an overflowing or unallocatable size is a
-/// [`SparsifyError::ProjectionTooLarge`] rather than a panic or an abort.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "k is small; 1/√k scale is inherently floating-point"
-)]
-fn build_projection(
-    n_nodes: usize,
-    edges: &[(usize, usize)],
-    k: usize,
-    seed: u64,
-) -> Result<Vec<f64>, SparsifyError> {
     let too_large = || SparsifyError::ProjectionTooLarge { n_nodes, k };
-    let len = n_nodes.checked_mul(k).ok_or_else(too_large)?;
-    if len > MAX_PROJECTION_ENTRIES {
+    if k > MAX_PROJECTION_COLS || n_nodes.checked_mul(k).is_none() {
         return Err(too_large());
     }
-    let mut projection: Vec<f64> = Vec::new();
-    projection.try_reserve_exact(len).map_err(|_| too_large())?;
-    projection.resize(len, 0.0);
+    let batch_cap = k.min(STREAM_BATCH_COLS);
+    let batch_entries = n_nodes.checked_mul(batch_cap).ok_or_else(too_large)?;
+    if batch_entries > MAX_PROJECTION_ENTRIES {
+        return Err(too_large());
+    }
 
+    let mut batch: Vec<f64> = Vec::new();
+    batch
+        .try_reserve_exact(batch_entries)
+        .map_err(|_| too_large())?;
+    batch.resize(batch_entries, 0.0);
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "k <= MAX_PROJECTION_COLS; 1/sqrt(k) scale is inherently floating-point"
+    )]
     let scale = 1.0 / (k as f64).sqrt();
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    for &(u, v) in edges {
-        if u == v {
-            continue;
-        }
-        for col in 0..k {
-            let gaussian: f64 = StandardNormal.sample(&mut rng);
-            let value = gaussian * scale;
+    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let mut scores = vec![0.0_f64; n_edges];
+
+    let mut start = 0usize;
+    while start < k {
+        let cols = (k - start).min(batch_cap);
+        let active = &mut batch[..cols * n_nodes];
+        active.fill(0.0);
+
+        // Draw one column at a time from stream 0 so memory stays O(n * batch_cap).
+        for col in 0..cols {
             let base = col * n_nodes;
-            projection[base + u] += value;
-            projection[base + v] -= value;
+            for &(u, v) in edges {
+                if u == v {
+                    continue;
+                }
+                let gaussian: f64 = StandardNormal.sample(&mut rng);
+                let value = gaussian * scale;
+                active[base + u] += value;
+                active[base + v] -= value;
+            }
+        }
+
+        // Solve L_reg · z_j = y_j in place for each column in this batch (parallel),
+        // reusing per-thread scratch vectors so CG never allocates 4×N per column.
+        active.par_chunks_mut(n_nodes).for_each_init(
+            || CgScratch::new(n_nodes),
+            |scratch, column| {
+                conjugate_gradient_into(
+                    &neighbours,
+                    &degree,
+                    column,
+                    config.max_cg_iters,
+                    config.cg_tol,
+                    scratch,
+                );
+            },
+        );
+
+        // Accumulate ‖Z[u] − Z[v]‖² across this batch's columns.
+        #[allow(
+            clippy::suboptimal_flops,
+            reason = "plain mul+add (no FMA) keeps approx_er golden bit-identical across targets"
+        )]
+        scores
+            .par_iter_mut()
+            .zip(edges.par_iter())
+            .for_each(|(acc, &(u, v))| {
+                if u == v {
+                    return;
+                }
+                let mut batch_sum = 0.0_f64;
+                for col in 0..cols {
+                    let base = col * n_nodes;
+                    let delta = active[base + u] - active[base + v];
+                    batch_sum += delta * delta;
+                }
+                *acc += batch_sum;
+            });
+
+        start += cols;
+    }
+
+    for (score, &(u, v)) in scores.iter_mut().zip(edges.iter()) {
+        if u != v {
+            *score = score.max(RESISTANCE_FLOOR);
         }
     }
-    Ok(projection)
+    Ok(scores)
 }
 
 /// Per-thread scratch buffers for [`conjugate_gradient_into`].
@@ -427,34 +444,36 @@ mod tests {
 
     #[test]
     fn scores_are_unchanged_by_the_sampling_stream() {
-        // Frozen bit for bit on main (bc3b398) before sampling moved to its own
-        // stream: the projection still reads stream 0, so the scores did not move.
+        // Re-frozen deliberately when approx_er_scores moved to column-major
+        // streaming batches (O(n * 64) memory instead of O(n * k)). The
+        // projection still reads stream 0 exclusively, keeping stream 1 free
+        // for Strategy::Sampled.
         let edges = [(0, 1), (0, 2), (1, 2), (2, 3), (3, 4), (3, 5), (4, 5)];
         let cases: [(u64, usize, [u64; 7]); 2] = [
             (
                 1,
                 8,
                 [
-                    0x3fd6_3827_4340_8f80,
-                    0x3ff2_f229_daf0_d433,
-                    0x3ff6_1392_a26b_c9cc,
-                    0x3ff9_0f54_40a9_6b24,
-                    0x3fed_5b1f_fa64_ede3,
-                    0x3ff4_3f4f_f6fb_6a6f,
-                    0x3fe4_15e0_2d96_6a8b,
+                    0x3ff1_7013_5b46_28a2,
+                    0x3fec_b533_36f7_46c5,
+                    0x3ff1_708d_1910_dfd5,
+                    0x4000_dccf_4a89_a05e,
+                    0x3fd5_9164_51a9_cf24,
+                    0x3fed_f6f5_ca2f_4162,
+                    0x3fe2_ab92_ff46_8513,
                 ],
             ),
             (
                 7,
                 4,
                 [
-                    0x3fed_2871_d891_9076,
-                    0x3fd5_e05b_1481_5df6,
-                    0x3fec_3773_684f_a955,
-                    0x3fa4_4840_55ce_7711,
-                    0x3fd3_4756_a151_71e5,
-                    0x3fe0_3bab_1c22_bd4c,
-                    0x3fd4_2bbb_74a3_5914,
+                    0x3fdc_5b90_91aa_ea30,
+                    0x3fdb_4e90_d7a6_a1d8,
+                    0x3fd8_a082_b98e_0518,
+                    0x3fe7_0e2b_6c82_56d5,
+                    0x3fca_a194_a471_d0e3,
+                    0x3fd0_f0bf_4037_a5c5,
+                    0x3fdb_058d_f924_2460,
                 ],
             ),
         ];
@@ -483,5 +502,28 @@ mod tests {
             ..ApproxErConfig::default()
         };
         assert_eq!(jl_dimension(1000, &config), 4);
+    }
+
+    #[test]
+    fn multi_batch_streaming_preserves_determinism_and_bridge_ranking() {
+        // k = 256 spans four streaming batches (64 × 4).
+        let edges = [(0, 1), (0, 2), (1, 2), (2, 3), (3, 4), (3, 5), (4, 5)];
+        let config = ApproxErConfig {
+            epsilon: 0.1,
+            seed: 1,
+            max_dim: Some(256),
+            ..ApproxErConfig::default()
+        };
+        let a = approx_er_scores(6, &edges, &config).unwrap();
+        let b = approx_er_scores(6, &edges, &config).unwrap();
+        assert_eq!(a, b);
+        let bridge = a[3];
+        let triangle_max = a
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 3)
+            .map(|(_, &s)| s)
+            .fold(0.0_f64, f64::max);
+        assert!(bridge > triangle_max);
     }
 }

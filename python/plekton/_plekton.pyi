@@ -246,5 +246,6 @@ class sparsify:  # noqa: N801 - mirrors PyO3 submodule name
         distances: NDArray[np.float64],
         epsilon: float,
         distances_are_similarity: bool,
+        similarity_transform: str = "linear",
     ) -> NDArray[np.bool_]:
         """Keep shortest-path-preserving metric-backbone edges."""

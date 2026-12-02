@@ -154,6 +154,7 @@ def metric_backbone_mask(
     *,
     epsilon: float = 1e-9,
     distances_are_similarity: bool = False,
+    similarity_transform: Literal["linear", "inverse"] = "linear",
     n_nodes: int | None = None,
 ) -> np.ndarray:
     """Metric-backbone selection; return a ``bool[E]`` keep-mask.
@@ -162,8 +163,9 @@ def metric_backbone_mask(
     & Rocha, *J. Complex Netw.* 9(6), cnab021 (2021),
     https://doi.org/10.1093/comnet/cnab021. ``distances``
     are per-edge weights; pass ``distances_are_similarity=True`` to feed raw
-    similarity scores (they are inverted to distances internally). The retained
-    fraction is determined by graph structure, not a ratio.
+    similarity scores (inverted via ``similarity_transform="linear"`` for
+    ``1 - s / s_max`` or ``"inverse"`` for Simas & Rocha's ``s_max / s - 1``).
+    The retained fraction is determined by graph structure, not a ratio.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.metric_backbone_mask")
     return _ext.metric_backbone_mask(
@@ -172,4 +174,5 @@ def metric_backbone_mask(
         _f64(distances),
         epsilon,
         distances_are_similarity,
+        similarity_transform,
     )
