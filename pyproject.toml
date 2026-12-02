@@ -55,11 +55,14 @@ pyg = [
 networkx = [
     "networkx>=3.0",
 ]
+scipy = [
+    "scipy>=1.11",
+]
 bench = [
     "plekton[networkx]",
 ]
 all = [
-    "plekton[pyg,networkx]",
+    "plekton[pyg,networkx,scipy]",
 ]
 
 [dependency-groups]
