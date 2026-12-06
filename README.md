@@ -1,7 +1,9 @@
 <div align="center">
   <p>
-    <img src="assets/logo.svg#gh-light-mode-only" alt="plekton logo" width="96">
-    <img src="assets/logo-dark.svg#gh-dark-mode-only" alt="plekton logo" width="96">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/logo-dark.svg">
+      <img src="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/logo.svg" alt="plekton logo" width="96">
+    </picture>
   </p>
 
   <h1>plekton</h1>
@@ -10,7 +12,7 @@
 
   <p>
     <a href="https://github.com/ilias-laoukili/plekton/actions/workflows/ci.yml"><img src="https://github.com/ilias-laoukili/plekton/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+    <a href="https://github.com/ilias-laoukili/plekton/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
   </p>
 </div>
 
@@ -18,11 +20,13 @@
 
 ## Quick start
 
-Requires Python ≥ 3.11 and a Rust toolchain: the extension is compiled during installation.
+Prebuilt wheels cover Linux (x86-64, aarch64), macOS (arm64, x86-64) and Windows (x86-64) on Python ≥ 3.11, with NumPy as the only base dependency:
 
 ```bash
-pip install git+https://github.com/ilias-laoukili/plekton
+pip install plekton
 ```
+
+Optional extras install converters without bloating the base package: `pip install "plekton[scipy]"`, `pip install "plekton[networkx]"`, `pip install "plekton[pyg]"`, or `pip install "plekton[all]"`.
 
 ```python
 import plekton
@@ -43,18 +47,18 @@ Measured with `python benchmarks/bench.py --quick` on an Apple A18 Pro (Darwin a
 
 | Task | Engine | Nodes | Edges | Median (ms) | Peak RAM (MiB) |
 |---|---|---:|---:|---:|---:|
-| SBM | `plekton` | 10,000 | 50,095 | 2.52 | 37.7 |
-| SBM | `networkx` | 10,000 | 49,658 | 504.53 | 65.2 |
-| DC-SBM (γ = 2.5) | `plekton` | 10,000 | 48,295 | 4.61 | 37.7 |
-| cSBM (F = 32) | `plekton` | 10,000 | 50,095 | 3.45 | 39.7 |
-| BA (m = 5) | `plekton` | 10,000 | 49,985 | 1.21 | 39.0 |
-| `mixing_graph` (2 attributes, degree 6) | `plekton` | 2,000 | 6,000 | 18.23 | 38.9 |
+| SBM | `plekton` | 10,000 | 49,919 | 3.22 | 36.1 |
+| SBM | `networkx` | 10,000 | 49,658 | 574.75 | 43.7 |
+| DC-SBM (γ = 2.5) | `plekton` | 10,000 | 49,372 | 6.13 | 36.3 |
+| cSBM (F = 32) | `plekton` | 10,000 | 49,919 | 6.29 | 38.4 |
+| BA (m = 5) | `plekton` | 10,000 | 49,985 | 1.02 | 36.8 |
+| `mixing_graph` (2 attributes, degree 6) | `plekton` | 2,000 | 6,000 | 12.77 | 38.9 |
 
 - Peak RAM is the peak resident set size of the whole process (`ru_maxrss`), Python interpreter and imports included.
 - The two engines draw from different random streams, so edge counts differ slightly for identical parameters.
 - NetworkX (`nx.stochastic_block_model`) is the only external engine in the script; the other rows time `plekton` alone.
 
-To reproduce (release build required; options in [benchmarks/README.md](benchmarks/README.md)):
+To reproduce (release build required; options in [benchmarks/README.md](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/README.md)):
 
 ```bash
 maturin develop --release
@@ -65,8 +69,8 @@ python benchmarks/bench.py --quick
 
 ### Generation
 
-- **SBM** — geometric skip sampling inside each block pair: O(E) on sparse graphs instead of testing all N² pairs. Arbitrary block sizes and K × K matrices through `generate_sbm_from_fit`.
-- **DC-SBM** — exact degree-corrected sampling in O(N + E + K² log² N) expected time. Dyadic weight buckets keep the acceptance rate of every proposal above 25 %, so heavy Pareto tails never collapse to O(N²). Node weights θ come from Pareto(γ − 1) with γ > 2, or from a fit.
+- **SBM** — geometric skip sampling inside each block pair (Batagelj & Brandes, 2005): O(N + E log N + K²) expected time on sparse graphs instead of testing all N² pairs. Arbitrary block sizes and K × K matrices through `generate_sbm_from_fit`.
+- **DC-SBM** — exact degree-corrected sampling in O(N + E log N + K² log² N) expected time. Dyadic weight buckets keep the acceptance rate of every proposal above 25 %, so heavy Pareto tails never collapse to O(N²). Node weights θ come from Pareto(γ − 1) with γ > 2, or from a fit.
 - **cSBM** — topology plus correlated F-dimensional node features: class centroids scaled by μ; Gaussian, uniform or Laplacian noise; Cholesky-factorised covariance; feature label noise; triangle closing; optional component stitching.
 - **Barabási–Albert** — preferential attachment from an initial `m0`-clique, `m` edges per new node.
 - **`mixing_graph`** — simultaneous homophily or heterophily targets (or full category-pair mixing matrices) on several categorical attributes, solved by iterative proportional fitting (IPF). Group confinement, degree caps and exact matchings, clustering targets reached by degree- and mixing-preserving rewiring, tie strengths, and directed graphs with log-normal popularity.
@@ -85,7 +89,7 @@ python benchmarks/bench.py --quick
 ### Machine-learning utilities
 
 - **`plekton.splits`** — leakage-free splits: group-disjoint stratified bin-packing, chronological splits with interval embargo, and strict degeneracy diagnostics.
-- **Interoperability** — PyTorch Geometric (`plekton.pyg`, `plekton.hetero`), NetworkX (`plekton.nx`), canonical `plekton.graph/v1` JSON (`plekton.to_json`), benchmark presets (`plekton.presets`) and parameter sweeps (`plekton.sweep`).
+- **Interoperability** — PyTorch Geometric (`plekton.pyg`, `plekton.hetero`), NetworkX (`plekton.nx`), SciPy sparse CSR/COO (`plekton.scipy`), canonical `plekton.graph/v1` JSON (`plekton.to_json`), benchmark presets (`plekton.presets`) and parameter sweeps (`plekton.sweep`).
 - **Entity graphs** (`crates/plekton-entity`, Rust) — CSV/TSV and JSONL records turned into heterogeneous entity graphs with coverage diagnostics, temporal co-occurrence joins, tumbling windows, Graphviz DOT and `plekton.hetero-graph/v1` export.
 
 ## Examples
@@ -179,8 +183,8 @@ Like every graph function, `plekton.fit.overlapping_communities` takes a `plekto
 
 ## Guarantees and trade-offs
 
-- **Deterministic** — a fixed `seed` reproduces the same graph or detection: generators and detectors draw from `ChaCha8Rng` (`rand_chacha`). Golden tests pin the exact edges, labels and features of SBM, DC-SBM, BA and cSBM (`crates/plekton-core/tests/determinism_golden.rs`) and the output of label propagation and SLPA (`crates/plekton-fit/tests/determinism_golden.rs`); CI runs them on Linux, macOS and Windows. What they do not cover is listed in [docs/models.md](docs/models.md#determinism).
-- **Lean** — `import plekton` needs only NumPy; `torch`, `torch_geometric` and `networkx` come with the optional extras `pyg`, `networkx` and `all`.
+- **Deterministic** — a fixed `seed` reproduces the same graph or detection: generators and detectors draw from `ChaCha8Rng` (`rand_chacha`). Golden tests pin the exact edges, labels and features of SBM, DC-SBM, BA and cSBM (`crates/plekton-core/tests/determinism_golden.rs`) and the output of label propagation and SLPA (`crates/plekton-fit/tests/determinism_golden.rs`); CI runs them on Linux, macOS and Windows. What they do not cover is listed in [docs/models.md](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md#determinism).
+- **Lean** — `import plekton` needs only NumPy; `torch`, `torch_geometric`, `networkx` and `scipy` come with the optional extras `pyg`, `networkx`, `scipy` and `all`.
 - **Zero-copy** — generators hand the canonical edges, labels and features over from Rust without copying, so a generated `Graph` holds 16 bytes per edge; the PyG `edge_index` (32 more) is built only when asked for. JSON serialisation is opt-in through `plekton.to_json(graph, path=None)`.
 - **No fabricated values** — undefined or skipped metrics are `None`, never `0.0`, and JSON metadata records the reason in `metrics_skipped` (global transitivity, for instance, is skipped above 20,000 nodes).
 - **Simple graphs** — SBM, DC-SBM, cSBM and BA produce simple undirected graphs (no self-loops, no parallel edges); directed graphs come from `mixing_graph(..., directed=True)` and `plekton-entity`. `plekton.Graph` enforces it: a self-loop, a repeated edge or an undirected edge listed in both directions is refused.
@@ -190,13 +194,13 @@ Like every graph function, `plekton.fit.overlapping_communities` takes a `plekto
 
 | Path | Contents |
 |---|---|
-| `crates/plekton-core` (`plekton`) | Pure-Rust generation engine: SBM, O(N + E) DC-SBM, cSBM, BA, `mixing_graph`, JSON output |
+| `crates/plekton-core` (`plekton`) | Pure-Rust generation engine: SBM, DC-SBM, cSBM, BA, `mixing_graph`, JSON output |
 | `crates/plekton-metrics` | Structural metrics and edge similarities over plain `&[(usize, usize)]` edge lists |
 | `crates/plekton-fit` | Method-of-moments DC-SBM estimator, seeded label propagation, SLPA overlapping communities |
 | `crates/plekton-sparsify` | Approximate effective resistance (Spielman–Srivastava), metric backbone, threshold, degree-aware and sampled selection |
 | `crates/plekton-entity` | Generic CSV/JSONL → heterogeneous entity/relation graphs, temporal joins, tumbling windows, DOT and PyG export |
 | `crates/plekton-python` | PyO3 (`abi3-py311`) zero-copy NumPy bindings (`plekton._plekton`) |
-| `python/plekton` | Python package (`mixing`, `fit`, `metrics`, `sparsify`, `splits`, `distributions`, `presets`, `sweep`; optional `pyg`, `hetero`, `nx`) |
+| `python/plekton` | Python package (`mixing`, `fit`, `metrics`, `sparsify`, `splits`, `distributions`, `presets`, `sweep`; optional `pyg`, `hetero`, `nx`, `scipy`) |
 | `schemas/` | Versioned JSON Schemas (`plekton.graph/v1`, `plekton.hetero-graph/v1`) |
 | `docs/` | Model documentation and JSON contract reference |
 | `benchmarks/` | Reproducible throughput benchmark (`benchmarks/bench.py`) |
@@ -224,15 +228,15 @@ maturin develop --release
 pytest -v
 ```
 
-Optional extras (`torch`, `torch_geometric`, `networkx`) install with `pip install -e '.[all]'`; tests that need an absent extra are skipped.
+Optional extras (`torch`, `torch_geometric`, `networkx`, `scipy`) install with `pip install -e '.[all]'`; tests that need an absent extra are skipped.
 
 ## Documentation
 
-- [Generative models and scaling](docs/models.md) — definitions, complexity and references
-- [JSON Schema reference](docs/json-schema.md) — `generate_from_config` input and `plekton.graph/v1` output
-- [Benchmarks](benchmarks/README.md) — methodology and options
-- [AGENTS.md](AGENTS.md) — architecture and engineering invariants for contributors and coding agents
+- [Generative models and scaling](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md) — definitions, complexity and references
+- [JSON Schema reference](https://github.com/ilias-laoukili/plekton/blob/main/docs/json-schema.md) — `generate_from_config` input and `plekton.graph/v1` output
+- [Benchmarks](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/README.md) — methodology and options
+- [AGENTS.md](https://github.com/ilias-laoukili/plekton/blob/main/AGENTS.md) — architecture and engineering invariants for contributors and coding agents
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](https://github.com/ilias-laoukili/plekton/blob/main/LICENSE).

@@ -251,7 +251,7 @@ fn sparse_and_max_declared_labels_are_compacted_safely() -> TestResult {
     let fitted = fit(&[(0, 1)], 2, declared(&[0, 5_000]))?;
     assert_eq!(fitted.n_blocks(), 2);
     assert_eq!(fitted.block_sizes, vec![1, 1]);
-    assert!(fitted.blocks_per_node() <= 1.0);
+    assert!(fitted.blocks_per_node().is_some_and(|r| r <= 1.0));
 
     let max_part = declared(&[usize::MAX]);
     assert_eq!(max_part.n_blocks(), usize::MAX);
@@ -282,8 +282,9 @@ fn the_refusal_says_to_coarsen_rather_than_to_raise_the_ceiling() -> TestResult 
 fn one_block_per_node_reports_a_ratio_of_one() -> TestResult {
     let labels: Vec<usize> = (0..6).collect();
     let fitted = fit(&[(0, 1), (2, 3)], 6, declared(&labels))?;
+    let ratio = fitted.blocks_per_node().ok_or("expected finite ratio")?;
     assert!(
-        close(fitted.blocks_per_node(), 1.0),
+        close(ratio, 1.0),
         "a partition this fine reproduces the input graph; the ratio is what catches it"
     );
     Ok(())
@@ -293,8 +294,26 @@ fn one_block_per_node_reports_a_ratio_of_one() -> TestResult {
 fn a_coarse_partition_reports_a_small_ratio() -> TestResult {
     let (edges, labels) = two_triangles();
     let fitted = fit(&edges, 6, declared(&labels))?;
-    assert!(close(fitted.blocks_per_node(), 2.0 / 6.0));
+    let ratio = fitted.blocks_per_node().ok_or("expected finite ratio")?;
+    assert!(close(ratio, 2.0 / 6.0));
     Ok(())
+}
+
+#[test]
+fn blocks_per_node_is_none_for_zero_nodes() {
+    let empty = plekton_fit::Fit {
+        partition: Partition::Declared {
+            attribute: "empty".to_owned(),
+            labels: Vec::new(),
+        },
+        block_sizes: Vec::new(),
+        b_matrix: Vec::new(),
+        theta: Vec::new(),
+        n_nodes: 0,
+        n_edges: 0,
+        notes: Vec::new(),
+    };
+    assert_eq!(empty.blocks_per_node(), None);
 }
 
 // ── Label propagation ─────────────────────────────────────────────────────────

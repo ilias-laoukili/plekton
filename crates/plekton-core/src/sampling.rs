@@ -46,11 +46,14 @@ fn decode_upper_tri(flat_idx: u64, matrix_size: usize) -> Option<(usize, usize)>
     (col < matrix_size).then_some((row, col))
 }
 
-// Geometric skip sampling helpers
+// Geometric skip sampling helpers (Batagelj & Brandes, Phys. Rev. E 71, 036113,
+// 2005, doi:10.1103/PhysRevE.71.036113)
 //
 // For a Bernoulli(p) process over `total` positions the gap between consecutive
 // successes is Geometric(p) — number of failures before the next success.
-// This turns O(N²) trial-by-trial work into O(E) where E is the output size.
+// Intra-block skips decode `(row, col)` via binary search in `decode_upper_tri`
+// (`O(log(block_size))` per edge) while inter-block skips decode in `O(1)`,
+// turning `O(N²)` trial-by-trial work into `O(N + E log N + K²)` expected time.
 //
 // For DC-SBM we use p_max = p_base * max_θ_a * max_θ_b as the proposal and
 // accept each candidate with probability p_actual/p_max (rejection sampling).
@@ -488,11 +491,14 @@ fn partition_dyadic_buckets(nodes: &[usize], theta: &[f64]) -> Vec<(Vec<usize>, 
 /// (`p_in`/`p_out` for SBM, the `B`-matrix entry for cSBM); zero-probability and
 /// DC-ceiling-zero pairs are skipped.
 ///
-/// When `use_dc` is `false`, runs plain geometric skip sampling in `O(E)`.
+/// When `use_dc` is `false`, runs plain geometric skip sampling in
+/// `O(N + E log N + K²)` expected time (`O(log(block_size))` per intra-block
+/// edge for upper-triangle index decoding, `O(1)` per inter-block edge).
 /// When `use_dc` is `true`, partitions each block into dyadic weight buckets
 /// `[2^r, 2^(r+1))` so that every bucket-pair proposal has exact acceptance
 /// probability `> 1/4`, yielding exact `Bernoulli(min(1, p_base · θ_u · θ_v))`
-/// sampling in `O(N + E)` expected time (instead of `O(N²)` under heavy tails).
+/// sampling in `O(N + E log N + K² log² N)` expected time (instead of `O(N²)`
+/// under heavy tails).
 ///
 /// Iterates in a fixed deterministic order so RNG consumption — and the emitted
 /// edge order — is reproducible across platforms.

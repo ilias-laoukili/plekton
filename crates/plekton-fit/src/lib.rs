@@ -164,13 +164,14 @@ impl Fit {
     ///
     /// A partition with one block per node reproduces the input graph exactly, so
     /// a generator driven by it is a copy machine. This ratio is what a passport
-    /// checks against a pre-registered bound.
+    /// checks against a pre-registered bound. Returns `None` when `n_nodes == 0`
+    /// rather than fabricating `0.0`.
     #[must_use]
-    pub fn blocks_per_node(&self) -> f64 {
+    pub fn blocks_per_node(&self) -> Option<f64> {
         if self.n_nodes == 0 {
-            return 0.0;
+            return None;
         }
-        count_to_f64(self.n_blocks()) / count_to_f64(self.n_nodes)
+        Some(count_to_f64(self.n_blocks()) / count_to_f64(self.n_nodes))
     }
 }
 

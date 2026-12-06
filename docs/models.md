@@ -52,8 +52,8 @@ ChaCha8 replaced `SmallRng`, which rand does not promise to be reproducible acro
 
 | Capability | `plekton` | `NetworkX` | `python-igraph` | `graph-tool` | `NetworKit` | `rustworkx` |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Sparse SBM in $O(E)$ | ✓ | ✗ ($O(N^2)$) | ✓ | ✓ | partial (planted partition only) | ✗ ($O(N^2)$) |
-| Exact $O(N+E)$ DC-SBM | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ |
+| Sparse SBM via geometric skips [9] | ✓ ($O(N + E \log N)$) | ✗ ($O(N^2)$) | ✓ ($O(N + E + K^2)$) | ✓ ($O(N + E + K^2)$) | partial (planted partition only) | ✗ ($O(N^2)$) |
+| Exact degree-corrected SBM | ✓ ($O(N + E \log N + K^2 \log^2 N)$) | ✗ | ✗ | ✓ | ✗ | ✗ |
 | cSBM (correlated features + PyG tensors) | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Multi-attribute IPF `mixing_graph` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Approximate effective resistance | ✓ | ✗ (exact only) | ✗ | ✗ | ✓ (`SpanningEdgeCentrality`) | ✗ |
@@ -80,3 +80,5 @@ See [benchmarks/README.md](../benchmarks/README.md) and [`benchmarks/bench.py`](
 [7] T. Simas, R. B. Correia, and L. M. Rocha. “The distance backbone of complex networks.” *Journal of Complex Networks*, 9(6), cnab021, 2021. [DOI](https://doi.org/10.1093/comnet/cnab021).
 
 [8] J. Xie, B. K. Szymanski, and X. Liu. “SLPA: Uncovering Overlapping Communities in Social Networks via a Speaker-Listener Interaction Dynamic Process.” *Proceedings of the 11th IEEE International Conference on Data Mining Workshops (ICDMW)*, 344–349, 2011. [DOI](https://doi.org/10.1109/ICDMW.2011.154).
+
+[9] V. Batagelj and U. Brandes. “Efficient generation of large random networks.” *Physical Review E*, 71(3), 036113, 2005. [DOI](https://doi.org/10.1103/PhysRevE.71.036113).

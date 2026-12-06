@@ -9,6 +9,7 @@ description = "Domain-agnostic records → entity/relation heterogeneous graph b
 license.workspace = true
 keywords    = ["graph", "heterogeneous-graph", "entity-graph", "etl", "gnn"]
 categories  = ["algorithms", "data-structures"]
+readme      = "README.md"
 
 [lib]
 crate-type = ["rlib"]

@@ -40,6 +40,18 @@ jobs:
       - name: Doctests
         run: cargo test --doc --workspace --exclude plekton-python
 
+  rust-msrv:
+    name: Rust MSRV 1.89 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV compatibility
+        run: cargo check --workspace --exclude plekton-python
+      - name: Run library unit tests on MSRV
+        run: cargo test --workspace --exclude plekton-python --lib
+
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -2,7 +2,7 @@
 
 Blockmodel estimation (inverse of DC-SBM generation) and community detection from plain `&[(usize, usize)]` edge lists. Depends only on `rand`.
 
-- `fit(&edges, n_nodes, partition)` — method-of-moments estimation of block sizes, $K \times K$ mixing matrix `b_matrix`, and per-node degree correction `theta` (unit mean per block, in generator node order). Projects $K^2$ against `MAX_MIXING_ENTRIES` before allocating.
+- `fit(&edges, n_nodes, partition)` — method-of-moments estimation of block sizes, K × K mixing matrix `b_matrix`, and per-node degree correction `theta` (unit mean per block, in generator node order). Projects K² against `MAX_MIXING_ENTRIES` before allocating.
 - `detect_label_propagation(&edges, n_nodes, seed, max_rounds)` — deterministic seeded asynchronous label propagation returning `Partition::Detected`.
 - `detect_overlapping(&edges, n_nodes, seed, rounds, threshold)` — deterministic SLPA overlapping community detection (Xie, Szymanski & Liu, 2011).
 

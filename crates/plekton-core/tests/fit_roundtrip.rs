@@ -257,10 +257,12 @@ fn a_detected_partition_also_completes_the_loop() -> TestResult {
         "two well-separated blocks should not collapse to one: {} found",
         fitted.n_blocks()
     );
+    let bpn = fitted
+        .blocks_per_node()
+        .ok_or("non-empty graph should have a defined blocks_per_node ratio")?;
     assert!(
-        fitted.blocks_per_node() < 0.10,
-        "a detection that returns nearly one block per node has found nothing: {:.3}",
-        fitted.blocks_per_node()
+        bpn < 0.10,
+        "a detection that returns nearly one block per node has found nothing: {bpn:.3}"
     );
     Ok(())
 }
