@@ -87,38 +87,66 @@ pub fn disparity_filter(
         });
     }
 
-    let mut strength = vec![0.0_f64; n_nodes];
+    // Track each node's degree, maximum incident weight (and the edge index
+    // achieving it), and the scaled sum of all *other* incident weights so
+    // neither `f64::MAX` sums nor `1 - w/s` near 1.0 lose precision or overflow.
     let mut degree = vec![0usize; n_nodes];
-    for (&(u, v), &w) in edges.iter().zip(weights.iter()) {
+    let mut max_w = vec![0.0_f64; n_nodes];
+    let mut max_edge = vec![usize::MAX; n_nodes];
+    for (idx, (&(u, v), &w)) in edges.iter().zip(weights.iter()).enumerate() {
         if u == v {
             continue;
         }
-        strength[u] += w;
-        strength[v] += w;
         degree[u] += 1;
         degree[v] += 1;
+        if w > max_w[u] {
+            max_w[u] = w;
+            max_edge[u] = idx;
+        }
+        if w > max_w[v] {
+            max_w[v] = w;
+            max_edge[v] = idx;
+        }
+    }
+    let mut rest_scaled = vec![0.0_f64; n_nodes];
+    for (idx, (&(u, v), &w)) in edges.iter().zip(weights.iter()).enumerate() {
+        if u == v {
+            continue;
+        }
+        if idx != max_edge[u] {
+            rest_scaled[u] += w / max_w[u];
+        }
+        if idx != max_edge[v] {
+            rest_scaled[v] += w / max_w[v];
+        }
     }
 
-    let endpoint_alpha = |node: usize, w: f64| -> f64 {
+    let endpoint_alpha = |node: usize, edge_idx: usize, w: f64| -> f64 {
         let k = degree[node];
         if k <= 1 {
             return 1.0;
         }
-        let p = (w / strength[node]).clamp(0.0, 1.0);
+        let total_scaled = 1.0 + rest_scaled[node];
+        let one_minus_p = if edge_idx == max_edge[node] {
+            (rest_scaled[node] / total_scaled).clamp(0.0, 1.0)
+        } else {
+            (1.0 - (w / max_w[node]) / total_scaled).clamp(0.0, 1.0)
+        };
         i32::try_from(k - 1).map_or_else(
-            |_| (1.0 - p).powf(count_to_f64(k - 1)),
-            |exp| (1.0 - p).powi(exp),
+            |_| one_minus_p.powf(count_to_f64(k - 1)),
+            |exp| one_minus_p.powi(exp),
         )
     };
 
     let p_values: Vec<f64> = edges
         .iter()
         .zip(weights.iter())
-        .map(|(&(u, v), &w)| {
+        .enumerate()
+        .map(|(idx, (&(u, v), &w))| {
             if u == v {
                 1.0
             } else {
-                endpoint_alpha(u, w).min(endpoint_alpha(v, w))
+                endpoint_alpha(u, idx, w).min(endpoint_alpha(v, idx, w))
             }
         })
         .collect();
@@ -223,5 +251,14 @@ mod tests {
         assert!(
             disparity_filter(2, &edges, &[-1.0], 0.05, MultipleTestingCorrection::None).is_err()
         );
+
+        // Near f64::MAX weights must not overflow strength to +inf.
+        let star = [(0, 1), (0, 2), (0, 3)];
+        let huge = [1e308, 1e308, 1e308];
+        let res = disparity_filter(4, &star, &huge, 0.5, MultipleTestingCorrection::None).unwrap();
+        let expected = (2.0_f64 / 3.0).powi(2);
+        for &p in &res.p_values {
+            assert!((p - expected).abs() < 1e-12, "got {p}, expected {expected}");
+        }
     }
 }

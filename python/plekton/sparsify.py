@@ -408,7 +408,9 @@ def disparity_filter_mask(
     otherwise ``graph.weights``; raises ``ValueError`` if neither is supplied.
 
     ``correction`` selects multiple-testing adjustment: ``"none"`` (default),
-    ``"bonferroni"``, or ``"bh"`` (Benjamini-Hochberg FDR). Set
+    ``"bonferroni"``, or ``"bh"`` (Benjamini-Hochberg FDR). Edges are kept when
+    ``adjusted_p < alpha`` (strict inequality, so degree-1 endpoints with
+    ``p == 1.0`` are excluded even at ``alpha=1.0``). Set
     ``return_pvalues=True`` to return ``(mask, p_values, adjusted_p_values)``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.disparity_filter_mask")

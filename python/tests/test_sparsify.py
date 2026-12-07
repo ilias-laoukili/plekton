@@ -343,6 +343,13 @@ def test_weighted_approx_er_diagnostics_and_warning() -> None:
             seed=5,
         )
 
+    with pytest.raises(ValueError, match="cg_tol"):
+        sparsify.approx_effective_resistance(g, cg_tol=0.0, seed=1)
+    with pytest.raises(ValueError, match="max_cg_iters"):
+        sparsify.approx_effective_resistance(g, max_cg_iters=0, seed=1)
+    with pytest.raises(ValueError, match="max_dim"):
+        sparsify.approx_effective_resistance(g, max_dim=0, seed=1)
+
 
 def test_spectral_sparsify_returns_weighted_graph_and_matches_weights_helper() -> None:
     """Spectral sparsification returns a weighted Graph preserving labels/x and unbiased weights."""

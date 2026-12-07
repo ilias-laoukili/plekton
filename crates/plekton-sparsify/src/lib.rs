@@ -163,6 +163,15 @@ pub enum SparsifyError {
     /// Spectral with-replacement sample count was zero.
     #[error("num_samples must be >= 1, got {0}")]
     InvalidSampleCount(usize),
+    /// Conjugate-gradient convergence tolerance was not finite and `> 0`.
+    #[error("cg_tol must be a finite number > 0, got {0}")]
+    InvalidCgTolerance(f64),
+    /// Maximum CG iteration count was zero.
+    #[error("max_cg_iters must be >= 1, got {0}")]
+    InvalidMaxCgIters(usize),
+    /// JL projection dimension cap `max_dim` was zero.
+    #[error("max_dim must be >= 1, got {0}")]
+    InvalidMaxDim(usize),
 }
 
 /// Verify every edge endpoint is strictly below `n_nodes`.

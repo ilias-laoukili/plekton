@@ -17,13 +17,15 @@
 //!    giving `Z = L⁺ · B · R`.
 //! 4. `R_eff(u, v) ≈ ‖Z[u] − Z[v]‖²`.
 //!
-//! The `k` linear systems are solved with a **dependency-free Jacobi-preconditioned
-//! conjugate-gradient solver** (`M⁻¹ = diag(L_w + reg·I)⁻¹`, `O(n)` memory)
-//! operating directly on the weighted Laplacian via adjacency-list matrix-vector
-//! products (`(L_w x)[i] = d_w(i)·x[i] − Σ_{j∈N(i)} w_{ij}·x[j]`), so this crate
-//! needs no sparse-linear-algebra dependency. A small weight-scaled regularisation
-//! (`+reg·I`) makes the Laplacian positive-definite so PCG converges on connected
-//! and disconnected graphs alike.
+//! The `k` linear systems are solved with a **dependency-free nullspace-projected
+//! Jacobi-preconditioned conjugate-gradient solver** (`M⁻¹ = P · D_w⁻¹ · P`,
+//! `O(n)` memory, zero ridge bias) operating directly on the weighted Laplacian
+//! via adjacency-list matrix-vector products
+//! (`(L_w x)[i] = d_w(i)·x[i] − Σ_{j∈N(i)} w_{ij}·x[j]`), where `P` projects
+//! orthogonally onto `range(L_w)` by subtracting each connected component's mean.
+//! Because no global ridge shift is added, every connected component is solved
+//! independently to its exact pseudoinverse `L_w⁺`, preserving scale equivariance
+//! across arbitrary weight dynamic ranges.
 //!
 //! ## Cost
 //!
@@ -56,12 +58,10 @@ use rayon::prelude::*;
 
 use crate::SparsifyError;
 
-/// Regularisation added to the Laplacian diagonal so CG converges even when the
-/// graph is disconnected (the Laplacian is otherwise singular on each component).
-const LAPLACIAN_REGULARISATION: f64 = 1e-6;
-
-/// Lower bound applied to returned resistances (avoids exact zeros from noise).
-const RESISTANCE_FLOOR: f64 = 1e-10;
+/// Relative lower-bound factor applied to returned resistances (`factor / max_degree`),
+/// preventing exact zeros from JL noise while preserving exact scale equivariance
+/// (by Gershgorin's theorem every true `R_eff(e) >= 1 / max_degree`).
+const RESISTANCE_FLOOR_FACTOR: f64 = 1e-12;
 
 /// Number of JL projection columns processed per streaming batch.
 ///
@@ -260,7 +260,7 @@ pub fn approx_er_scores_weighted(
 
     for (score, &(u, v)) in scores.iter_mut().zip(edges.iter()) {
         if u != v {
-            *score = score.max(RESISTANCE_FLOOR);
+            *score = score.max(lap.resistance_floor);
         }
     }
     let unconverged = unconverged_cols.into_inner();
@@ -286,8 +286,14 @@ fn validate_er_inputs(
     if config.epsilon <= 0.0 || !config.epsilon.is_finite() {
         return Err(SparsifyError::InvalidEpsilon(config.epsilon));
     }
-    if !config.cg_tol.is_finite() || config.cg_tol < 0.0 {
-        return Err(SparsifyError::InvalidTolerance(config.cg_tol));
+    if !config.cg_tol.is_finite() || config.cg_tol <= 0.0 {
+        return Err(SparsifyError::InvalidCgTolerance(config.cg_tol));
+    }
+    if config.max_cg_iters == 0 {
+        return Err(SparsifyError::InvalidMaxCgIters(0));
+    }
+    if config.max_dim == Some(0) {
+        return Err(SparsifyError::InvalidMaxDim(0));
     }
     crate::check_edge_bounds(n_nodes, edges)?;
     if let Some(w) = weights {
@@ -308,11 +314,29 @@ struct WeightedLaplacian {
     neighbours: Vec<Vec<(usize, f64)>>,
     degree: Vec<f64>,
     inv_diag: Vec<f64>,
-    reg: f64,
+    comp_members: Vec<usize>,
+    comp_offsets: Vec<usize>,
+    resistance_floor: f64,
+}
+
+impl WeightedLaplacian {
+    /// Orthogonally project `v` onto `range(L_w)` by subtracting each non-trivial
+    /// connected component's mean.
+    fn project_range(&self, v: &mut [f64]) {
+        for win in self.comp_offsets.windows(2) {
+            let members = &self.comp_members[win[0]..win[1]];
+            let sum: f64 = members.iter().map(|&u| v[u]).sum();
+            let mean = sum / count_to_f64(members.len());
+            for &u in members {
+                v[u] -= mean;
+            }
+        }
+    }
 }
 
 /// Build weighted adjacency, weighted degree vector, Jacobi inverse diagonal,
-/// and scale-equivariant Laplacian regularisation (ignoring self-loops).
+/// CSR connected components for nullspace projection, and scale-equivariant
+/// resistance floor (ignoring self-loops).
 fn build_weighted_laplacian(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -320,8 +344,6 @@ fn build_weighted_laplacian(
 ) -> WeightedLaplacian {
     let mut neighbours: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
     let mut degree: Vec<f64> = vec![0.0; n_nodes];
-    let mut weight_sum = 0.0_f64;
-    let mut non_loop_edges = 0usize;
     for (idx, &(u, v)) in edges.iter().enumerate() {
         if u != v {
             let w = weights.map_or(1.0, |ws| ws[idx]);
@@ -329,21 +351,49 @@ fn build_weighted_laplacian(
             neighbours[v].push((u, w));
             degree[u] += w;
             degree[v] += w;
-            weight_sum += w;
-            non_loop_edges += 1;
         }
     }
-    let reg = if weights.is_some() && non_loop_edges > 0 {
-        LAPLACIAN_REGULARISATION * (weight_sum / count_to_f64(non_loop_edges))
+    let inv_diag = degree
+        .iter()
+        .map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 })
+        .collect();
+    let max_degree = degree.iter().copied().fold(0.0_f64, f64::max);
+    let resistance_floor = if max_degree > 0.0 {
+        (RESISTANCE_FLOOR_FACTOR / max_degree).max(f64::MIN_POSITIVE)
     } else {
-        LAPLACIAN_REGULARISATION
+        f64::MIN_POSITIVE
     };
-    let inv_diag = degree.iter().map(|&d| 1.0 / (d + reg)).collect();
+
+    // Collect connected components of size >= 2 in CSR form for O(n) range projection.
+    let mut visited = vec![false; n_nodes];
+    let mut comp_members = Vec::with_capacity(n_nodes);
+    let mut comp_offsets = vec![0usize];
+    let mut stack = Vec::new();
+    for start in 0..n_nodes {
+        if visited[start] || neighbours[start].is_empty() {
+            continue;
+        }
+        visited[start] = true;
+        stack.push(start);
+        while let Some(u) = stack.pop() {
+            comp_members.push(u);
+            for &(v, _) in &neighbours[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        comp_offsets.push(comp_members.len());
+    }
+
     WeightedLaplacian {
         neighbours,
         degree,
         inv_diag,
-        reg,
+        comp_members,
+        comp_offsets,
+        resistance_floor,
     }
 }
 
@@ -459,8 +509,9 @@ impl CgScratch {
     }
 }
 
-/// Solve `(L_w + reg·I) x = b` by Jacobi-preconditioned conjugate gradient,
-/// writing `x` back into `b`.
+/// Solve `L_w x = b` (`b ∈ range(L_w)`) for the pseudoinverse solution
+/// `x = L_w^+ b` by nullspace-projected Jacobi-preconditioned conjugate
+/// gradient, writing `x` back into `b`.
 ///
 /// Returns `(iterations_used, converged)` where convergence is checked against
 /// the relative L2 residual `‖r‖₂ ≤ tol · ‖b‖₂`.
@@ -479,13 +530,14 @@ fn pcg_jacobi_into(
     let matvec = |x: &[f64], out: &mut [f64]| {
         for i in 0..n {
             let neighbour_sum: f64 = lap.neighbours[i].iter().map(|&(j, w)| w * x[j]).sum();
-            out[i] = (lap.degree[i] + lap.reg) * x[i] - neighbour_sum;
+            out[i] = lap.degree[i] * x[i] - neighbour_sum;
         }
     };
     let dot = |a: &[f64], c: &[f64]| -> f64 { a.iter().zip(c).map(|(x, y)| x * y).sum() };
 
     scratch.x.fill(0.0);
     scratch.residual.copy_from_slice(b);
+    lap.project_range(&mut scratch.residual);
     let b_norm = dot(&scratch.residual, &scratch.residual).sqrt();
     if b_norm == 0.0 {
         b.copy_from_slice(&scratch.x);
@@ -500,6 +552,7 @@ fn pcg_jacobi_into(
     for i in 0..n {
         scratch.precond[i] = lap.inv_diag[i] * scratch.residual[i];
     }
+    lap.project_range(&mut scratch.precond);
     scratch.direction.copy_from_slice(&scratch.precond);
     let mut rz_old = dot(&scratch.residual, &scratch.precond);
 
@@ -509,7 +562,7 @@ fn pcg_jacobi_into(
         iters = step;
         matvec(&scratch.direction, &mut scratch.ap);
         let denom = dot(&scratch.direction, &scratch.ap);
-        if denom.abs() < f64::MIN_POSITIVE {
+        if denom <= 0.0 || !denom.is_finite() {
             converged = dot(&scratch.residual, &scratch.residual).sqrt() <= target;
             break;
         }
@@ -524,12 +577,13 @@ fn pcg_jacobi_into(
             converged = true;
             break;
         }
-        let mut rz_new = 0.0_f64;
+        lap.project_range(&mut scratch.residual);
         for i in 0..n {
             scratch.precond[i] = lap.inv_diag[i] * scratch.residual[i];
-            rz_new += scratch.residual[i] * scratch.precond[i];
         }
-        if rz_old.abs() < f64::MIN_POSITIVE {
+        lap.project_range(&mut scratch.precond);
+        let rz_new = dot(&scratch.residual, &scratch.precond);
+        if rz_old <= 0.0 || !rz_old.is_finite() {
             break;
         }
         let beta = rz_new / rz_old;
@@ -539,6 +593,7 @@ fn pcg_jacobi_into(
         rz_old = rz_new;
     }
 
+    lap.project_range(&mut scratch.x);
     b.copy_from_slice(&scratch.x);
     (iters, converged)
 }
@@ -655,37 +710,38 @@ mod tests {
     #[test]
     fn scores_are_unchanged_by_the_sampling_stream() {
         // Re-frozen deliberately in v0.2.0 when `approx_er_scores_weighted`
-        // switched from unpreconditioned CG to Jacobi-preconditioned CG with
-        // relative residual tolerance `‖r‖₂ ≤ cg_tol · ‖b‖₂` (differences from
-        // the previous golden are ~1e-8 from the different PCG stopping path).
-        // The projection still reads stream 0 exclusively, keeping stream 1
-        // free for Strategy::Sampled and sparsify_spectral.
+        // switched from ridge-regularised unpreconditioned CG (`L + 1e-6·I`)
+        // to exact nullspace-projected Jacobi-preconditioned CG (`P D_w⁻¹ P`
+        // on `range(L_w)`, zero ridge bias) with relative tolerance
+        // `‖r‖₂ ≤ cg_tol · ‖b‖₂`. The projection still reads stream 0
+        // exclusively, keeping stream 1 free for Strategy::Sampled and
+        // sparsify_spectral.
         let edges = [(0, 1), (0, 2), (1, 2), (2, 3), (3, 4), (3, 5), (4, 5)];
         let cases: [(u64, usize, [u64; 7]); 2] = [
             (
                 1,
                 8,
                 [
-                    0x3ff1_7013_5b46_28d6,
-                    0x3fec_b533_3200_92bc,
-                    0x3ff1_708d_16cc_33f2,
-                    0x4000_dccf_4a89_a0fa,
-                    0x3fd5_9164_4e95_1416,
-                    0x3fed_f6f5_c596_a2bb,
-                    0x3fe2_ab92_ff46_860a,
+                    0x3ff1_7014_1e50_01f0,
+                    0x3fec_b535_62e2_a488,
+                    0x3ff1_708e_5ee3_cab7,
+                    0x4000_dcd2_8a61_68a4,
+                    0x3fd5_9167_9149_420c,
+                    0x3fed_f6f7_871e_a360,
+                    0x3fe2_ab93_d019_294e,
                 ],
             ),
             (
                 7,
                 4,
                 [
-                    0x3fdc_5b90_91aa_ea7f,
-                    0x3fdb_4e90_d35f_70a3,
-                    0x3fd8_a082_b4ed_8042,
-                    0x3fe7_0e2b_6c82_6efd,
-                    0x3fca_a194_9dd1_4db8,
-                    0x3fd0_f0bf_3f6c_5693,
-                    0x3fdb_058d_f924_2534,
+                    0x3fdc_5b91_ced7_c907,
+                    0x3fdb_4e92_86cf_c805,
+                    0x3fd8_a085_294b_4d63,
+                    0x3fe7_0e30_a16f_3272,
+                    0x3fca_a196_7d73_c07e,
+                    0x3fd0_f0c1_6aab_2914,
+                    0x3fdb_058f_275f_b17c,
                 ],
             ),
         ];
@@ -783,6 +839,80 @@ mod tests {
         assert!(out.diagnostics.unconverged_cols > 0);
         assert_eq!(out.diagnostics.max_iters_reached, 2);
         assert_eq!(out.diagnostics.projection_dim, 8);
+    }
+
+    #[test]
+    fn high_dynamic_range_disconnected_extreme_scale_and_zero_params() {
+        // 8-decade weight span across two disconnected triangles must not leak
+        // ridge bias across components (exact ER on comp 2 = 2/(3 * 1e-4) = 6666.67).
+        let disc = [(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5)];
+        let weights = [1e4, 1e4, 1e4, 1e-4, 1e-4, 1e-4];
+        let cfg = ApproxErConfig {
+            epsilon: 0.1,
+            seed: 42,
+            max_dim: Some(512),
+            ..ApproxErConfig::default()
+        };
+        let out = approx_er_scores_weighted(6, &disc, Some(&weights), &cfg).unwrap();
+        assert!(out.diagnostics.converged);
+        let exact_comp2 = 2.0 / (3.0 * 1e-4);
+        for &s in &out.scores[3..] {
+            assert!(
+                ((s - exact_comp2) / exact_comp2).abs() < 0.15,
+                "comp 2 ER got {s}, expected ~{exact_comp2}"
+            );
+        }
+
+        // Uniform 1e12 weights: exact scale equivariance (not clamped to 1e-10).
+        let tri = [(0, 1), (1, 2), (0, 2)];
+        let big_w = [1e12, 1e12, 1e12];
+        let out_unit = approx_er_scores_weighted(3, &tri, None, &cfg).unwrap();
+        let out_big = approx_er_scores_weighted(3, &tri, Some(&big_w), &cfg).unwrap();
+        for (&s_unit, &s_big) in out_unit.scores.iter().zip(out_big.scores.iter()) {
+            let scaled = s_big * 1e12;
+            assert!(
+                ((scaled - s_unit) / s_unit).abs() < 1e-10,
+                "scale equivariance broken: unit={s_unit}, big*1e12={scaled}"
+            );
+        }
+
+        // Zero solver/cap parameters are refused.
+        assert!(matches!(
+            approx_er_scores_weighted(
+                3,
+                &tri,
+                None,
+                &ApproxErConfig {
+                    cg_tol: 0.0,
+                    ..ApproxErConfig::default()
+                }
+            ),
+            Err(SparsifyError::InvalidCgTolerance(_))
+        ));
+        assert!(matches!(
+            approx_er_scores_weighted(
+                3,
+                &tri,
+                None,
+                &ApproxErConfig {
+                    max_cg_iters: 0,
+                    ..ApproxErConfig::default()
+                }
+            ),
+            Err(SparsifyError::InvalidMaxCgIters(0))
+        ));
+        assert!(matches!(
+            approx_er_scores_weighted(
+                3,
+                &tri,
+                None,
+                &ApproxErConfig {
+                    max_dim: Some(0),
+                    ..ApproxErConfig::default()
+                }
+            ),
+            Err(SparsifyError::InvalidMaxDim(0))
+        ));
     }
 
     #[test]
