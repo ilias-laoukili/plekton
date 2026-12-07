@@ -15,6 +15,7 @@
     <a href="https://pypi.org/project/plekton/"><img src="https://img.shields.io/pypi/v/plekton" alt="PyPI"></a>
     <a href="https://crates.io/crates/plekton"><img src="https://img.shields.io/crates/v/plekton" alt="crates.io"></a>
     <a href="https://github.com/ilias-laoukili/plekton/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+    <a href="https://ilias-laoukili.github.io/plekton/"><img src="https://img.shields.io/badge/docs-latest-blue.svg" alt="Documentation"></a>
   </p>
 </div>
 
@@ -105,6 +106,7 @@ More recipes (cSBM + PyG, fit → regenerate → sparsify, SLPA + leakage-free s
 
 ## Documentation & Development
 
+- [Documentation](https://ilias-laoukili.github.io/plekton/) — guides and the Python API reference
 - [Examples](https://github.com/ilias-laoukili/plekton/blob/main/docs/examples.md) — ready-to-run Python recipes
 - [Generative models and scaling](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md) — definitions, complexities, determinism, and references
 - [JSON Schema reference](https://github.com/ilias-laoukili/plekton/blob/main/docs/json-schema.md) — `generate_from_config` input and `plekton.graph/v1` output
