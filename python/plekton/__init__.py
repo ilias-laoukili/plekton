@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from plekton import fit, metrics, null, sparsify, splits
+from plekton import fit, metrics, null, sparsify, splits, temporal
 from plekton._generators import generate_ba, generate_csbm, generate_sbm, generate_sbm_from_fit
 from plekton._graph import Graph, require_undirected_plain, thaw_metadata
 from plekton._npz import write_npz
@@ -208,5 +208,6 @@ __all__ = [
     "save_npz",
     "sparsify",
     "splits",
+    "temporal",
     "to_json",
 ]

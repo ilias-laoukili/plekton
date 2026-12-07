@@ -608,3 +608,119 @@ fn configuration_model_and_rewire_golden() -> Result<(), Box<dyn std::error::Err
     assert_eq!(rw, REWIRE_EDGES, "rewire_degree_preserving drifted");
     Ok(())
 }
+
+// ── Temporal generators (coupled signals, events, snapshots) ─────────────────
+
+const COUPLED_SIGNALS_PREFIX: &[f64] = &[
+    0.477_981_238_351_021_74,
+    1.334_070_610_231_807_8,
+    0.209_851_475_734_337_8,
+    1.113_159_691_586_575_6,
+    0.337_122_597_044_726_25,
+    0.914_826_125_624_781_2,
+];
+
+const TEMPORAL_EVENTS_PREFIX_EDGES: &[(usize, usize)] =
+    &[(0, 2), (1, 2), (2, 5), (2, 3), (0, 1), (1, 2)];
+
+const TEMPORAL_EVENTS_PREFIX_TIMES: &[f64] = &[
+    0.197_901_065_432_811_94,
+    0.327_804_222_833_435_8,
+    0.414_126_763_755_942_76,
+    0.445_011_017_765_62,
+    0.498_693_021_319_957_85,
+    0.884_358_516_397_312_1,
+];
+
+const TEMPORAL_SNAPSHOT_EDGES: &[(usize, usize)] = &[
+    (0, 1),
+    (0, 2),
+    (0, 5),
+    (1, 2),
+    (3, 4),
+    (3, 5),
+    (0, 1),
+    (0, 2),
+    (0, 4),
+    (0, 5),
+    (1, 2),
+    (2, 4),
+    (3, 4),
+    (3, 5),
+    (0, 1),
+    (0, 2),
+    (0, 4),
+    (0, 5),
+    (1, 2),
+    (2, 4),
+    (3, 4),
+    (3, 5),
+];
+
+const TEMPORAL_SNAPSHOT_OFFSETS: &[usize] = &[0, 6, 14, 22];
+const TEMPORAL_SNAPSHOT_LABELS: &[usize] = &[0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1];
+
+#[test]
+fn temporal_generators_golden() -> Result<(), Box<dyn std::error::Error>> {
+    use plekton::{
+        generate_coupled_signals_core, generate_temporal_events_core,
+        generate_temporal_snapshots_core,
+    };
+
+    let sig = generate_coupled_signals_core(
+        3,
+        &[(0, 1), (1, 2), (0, 2)],
+        None,
+        false,
+        3,
+        2,
+        0.2,
+        0.8,
+        0.1,
+        Some(42),
+    )?;
+    for (i, (&got, &want)) in sig
+        .signals_flat
+        .iter()
+        .zip(COUPLED_SIGNALS_PREFIX.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 1e-12,
+            "coupled_signals[{i}] drifted: got {got}, want {want}"
+        );
+    }
+
+    let ev = generate_temporal_events_core(6, 2, 2.0, 1.0, 0.8, 0.2, false, Some(7))?;
+    assert_eq!(
+        &ev.edges[..TEMPORAL_EVENTS_PREFIX_EDGES.len()],
+        TEMPORAL_EVENTS_PREFIX_EDGES,
+        "temporal_events edges drifted"
+    );
+    for (i, (&got, &want)) in ev
+        .timestamps
+        .iter()
+        .zip(TEMPORAL_EVENTS_PREFIX_TIMES.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 1e-12,
+            "temporal_events timestamps[{i}] drifted: got {got}, want {want}"
+        );
+    }
+
+    let sn = generate_temporal_snapshots_core(6, 2, 3, 0.6, 0.1, 0.7, 0.1, Some(11))?;
+    assert_eq!(
+        sn.edges, TEMPORAL_SNAPSHOT_EDGES,
+        "temporal_snapshots edges drifted"
+    );
+    assert_eq!(
+        sn.offsets, TEMPORAL_SNAPSHOT_OFFSETS,
+        "temporal_snapshots offsets drifted"
+    );
+    assert_eq!(
+        sn.labels_per_step, TEMPORAL_SNAPSHOT_LABELS,
+        "temporal_snapshots labels drifted"
+    );
+    Ok(())
+}

@@ -35,6 +35,7 @@ mod null_models;
 mod output;
 mod sampling;
 mod sbm;
+mod temporal;
 mod types;
 
 pub use ba::generate_ba_core;
@@ -58,6 +59,10 @@ pub use output::{
 };
 pub use sampling::DegreeCorrection;
 pub use sbm::{generate_sbm_core, generate_sbm_from_fit, BlockAssignment, BlockConnection, SbmFit};
+pub use temporal::{
+    generate_coupled_signals_core, generate_temporal_events_core, generate_temporal_snapshots_core,
+    CoupledSignalsResult, TemporalEventsResult, TemporalSnapshotsResult, MAX_TEMPORAL_EVENTS,
+};
 pub use types::{
     CsbmCoreResult, EdgeJson, GraphOutput, Metadata, NodeJson, SbmCoreResult, GRAPH_SCHEMA_ID,
     GRAPH_SCHEMA_V2_ID, PLEKTON_VERSION,

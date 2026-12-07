@@ -382,3 +382,47 @@ class null:  # noqa: N801 - mirrors PyO3 submodule name
         seed: int,
     ) -> dict[str, Any]:
         """Summarise observed value against externally evaluated Monte Carlo null samples."""
+
+class temporal:  # noqa: N801 - mirrors PyO3 submodule name
+    """Deterministic temporal graph generators."""
+
+    @staticmethod
+    def generate_coupled_signals(
+        n_nodes: int,
+        edges: NDArray[np.int64],
+        weights: NDArray[np.float64] | None,
+        directed: bool,
+        n_steps: int,
+        dim: int,
+        coupling: float,
+        persistence: float,
+        noise_std: float,
+        seed: int,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Generate coupled autoregressive node signals ``(N, T, d)`` and ``times (T,)``."""
+
+    @staticmethod
+    def generate_temporal_events(
+        n_nodes: int,
+        n_communities: int,
+        duration: float,
+        rate: float,
+        homophily: float,
+        burstiness: float,
+        directed: bool,
+        seed: int,
+    ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float64], NDArray[np.int64]]:
+        """Generate continuous-time events ``(event_ids, edges, timestamps, node_labels)``."""
+
+    @staticmethod
+    def generate_temporal_snapshots(
+        n_nodes: int,
+        n_communities: int,
+        n_steps: int,
+        p_in: float,
+        p_out: float,
+        p_stay: float,
+        label_switch_prob: float,
+        seed: int,
+    ) -> tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
+        """Generate dynamic SBM snapshots ``(times, edges, offsets, labels_per_step)``."""

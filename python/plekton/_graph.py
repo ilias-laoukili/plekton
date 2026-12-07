@@ -55,6 +55,13 @@ def _freeze(value: object) -> object:
     return value
 
 
+def freeze_metadata(mapping: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Return a recursively read-only mapping for metadata or attribute dicts."""
+    frozen = _freeze(mapping or {})
+    assert isinstance(frozen, Mapping)  # noqa: S101 - _freeze(Mapping) returns MappingProxyType
+    return frozen
+
+
 def _thaw(value: object) -> object:
     """Plain, picklable copy of a frozen metadata value."""
     if isinstance(value, Mapping):

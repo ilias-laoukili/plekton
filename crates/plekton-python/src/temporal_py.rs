@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ilias Laoukili
+//! `plekton.temporal` bindings — deterministic temporal graph generators.
+
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "PyO3 hands #[pyfunction] owned PyReadonly array guards by value"
+)]
+
+use ndarray::{Array1, Array2, Array3};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
+use plekton::{
+    generate_coupled_signals_core, generate_temporal_events_core, generate_temporal_snapshots_core,
+    SynthGraphError,
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
+
+use crate::edges_py::{pairs_to_array2, read_edges, try_to_i64};
+
+fn map_err(e: SynthGraphError) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+fn edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, SynthGraphError> {
+    let pairs = edges
+        .into_iter()
+        .map(|(u, v)| Ok([try_to_i64(u, "edge source")?, try_to_i64(v, "edge target")?]))
+        .collect::<Result<Vec<[i64; 2]>, String>>()
+        .map_err(SynthGraphError::GenerationFailed)?;
+    pairs_to_array2(pairs).map_err(SynthGraphError::GenerationFailed)
+}
+
+type SignalsPyOut<'py> = (Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<f64>>);
+
+#[pyfunction]
+#[pyo3(signature = (
+    n_nodes, edges, weights, directed, n_steps, dim,
+    coupling, persistence, noise_std, seed
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat PyO3 binding for coupled signal generation"
+)]
+fn generate_coupled_signals<'py>(
+    py: Python<'py>,
+    n_nodes: usize,
+    edges: PyReadonlyArray2<'py, i64>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    directed: bool,
+    n_steps: usize,
+    dim: usize,
+    coupling: f64,
+    persistence: f64,
+    noise_std: f64,
+    seed: u64,
+) -> PyResult<SignalsPyOut<'py>> {
+    let edge_pairs = read_edges(&edges, n_nodes)?;
+    let weight_vec = match weights {
+        Some(ref w) => Some(
+            w.as_slice()
+                .map_err(|_| PyValueError::new_err("weights must be C-contiguous"))?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let (signals, times) = py
+        .allow_threads(|| {
+            let res = generate_coupled_signals_core(
+                n_nodes,
+                &edge_pairs,
+                weight_vec.as_deref(),
+                directed,
+                n_steps,
+                dim,
+                coupling,
+                persistence,
+                noise_std,
+                Some(seed),
+            )?;
+            let sig = Array3::from_shape_vec((res.n_nodes, res.n_steps, res.dim), res.signals_flat)
+                .map_err(|e| SynthGraphError::GenerationFailed(format!("signals shape: {e}")))?;
+            Ok::<_, SynthGraphError>((sig, Array1::from(res.times)))
+        })
+        .map_err(map_err)?;
+    Ok((signals.into_pyarray(py), times.into_pyarray(py)))
+}
+
+type EventsPyOut<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray2<i64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<i64>>,
+);
+
+#[pyfunction]
+#[pyo3(signature = (n_nodes, n_communities, duration, rate, homophily, burstiness, directed, seed))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat PyO3 binding for temporal event stream generation"
+)]
+fn generate_temporal_events(
+    py: Python<'_>,
+    n_nodes: usize,
+    n_communities: usize,
+    duration: f64,
+    rate: f64,
+    homophily: f64,
+    burstiness: f64,
+    directed: bool,
+    seed: u64,
+) -> PyResult<EventsPyOut<'_>> {
+    let (eids, edges, timestamps, labels) = py
+        .allow_threads(|| {
+            let res = generate_temporal_events_core(
+                n_nodes,
+                n_communities,
+                duration,
+                rate,
+                homophily,
+                burstiness,
+                directed,
+                Some(seed),
+            )?;
+            let edge_arr = edges_to_array2(res.edges)?;
+            let lbl_vec = res
+                .node_labels
+                .into_iter()
+                .map(|c| try_to_i64(c, "node label"))
+                .collect::<Result<Vec<i64>, String>>()
+                .map_err(SynthGraphError::GenerationFailed)?;
+            Ok::<_, SynthGraphError>((
+                Array1::from(res.event_ids),
+                edge_arr,
+                Array1::from(res.timestamps),
+                Array1::from(lbl_vec),
+            ))
+        })
+        .map_err(map_err)?;
+    Ok((
+        eids.into_pyarray(py),
+        edges.into_pyarray(py),
+        timestamps.into_pyarray(py),
+        labels.into_pyarray(py),
+    ))
+}
+
+type SnapshotsPyOut<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray2<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray2<i64>>,
+);
+
+#[pyfunction]
+#[pyo3(signature = (n_nodes, n_communities, n_steps, p_in, p_out, p_stay, label_switch_prob, seed))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat PyO3 binding for dynamic SBM snapshot generation"
+)]
+fn generate_temporal_snapshots(
+    py: Python<'_>,
+    n_nodes: usize,
+    n_communities: usize,
+    n_steps: usize,
+    p_in: f64,
+    p_out: f64,
+    p_stay: f64,
+    label_switch_prob: f64,
+    seed: u64,
+) -> PyResult<SnapshotsPyOut<'_>> {
+    let (times, edges, offsets, labels) = py
+        .allow_threads(|| {
+            let res = generate_temporal_snapshots_core(
+                n_nodes,
+                n_communities,
+                n_steps,
+                p_in,
+                p_out,
+                p_stay,
+                label_switch_prob,
+                Some(seed),
+            )?;
+            let edge_arr = edges_to_array2(res.edges)?;
+            let off_vec = res
+                .offsets
+                .into_iter()
+                .map(|o| try_to_i64(o, "snapshot offset"))
+                .collect::<Result<Vec<i64>, String>>()
+                .map_err(SynthGraphError::GenerationFailed)?;
+            let lbl_vec = res
+                .labels_per_step
+                .into_iter()
+                .map(|c| try_to_i64(c, "node label"))
+                .collect::<Result<Vec<i64>, String>>()
+                .map_err(SynthGraphError::GenerationFailed)?;
+            let lbl_arr = Array2::from_shape_vec((n_steps, res.n_nodes), lbl_vec)
+                .map_err(|e| SynthGraphError::GenerationFailed(format!("labels shape: {e}")))?;
+            Ok::<_, SynthGraphError>((
+                Array1::from(res.times),
+                edge_arr,
+                Array1::from(off_vec),
+                lbl_arr,
+            ))
+        })
+        .map_err(map_err)?;
+    Ok((
+        times.into_pyarray(py),
+        edges.into_pyarray(py),
+        offsets.into_pyarray(py),
+        labels.into_pyarray(py),
+    ))
+}
+
+pub fn register<'py>(
+    py: Python<'py>,
+    parent: &Bound<'py, PyModule>,
+) -> PyResult<Bound<'py, PyModule>> {
+    let m = PyModule::new(py, "temporal")?;
+    m.add_function(wrap_pyfunction!(generate_coupled_signals, &m)?)?;
+    m.add_function(wrap_pyfunction!(generate_temporal_events, &m)?)?;
+    m.add_function(wrap_pyfunction!(generate_temporal_snapshots, &m)?)?;
+    parent.add_submodule(&m)?;
+    Ok(m)
+}
