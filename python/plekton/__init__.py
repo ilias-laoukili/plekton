@@ -34,6 +34,7 @@ Optional extras::
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -87,8 +88,14 @@ def to_json(
     return str(_graph_to_json(graph.edges.T, graph.n_nodes, graph.labels, x, out_path))
 
 
+try:
+    __version__: str = version("plekton")
+except PackageNotFoundError:  # pragma: no cover - editable source tree without dist-info
+    __version__ = "0.0.0+unknown"
+
 __all__ = [
     "Graph",
+    "__version__",
     "fit",
     "generate_ba",
     "generate_csbm",

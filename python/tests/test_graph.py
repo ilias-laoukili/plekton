@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import pickle
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -534,3 +535,10 @@ def test_from_json_validates_schema_feature_overflow_and_community_range(tmp_pat
     missing_dir_file = tmp_path / "does-not-exist" / "graph.json"
     with pytest.raises(OSError, match=r"I/O|No such file|not found|cannot find"):
         plekton.to_json(Graph(np.array([[0, 1]], dtype=np.int64), n_nodes=2), path=missing_dir_file)
+
+
+def test_package_exposes_version() -> None:
+    """Top-level plekton.__version__ matches the installed distribution metadata."""
+    assert isinstance(plekton.__version__, str)
+    assert plekton.__version__ == version("plekton")
+    assert "__version__" in plekton.__all__
