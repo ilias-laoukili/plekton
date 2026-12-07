@@ -18,7 +18,7 @@ markdown_extensions:
   - pymdownx.highlight
   - pymdownx.superfences
 
-# Build tooling, not a page: a MkDocs hook (LaTeX to MathML).
+# Build tooling, not a page: a MkDocs hook (LaTeX to MathML) and the Griffe extension below.
 hooks:
   - docs/hooks.py
 exclude_docs: /hooks.py
@@ -30,6 +30,8 @@ plugins:
         python:
           paths: [python]
           options:
+            extensions:
+              - docs/hooks.py:RestToMarkdown
             docstring_style: numpy
             members_order: source
             filters: ["!^_"]
