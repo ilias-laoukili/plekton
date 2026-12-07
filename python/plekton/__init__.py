@@ -26,6 +26,7 @@ Optional extras::
     from plekton.pyg import to_pyg              # pip install plekton[pyg]
     from plekton.hetero import to_hetero_data   # pip install plekton[pyg]
     from plekton.nx import to_networkx          # pip install plekton[networkx]
+    from plekton.scipy import to_scipy_sparse   # pip install plekton[scipy]
     from plekton.presets import get_preset, list_presets
     from plekton.sweep import sweep
     from plekton.distributions import fit_from_dataset, generate_realistic
