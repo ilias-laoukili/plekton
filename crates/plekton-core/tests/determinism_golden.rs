@@ -487,3 +487,85 @@ fn csbm_p_triangle_and_ensure_connected_golden() -> Result<(), Box<dyn std::erro
     assert_eq!(count, n, "ensure_connected must yield one component");
     Ok(())
 }
+
+// ── mixing_graph (2 orthogonal attributes, IPF + O(1) FreePools) ──────────────
+// generate_mixing_graph(n=12, sex=[f,m]*6, age=[y,y,o,o]*3, mean_degree=4.0,
+//                       within={sex: 0.2, age: 0.8}, seed=42)
+
+const MIXING_EDGES: &[(usize, usize)] = &[
+    (0, 5),
+    (0, 8),
+    (0, 9),
+    (0, 10),
+    (1, 4),
+    (1, 6),
+    (1, 8),
+    (1, 9),
+    (2, 3),
+    (2, 6),
+    (2, 7),
+    (2, 11),
+    (3, 4),
+    (3, 8),
+    (3, 10),
+    (4, 5),
+    (4, 9),
+    (5, 8),
+    (5, 9),
+    (6, 7),
+    (6, 11),
+    (7, 10),
+    (7, 11),
+    (10, 11),
+];
+
+#[test]
+fn mixing_graph_golden() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use plekton::{generate_mixing_graph, MixingRequest, MixingTarget};
+
+    let mut attributes = BTreeMap::new();
+    attributes.insert(
+        "sex".to_owned(),
+        (0..12)
+            .map(|i| if i % 2 == 0 { "f" } else { "m" }.to_owned())
+            .collect(),
+    );
+    attributes.insert(
+        "age".to_owned(),
+        (0..12)
+            .map(|i| if (i / 2) % 2 == 0 { "y" } else { "o" }.to_owned())
+            .collect(),
+    );
+    let mut mixing = BTreeMap::new();
+    mixing.insert(
+        "sex".to_owned(),
+        MixingTarget {
+            within: Some(0.2),
+            matrix: None,
+        },
+    );
+    mixing.insert(
+        "age".to_owned(),
+        MixingTarget {
+            within: Some(0.8),
+            matrix: None,
+        },
+    );
+
+    let result = generate_mixing_graph(&MixingRequest {
+        nodes: 12,
+        attributes,
+        mean_degree: Some(4.0),
+        mixing,
+        seed: Some(42),
+        ..MixingRequest::default()
+    })?;
+    assert_eq!(result.edges, MIXING_EDGES, "mixing_graph edges drifted");
+    let age_within = result.mixing["age"].within.ok_or("age within missing")?;
+    let sex_within = result.mixing["sex"].within.ok_or("sex within missing")?;
+    assert!((age_within - 20.0 / 24.0).abs() < 1e-12);
+    assert!((sex_within - 6.0 / 24.0).abs() < 1e-12);
+    Ok(())
+}
