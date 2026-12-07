@@ -1404,7 +1404,7 @@ def generate_coupled_signals(
     )
 
 
-def generate_temporal_events(
+def generate_temporal_events(  # noqa: PLR0913 - ADN + Hawkes point-process parameters
     n_nodes: int,
     n_communities: int,
     duration: float,
@@ -1412,14 +1412,27 @@ def generate_temporal_events(
     rate: float = 1.0,
     homophily: float = 0.8,
     burstiness: float = 0.0,
+    activity_exponent: float | None = None,
+    hawkes_decay: float | None = None,
     directed: bool = False,
     seed: int | None = None,
 ) -> EventGraph:
-    """Generate a continuous-time blockmodel event stream with optional bursting.
+    """Generate a continuous-time ADN + Hawkes blockmodel event stream.
 
-    Each node activates at mean rate ``rate`` over ``[0, duration)`` with
-    geometric bursting controlled by ``burstiness in [0, 1)`` and intra-block
-    preference ``homophily in [0, 1]``. Deterministic per ``seed``.
+    Combines a heterogeneous activity-driven network (Perra et al., *Sci. Rep.*
+    2012, https://doi.org/10.1038/srep00469) with an exact univariate
+    exponential-kernel Hawkes process (Hawkes, *Biometrika* 1971,
+    https://doi.org/10.1093/biomet/58.1.83) simulated via Ogata's modified
+    thinning (Ogata, *IEEE Trans. Inf. Theory* 1981,
+    https://doi.org/10.1109/TIT.1981.1056305):
+
+    - ``activity_exponent`` (``None`` or ``> 2.0``): draws per-node stationary
+      activities from ``Pareto(1, gamma - 1)`` normalised to exact mean ``rate``.
+    - ``burstiness`` (``eta in [0, 1)``): exact Hawkes branching ratio
+      ``eta = alpha / beta`` (``0.0`` reduces to homogeneous Poisson; for
+      ``eta > 0``, stationary Fano factor is ``1 / (1 - eta)^2``).
+    - ``hawkes_decay`` (``beta > 0``): exponential kernel decay rate (defaults
+      to ``10.0 * rate``).
     """
     n = _check_int_param("n_nodes", n_nodes, minimum=2)
     k = _check_int_param("n_communities", n_communities, minimum=1)
@@ -1427,6 +1440,12 @@ def generate_temporal_events(
     r_val = _check_float_param("rate", rate)
     h_val = _check_float_param("homophily", homophily)
     b_val = _check_float_param("burstiness", burstiness)
+    act_exp = (
+        None
+        if activity_exponent is None
+        else _check_float_param("activity_exponent", activity_exponent)
+    )
+    decay = None if hawkes_decay is None else _check_float_param("hawkes_decay", hawkes_decay)
     if not isinstance(directed, bool):
         msg = f"directed must be a bool, got {type(directed).__name__}"
         raise TypeError(msg)
@@ -1438,6 +1457,8 @@ def generate_temporal_events(
         r_val,
         h_val,
         b_val,
+        act_exp,
+        decay,
         directed,
         resolved,
     )
@@ -1456,6 +1477,8 @@ def generate_temporal_events(
             "rate": r_val,
             "homophily": h_val,
             "burstiness": b_val,
+            "activity_exponent": act_exp,
+            "hawkes_decay": decay,
             "seed": resolved,
         },
     )

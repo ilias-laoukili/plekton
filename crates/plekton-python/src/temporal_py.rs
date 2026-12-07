@@ -93,10 +93,13 @@ type EventsPyOut<'py> = (
 );
 
 #[pyfunction]
-#[pyo3(signature = (n_nodes, n_communities, duration, rate, homophily, burstiness, directed, seed))]
+#[pyo3(signature = (
+    n_nodes, n_communities, duration, rate, homophily, burstiness,
+    activity_exponent, hawkes_decay, directed, seed
+))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "flat PyO3 binding for temporal event stream generation"
+    reason = "flat PyO3 binding for ADN + Hawkes temporal event stream generation"
 )]
 fn generate_temporal_events(
     py: Python<'_>,
@@ -106,6 +109,8 @@ fn generate_temporal_events(
     rate: f64,
     homophily: f64,
     burstiness: f64,
+    activity_exponent: Option<f64>,
+    hawkes_decay: Option<f64>,
     directed: bool,
     seed: u64,
 ) -> PyResult<EventsPyOut<'_>> {
@@ -118,6 +123,8 @@ fn generate_temporal_events(
                 rate,
                 homophily,
                 burstiness,
+                activity_exponent,
+                hawkes_decay,
                 directed,
                 Some(seed),
             )?;

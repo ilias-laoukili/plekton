@@ -65,11 +65,20 @@ def test_event_graph_persistent_ids_conversions_and_npz_roundtrip(tmp_path: Path
         rate=1.5,
         homophily=0.85,
         burstiness=0.3,
+        activity_exponent=2.6,
+        hawkes_decay=8.0,
         seed=7,
     )
     assert eg.n_events > 0
+    assert eg.metadata["activity_exponent"] == 2.6
+    assert eg.metadata["hawkes_decay"] == 8.0
     assert np.all(np.diff(eg.timestamps) >= 0.0)
     assert np.unique(eg.event_ids).shape[0] == eg.n_events
+
+    with pytest.raises(ValueError, match="activity_exponent"):
+        temporal.generate_temporal_events(10, 2, 5.0, activity_exponent=2.0, seed=1)
+    with pytest.raises(ValueError, match="hawkes_decay"):
+        temporal.generate_temporal_events(10, 2, 5.0, hawkes_decay=0.0, seed=1)
 
     sub = eg.slice_time(2.0, 6.0)
     assert sub.n_events > 0

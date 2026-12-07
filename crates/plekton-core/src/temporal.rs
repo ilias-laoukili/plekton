@@ -6,8 +6,13 @@
 //! 1. **Coupled node signals on a static graph** ([`generate_coupled_signals_core`]):
 //!    graph-coupled autoregressive process `X(t+1) = persistence·X(t) + coupling·(D⁻¹W)X(t) + σ·ε(t)`.
 //! 2. **Continuous-time interaction events** ([`generate_temporal_events_core`]):
-//!    activity-driven blockmodel event stream with optional geometric bursting and
-//!    persistent unique `event_ids`.
+//!    activity-driven blockmodel (Perra et al., *Sci. Rep.* 2, 469, 2012,
+//!    doi:10.1038/srep00469) with optional power-law node activity heterogeneity
+//!    and exact univariate exponential-kernel Hawkes self-excitation (Hawkes,
+//!    *Biometrika* 58(1), 83–90, 1971, doi:10.1093/biomet/58.1.83) simulated via
+//!    Ogata's modified thinning algorithm (Ogata, *IEEE Trans. Inf. Theory*
+//!    27(1), 23–31, 1981, doi:10.1109/TIT.1981.1056305), with persistent unique
+//!    `event_ids`.
 //! 3. **Discrete-time dynamic snapshots** ([`generate_temporal_snapshots_core`]):
 //!    Markovian edge formation–dissolution dynamic SBM with exact stationary
 //!    density `(p_in, p_out)`, edge persistence `p_stay`, and optional community drift.
@@ -16,7 +21,7 @@ use std::collections::HashSet;
 
 use plekton_metrics::count_to_f64;
 use rand::Rng;
-use rand_distr::{Distribution, Exp, StandardNormal};
+use rand_distr::{Distribution, Exp1, Pareto, StandardNormal};
 
 use crate::{sampling::seeded_rng, SynthGraphError};
 
@@ -265,12 +270,29 @@ fn validate_coupled_inputs(
     Ok(())
 }
 
-/// Generate a continuous-time blockmodel event stream with optional geometric bursting.
+/// Generate a continuous-time blockmodel event stream via an activity-driven
+/// Hawkes point process.
 ///
-/// Each node activates according to a Poisson burst process scaled so the expected
-/// total event count stays close to `n_nodes * rate * duration` regardless of
-/// `burstiness ∈ [0, 1)`. Targets stay inside the source's community with
-/// probability `homophily`.
+/// Combines two published point-process mechanisms:
+/// - **Activity-Driven Network (ADN)** (Perra, Gonçalves, Pastor-Satorras &
+///   Vespignani, *Scientific Reports* 2, 469, 2012, `doi:10.1038/srep00469`):
+///   when `activity_exponent = Some(gamma)` (`gamma > 2`), per-node stationary
+///   activation rates `a_u` are drawn from a Pareto power law
+///   `p(a) ∝ a^(-gamma)` on `[1, ∞)` and rescaled so the population mean equals
+///   `rate` exactly. When `None`, every node shares uniform rate `a_u = rate`.
+/// - **Exact univariate exponential-kernel Hawkes process** (Hawkes,
+///   *Biometrika* 58(1), 83–90, 1971, `doi:10.1093/biomet/58.1.83`), simulated
+///   on `[0, duration)` from empty initial history via Ogata's modified thinning
+///   algorithm (Ogata, *IEEE Trans. Inf. Theory* 27(1), 23–31, 1981,
+///   `doi:10.1109/TIT.1981.1056305`) in `O(1)` per candidate step:
+///   `λ_u(t) = μ_u + Σ_{t_i < t} α · exp(-β (t - t_i))` with branching ratio
+///   `η = burstiness ∈ [0, 1)`, baseline `μ_u = a_u · (1 - η)`, excitation jump
+///   `α = η · β`, and decay rate `β = hawkes_decay.unwrap_or(10.0 * rate)`.
+///   At `burstiness == 0.0`, this reduces to an exact homogeneous Poisson
+///   process with rate `a_u`; for `η > 0`, the stationary asymptotic rate is
+///   `a_u` and the asymptotic count Fano factor is `1 / (1 - η)²`.
+///
+/// Targets stay inside the source's community with probability `homophily`.
 ///
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] on out-of-range parameters or
@@ -287,6 +309,8 @@ pub fn generate_temporal_events_core(
     rate: f64,
     homophily: f64,
     burstiness: f64,
+    activity_exponent: Option<f64>,
+    hawkes_decay: Option<f64>,
     directed: bool,
     seed: Option<u64>,
 ) -> Result<TemporalEventsResult, SynthGraphError> {
@@ -297,6 +321,8 @@ pub fn generate_temporal_events_core(
         rate,
         homophily,
         burstiness,
+        activity_exponent,
+        hawkes_decay,
     )?;
 
     let (node_labels, blocks) = balanced_blocks(n_nodes, n_communities);
@@ -312,51 +338,55 @@ pub fn generate_temporal_events_core(
     }
 
     let expected_events = count_to_f64(n_nodes) * rate * duration;
-    if expected_events > count_to_f64(MAX_TEMPORAL_EVENTS) {
+    if !expected_events.is_finite() || expected_events > count_to_f64(MAX_TEMPORAL_EVENTS) {
         return Err(SynthGraphError::InvalidParameter(format!(
             "expected event count (~{expected_events:.0}) exceeds MAX_TEMPORAL_EVENTS ({MAX_TEMPORAL_EVENTS})"
         )));
     }
 
+    let beta = hawkes_decay.unwrap_or(10.0 * rate);
+    if burstiness > 0.0 {
+        let alpha = burstiness * beta;
+        if !beta.is_finite() || beta <= 0.0 || !alpha.is_finite() {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "effective hawkes_decay ({beta}) produces non-finite excitation parameters"
+            )));
+        }
+    }
+
     let mut rng = seeded_rng(seed);
-    let burst_rate = rate * (1.0 - burstiness);
-    let inter_burst = Exp::new(burst_rate)
-        .map_err(|e| SynthGraphError::GenerationFailed(format!("invalid burst rate: {e}")))?;
-    let intra_burst = Exp::new(rate * 20.0)
-        .map_err(|e| SynthGraphError::GenerationFailed(format!("invalid intra-burst rate: {e}")))?;
+    let activities = draw_node_activities(n_nodes, rate, activity_exponent, &mut rng)?;
 
     let mut raw_events: Vec<(f64, usize, usize)> = Vec::new();
-    for (u, &comm_u) in node_labels.iter().enumerate() {
-        let mut t = inter_burst.sample(&mut rng);
-        loop {
-            if t >= duration {
-                break;
-            }
-            let v = pick_event_target(u, comm_u, n_nodes, &blocks, homophily, &mut rng);
-            let pair = if directed || u < v { (u, v) } else { (v, u) };
-            raw_events.push((t, pair.0, pair.1));
-            if raw_events.len() > MAX_TEMPORAL_EVENTS {
-                return Err(SynthGraphError::GenerationFailed(format!(
-                    "event stream exceeded MAX_TEMPORAL_EVENTS ({MAX_TEMPORAL_EVENTS})"
-                )));
-            }
-
-            let mut tb = t;
-            while burstiness > 0.0 && rng.gen::<f64>() < burstiness {
-                tb += intra_burst.sample(&mut rng);
-                if tb >= duration {
-                    break;
-                }
-                let bv = pick_event_target(u, comm_u, n_nodes, &blocks, homophily, &mut rng);
-                let bpair = if directed || u < bv { (u, bv) } else { (bv, u) };
-                raw_events.push((tb, bpair.0, bpair.1));
-                if raw_events.len() > MAX_TEMPORAL_EVENTS {
-                    return Err(SynthGraphError::GenerationFailed(format!(
-                        "event stream exceeded MAX_TEMPORAL_EVENTS ({MAX_TEMPORAL_EVENTS})"
-                    )));
-                }
-            }
-            t = tb + inter_burst.sample(&mut rng);
+    for (u, (&comm_u, &activity)) in node_labels.iter().zip(activities.iter()).enumerate() {
+        if burstiness == 0.0 {
+            sample_poisson_node_events(
+                u,
+                comm_u,
+                activity,
+                duration,
+                n_nodes,
+                &blocks,
+                homophily,
+                directed,
+                &mut rng,
+                &mut raw_events,
+            )?;
+        } else {
+            sample_hawkes_node_events(
+                u,
+                comm_u,
+                activity,
+                burstiness,
+                beta,
+                duration,
+                n_nodes,
+                &blocks,
+                homophily,
+                directed,
+                &mut rng,
+                &mut raw_events,
+            )?;
         }
     }
 
@@ -383,6 +413,153 @@ pub fn generate_temporal_events_core(
     })
 }
 
+fn draw_node_activities(
+    n_nodes: usize,
+    rate: f64,
+    activity_exponent: Option<f64>,
+    rng: &mut impl Rng,
+) -> Result<Vec<f64>, SynthGraphError> {
+    let Some(gamma) = activity_exponent else {
+        return Ok(vec![rate; n_nodes]);
+    };
+    let pareto = Pareto::new(1.0, gamma - 1.0).map_err(|e| {
+        SynthGraphError::InvalidParameter(format!("invalid activity_exponent ({gamma}): {e}"))
+    })?;
+    let mut raw = Vec::with_capacity(n_nodes);
+    let mut max_raw = 0.0_f64;
+    for _ in 0..n_nodes {
+        let x = pareto.sample(rng);
+        if !x.is_finite() || x <= 0.0 {
+            return Err(SynthGraphError::GenerationFailed(
+                "non-finite Pareto activity draw".to_owned(),
+            ));
+        }
+        if x > max_raw {
+            max_raw = x;
+        }
+        raw.push(x);
+    }
+    let scaled_sum: f64 = raw.iter().map(|&x| x / max_raw).sum();
+    if !scaled_sum.is_finite() || scaled_sum <= 0.0 {
+        return Err(SynthGraphError::GenerationFailed(
+            "activity normalization failed".to_owned(),
+        ));
+    }
+    let target_total = rate * count_to_f64(n_nodes);
+    let scale = target_total / scaled_sum;
+    if !scale.is_finite() {
+        return Err(SynthGraphError::GenerationFailed(
+            "activity normalization overflow".to_owned(),
+        ));
+    }
+    for x in &mut raw {
+        *x = (*x / max_raw) * scale;
+    }
+    Ok(raw)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal per-node Poisson event sampler"
+)]
+fn sample_poisson_node_events(
+    u: usize,
+    comm_u: usize,
+    activity: f64,
+    duration: f64,
+    n_nodes: usize,
+    blocks: &[Vec<usize>],
+    homophily: f64,
+    directed: bool,
+    rng: &mut impl Rng,
+    raw_events: &mut Vec<(f64, usize, usize)>,
+) -> Result<(), SynthGraphError> {
+    if activity <= 0.0 {
+        return Ok(());
+    }
+    let mut t = 0.0_f64;
+    loop {
+        let unit_exp: f64 = Exp1.sample(rng);
+        let dt = unit_exp / activity;
+        if !dt.is_finite() || dt < 0.0 {
+            break;
+        }
+        t += dt;
+        if t >= duration {
+            break;
+        }
+        let v = pick_event_target(u, comm_u, n_nodes, blocks, homophily, rng);
+        let pair = if directed || u < v { (u, v) } else { (v, u) };
+        raw_events.push((t, pair.0, pair.1));
+        if raw_events.len() > MAX_TEMPORAL_EVENTS {
+            return Err(SynthGraphError::GenerationFailed(format!(
+                "event stream exceeded MAX_TEMPORAL_EVENTS ({MAX_TEMPORAL_EVENTS})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal per-node Ogata-thinned Hawkes event sampler"
+)]
+fn sample_hawkes_node_events(
+    u: usize,
+    comm_u: usize,
+    activity: f64,
+    burstiness: f64,
+    beta: f64,
+    duration: f64,
+    n_nodes: usize,
+    blocks: &[Vec<usize>],
+    homophily: f64,
+    directed: bool,
+    rng: &mut impl Rng,
+    raw_events: &mut Vec<(f64, usize, usize)>,
+) -> Result<(), SynthGraphError> {
+    let mu = activity * (1.0 - burstiness);
+    let alpha = burstiness * beta;
+    let mut t = 0.0_f64;
+    let mut excitation = 0.0_f64;
+    loop {
+        let lambda_bar = mu + excitation;
+        if lambda_bar <= 0.0 || !lambda_bar.is_finite() {
+            break;
+        }
+        let unit_exp: f64 = Exp1.sample(rng);
+        let dt = unit_exp / lambda_bar;
+        if !dt.is_finite() || dt < 0.0 {
+            break;
+        }
+        let t_cand = t + dt;
+        if t_cand >= duration {
+            break;
+        }
+        let decayed = excitation * (-beta * dt).exp();
+        let lambda_cand = mu + decayed;
+        t = t_cand;
+        if rng.gen::<f64>() * lambda_bar <= lambda_cand {
+            excitation = decayed + alpha;
+            let v = pick_event_target(u, comm_u, n_nodes, blocks, homophily, rng);
+            let pair = if directed || u < v { (u, v) } else { (v, u) };
+            raw_events.push((t, pair.0, pair.1));
+            if raw_events.len() > MAX_TEMPORAL_EVENTS {
+                return Err(SynthGraphError::GenerationFailed(format!(
+                    "event stream exceeded MAX_TEMPORAL_EVENTS ({MAX_TEMPORAL_EVENTS})"
+                )));
+            }
+        } else {
+            excitation = decayed;
+        }
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "validates all event-generator inputs together"
+)]
 fn validate_event_inputs(
     n_nodes: usize,
     n_communities: usize,
@@ -390,6 +567,8 @@ fn validate_event_inputs(
     rate: f64,
     homophily: f64,
     burstiness: f64,
+    activity_exponent: Option<f64>,
+    hawkes_decay: Option<f64>,
 ) -> Result<(), SynthGraphError> {
     if n_nodes < 2 {
         return Err(SynthGraphError::InvalidParameter(
@@ -420,6 +599,20 @@ fn validate_event_inputs(
         return Err(SynthGraphError::InvalidParameter(format!(
             "burstiness must be finite and in [0, 1), got {burstiness}"
         )));
+    }
+    if let Some(gamma) = activity_exponent {
+        if !gamma.is_finite() || gamma <= 2.0 {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "activity_exponent must be finite and > 2.0, got {gamma}"
+            )));
+        }
+    }
+    if let Some(beta) = hawkes_decay {
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "hawkes_decay must be finite and > 0.0, got {beta}"
+            )));
+        }
     }
     Ok(())
 }
@@ -778,8 +971,32 @@ mod tests {
 
     #[test]
     fn temporal_events_are_sorted_homophilous_and_deterministic() {
-        let e1 = generate_temporal_events_core(40, 2, 10.0, 1.0, 0.9, 0.3, false, Some(7)).unwrap();
-        let e2 = generate_temporal_events_core(40, 2, 10.0, 1.0, 0.9, 0.3, false, Some(7)).unwrap();
+        let e1 = generate_temporal_events_core(
+            40,
+            2,
+            10.0,
+            1.0,
+            0.9,
+            0.3,
+            Some(2.5),
+            Some(5.0),
+            false,
+            Some(7),
+        )
+        .unwrap();
+        let e2 = generate_temporal_events_core(
+            40,
+            2,
+            10.0,
+            1.0,
+            0.9,
+            0.3,
+            Some(2.5),
+            Some(5.0),
+            false,
+            Some(7),
+        )
+        .unwrap();
         assert_eq!(e1, e2);
         assert_ne!(e1.edges, [] as [(usize, usize); 0]);
         assert!(e1.timestamps.windows(2).all(|w| w[0] <= w[1]));
@@ -790,6 +1007,92 @@ mod tests {
             .count();
         let ratio = count_to_f64(intra) / count_to_f64(e1.edges.len());
         assert!(ratio > 0.75, "expected high homophily, got {ratio}");
+    }
+
+    #[test]
+    fn temporal_events_hawkes_fano_and_adn_heterogeneity() {
+        // Exact Hawkes asymptotic Fano factor for eta = 0.5 is 1 / (1 - 0.5)^2 = 4.0,
+        // with stationary per-node mean rate * duration = 50.0.
+        let hawkes = generate_temporal_events_core(
+            200,
+            2,
+            50.0,
+            1.0,
+            0.5,
+            0.5,
+            None,
+            Some(10.0),
+            true,
+            Some(123),
+        )
+        .unwrap();
+        let mut counts = vec![0usize; 200];
+        for &(u, _) in &hawkes.edges {
+            counts[u] += 1;
+        }
+        let mean = count_to_f64(counts.iter().sum()) / 200.0;
+        let var = counts
+            .iter()
+            .map(|&c| {
+                let d = count_to_f64(c) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / 199.0;
+        let fano = var / mean;
+        assert!(
+            (45.0..=55.0).contains(&mean),
+            "Hawkes stationary mean should stay near 50, got {mean}"
+        );
+        assert!(
+            (2.8..=5.5).contains(&fano),
+            "Hawkes Fano factor for eta=0.5 should be near 4.0, got {fano}"
+        );
+
+        // Perra ADN heterogeneity (gamma = 2.4) yields much higher variance in
+        // per-node counts than uniform Poisson (None) while keeping the mean near 20.
+        let uniform =
+            generate_temporal_events_core(200, 2, 20.0, 1.0, 0.5, 0.0, None, None, true, Some(123))
+                .unwrap();
+        let adn = generate_temporal_events_core(
+            200,
+            2,
+            20.0,
+            1.0,
+            0.5,
+            0.0,
+            Some(2.4),
+            None,
+            true,
+            Some(123),
+        )
+        .unwrap();
+        let count_var = |res: &TemporalEventsResult| {
+            let mut c = vec![0usize; 200];
+            for &(u, _) in &res.edges {
+                c[u] += 1;
+            }
+            let m = count_to_f64(c.iter().sum()) / 200.0;
+            let v = c
+                .iter()
+                .map(|&x| {
+                    let d = count_to_f64(x) - m;
+                    d * d
+                })
+                .sum::<f64>()
+                / 199.0;
+            (m, v)
+        };
+        let (m_uni, v_uni) = count_var(&uniform);
+        let (m_adn, v_adn) = count_var(&adn);
+        assert!(
+            (18.0..=22.0).contains(&m_uni) && (18.0..=22.0).contains(&m_adn),
+            "means should both stay near 20, got uniform={m_uni}, adn={m_adn}"
+        );
+        assert!(
+            v_adn > 5.0 * v_uni,
+            "ADN should be heavily overdispersed vs uniform Poisson: adn={v_adn}, uni={v_uni}"
+        );
     }
 
     #[test]

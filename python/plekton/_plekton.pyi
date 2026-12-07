@@ -409,10 +409,12 @@ class temporal:  # noqa: N801 - mirrors PyO3 submodule name
         rate: float,
         homophily: float,
         burstiness: float,
+        activity_exponent: float | None,
+        hawkes_decay: float | None,
         directed: bool,
         seed: int,
     ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float64], NDArray[np.int64]]:
-        """Generate continuous-time events ``(event_ids, edges, timestamps, node_labels)``."""
+        """Generate continuous-time ADN + Hawkes events ``(event_ids, edges, timestamps, node_labels)``."""
 
     @staticmethod
     def generate_temporal_snapshots(
