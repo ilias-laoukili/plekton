@@ -7,7 +7,7 @@ name = "plekton"
 version = "0.1.1"
 description = "Fast synthetic graph generation and sparsification in Rust, with Python bindings."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 authors = [{ name = "Ilias Laoukili" }]
 requires-python = ">=3.11"
 # The base package stays lean: `import plekton` pulls only numpy. Everything
@@ -29,7 +29,6 @@ keywords = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
