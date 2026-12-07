@@ -81,3 +81,10 @@ nav:
       - Sparsification: api/sparsify.md
       - Workflows: api/workflows.md
       - Converters: api/converters.md
+  # The Rust crates' reference is the rustdoc docs.rs builds on each crates.io release.
+  - Rust API:
+      - plekton: https://docs.rs/plekton
+      - plekton-metrics: https://docs.rs/plekton-metrics
+      - plekton-fit: https://docs.rs/plekton-fit
+      - plekton-sparsify: https://docs.rs/plekton-sparsify
+      - plekton-entity: https://docs.rs/plekton-entity
