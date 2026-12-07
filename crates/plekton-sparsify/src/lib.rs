@@ -161,7 +161,7 @@ pub enum SparsifyError {
     #[error("alpha must be finite and in (0, 1], got {0}")]
     InvalidAlpha(f64),
     /// Spectral with-replacement sample count was zero.
-    #[error("num_samples must be >= 1, got {0}")]
+    #[error("n_samples must be >= 1, got {0}")]
     InvalidSampleCount(usize),
     /// Conjugate-gradient convergence tolerance was not finite and `> 0`.
     #[error("cg_tol must be a finite number > 0, got {0}")]

@@ -38,10 +38,10 @@ pub enum SpectralMode {
     Independent,
     /// `q` independent draws with replacement proportional to `w_e · R̃_e`,
     /// accumulating multiplicities into `w'_e = k_e · w_e / (q · p_e)`.
-    /// When `num_samples` is `None`, defaults to `max(1, floor(retention_ratio * E))`.
+    /// When `n_samples` is `None`, defaults to `max(1, floor(retention_ratio * E))`.
     WithReplacement {
         /// Optional explicit number of i.i.d. draws `q`.
-        num_samples: Option<usize>,
+        n_samples: Option<usize>,
     },
 }
 
@@ -120,7 +120,7 @@ fn sample_with_replacement(
     weights: Option<&[f64]>,
     leverages: &[f64],
     retention_ratio: f64,
-    num_samples: Option<usize>,
+    n_samples: Option<usize>,
     rng: &mut ChaCha8Rng,
 ) -> (Vec<(usize, usize)>, Vec<bool>, Vec<f64>) {
     let n_edges = edges.len();
@@ -137,7 +137,7 @@ fn sample_with_replacement(
         clippy::cast_sign_loss,
         reason = "retention_ratio is in (0, 1] so floored product fits usize"
     )]
-    let q = num_samples.unwrap_or_else(|| {
+    let q = n_samples.unwrap_or_else(|| {
         ((plekton_metrics::count_to_f64(n_edges) * retention_ratio).floor() as usize).max(1)
     });
 
@@ -192,11 +192,7 @@ pub fn sparsify_spectral(
     if !retention_ratio.is_finite() || retention_ratio <= 0.0 || retention_ratio > 1.0 {
         return Err(SparsifyError::InvalidRatio(retention_ratio));
     }
-    if mode
-        == (SpectralMode::WithReplacement {
-            num_samples: Some(0),
-        })
-    {
+    if mode == (SpectralMode::WithReplacement { n_samples: Some(0) }) {
         return Err(SparsifyError::InvalidSampleCount(0));
     }
 
@@ -230,12 +226,12 @@ pub fn sparsify_spectral(
         SpectralMode::Independent => {
             sample_independent(edges, weights, &leverages, retention_ratio, &mut rng)
         }
-        SpectralMode::WithReplacement { num_samples } => sample_with_replacement(
+        SpectralMode::WithReplacement { n_samples } => sample_with_replacement(
             edges,
             weights,
             &leverages,
             retention_ratio,
-            num_samples,
+            n_samples,
             &mut rng,
         ),
     };
@@ -305,7 +301,7 @@ mod tests {
                 &edges,
                 None,
                 0.4,
-                SpectralMode::WithReplacement { num_samples: None },
+                SpectralMode::WithReplacement { n_samples: None },
                 &cfg,
             )
             .unwrap();

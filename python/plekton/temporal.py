@@ -10,7 +10,7 @@ Implements three domain-agnostic temporal graph representations:
    :func:`generate_coupled_signals`.
 2. :class:`EventGraph` — a continuous-time stream of timestamped interactions
    with unique persistent ``event_ids``, :meth:`EventGraph.slice_time`,
-   :meth:`EventGraph.to_snapshots`, :meth:`EventGraph.to_static_graph`, and
+   :meth:`EventGraph.to_snapshot_graph`, :meth:`EventGraph.to_static_graph`, and
    :func:`generate_temporal_events`.
 3. :class:`SnapshotGraph` — a compact zero-copy CSR sequence of discrete
    snapshots (``edges`` + ``offsets``) with lazy :attr:`SnapshotGraph.snapshots`,
@@ -703,7 +703,7 @@ class EventGraph:
             directed=self._directed,
         )
 
-    def to_snapshots(
+    def to_snapshot_graph(
         self,
         window_size: float,
         *,
@@ -1357,7 +1357,7 @@ def generate_coupled_signals(
     graph: Graph,
     n_steps: int,
     *,
-    dim: int = 1,
+    n_dims: int = 1,
     coupling: float = 0.2,
     persistence: float = 0.8,
     noise_std: float = 0.1,
@@ -1373,7 +1373,7 @@ def generate_coupled_signals(
         msg = f"generate_coupled_signals expects a plekton.Graph, got {type(graph).__name__}"
         raise TypeError(msg)
     steps = _check_int_param("n_steps", n_steps, minimum=1)
-    d = _check_int_param("dim", dim, minimum=1)
+    d = _check_int_param("n_dims", n_dims, minimum=1)
     c_val = _check_float_param("coupling", coupling)
     p_val = _check_float_param("persistence", persistence)
     n_val = _check_float_param("noise_std", noise_std)

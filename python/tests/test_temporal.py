@@ -21,7 +21,7 @@ def test_signal_graph_without_edges_and_npz_roundtrip(tmp_path: Path) -> None:
     sg = temporal.generate_coupled_signals(
         g,
         n_steps=15,
-        dim=3,
+        n_dims=3,
         coupling=0.25,
         persistence=0.7,
         noise_std=0.1,
@@ -90,7 +90,7 @@ def test_event_graph_persistent_ids_conversions_and_npz_roundtrip(tmp_path: Path
     assert static.weights is not None
     assert float(static.weights.sum()) == pytest.approx(float(eg.n_events))
 
-    snaps = eg.to_snapshots(window_size=2.5)
+    snaps = eg.to_snapshot_graph(window_size=2.5)
     assert snaps.n_steps == 4
     assert snaps.weights is not None
     assert float(snaps.weights.sum()) == pytest.approx(float(eg.n_events))
@@ -142,12 +142,12 @@ def test_snapshot_graph_lazy_zero_copy_to_event_graph_and_npz(tmp_path: Path) ->
     # Regression checks for tumbling float boundary drift, t_end capping, NaN bounds, and overflow.
     ts = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
     eg_dec = temporal.EventGraph([[0, 1]] * len(ts), ts, n_nodes=2)
-    sn_dec = eg_dec.to_snapshots(window_size=0.1, aggregate="count")
+    sn_dec = eg_dec.to_snapshot_graph(window_size=0.1, aggregate="count")
     assert sn_dec.weights is not None
     assert float(sn_dec.weights.sum()) == pytest.approx(float(len(ts)))
 
     eg_bound = temporal.EventGraph([[0, 1], [1, 2]], [5.0, 6.0], n_nodes=3)
-    sn_bound = eg_bound.to_snapshots(window_size=1.0, t_start=4.0, t_end=4.5)
+    sn_bound = eg_bound.to_snapshot_graph(window_size=1.0, t_start=4.0, t_end=4.5)
     assert sn_bound.total_edges == 0
 
     with pytest.raises(ValueError, match="finite"):

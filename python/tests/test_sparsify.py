@@ -383,14 +383,14 @@ def test_spectral_sparsify_returns_weighted_graph_and_matches_weights_helper() -
         g,
         0.5,
         mode="with_replacement",
-        num_samples=80,
+        n_samples=80,
         max_dim=32,
         seed=11,
     )
     assert sparse_wr.weights is not None
     assert sparse_wr.n_edges <= 80
-    with pytest.raises(ValueError, match="num_samples"):
-        sparsify.spectral_sparsify(g, 0.5, mode="independent", num_samples=10, seed=1)
+    with pytest.raises(ValueError, match="n_samples"):
+        sparsify.spectral_sparsify(g, 0.5, mode="independent", n_samples=10, seed=1)
 
 
 def test_disparity_filter_mask_analytic_and_corrections() -> None:

@@ -181,7 +181,7 @@ type SpectralPyOutput<'py> = (
 
 #[pyfunction]
 #[pyo3(signature = (
-    edges, n_nodes, weights, retention_ratio, mode, num_samples,
+    edges, n_nodes, weights, retention_ratio, mode, n_samples,
     epsilon, seed, max_dim, max_cg_iters, cg_tol
 ))]
 #[allow(
@@ -195,7 +195,7 @@ fn spectral_sparsify<'py>(
     weights: Option<PyReadonlyArray1<'py, f64>>,
     retention_ratio: f64,
     mode: &str,
-    num_samples: Option<usize>,
+    n_samples: Option<usize>,
     epsilon: f64,
     seed: u64,
     max_dim: Option<usize>,
@@ -213,14 +213,14 @@ fn spectral_sparsify<'py>(
     };
     let spectral_mode = match mode {
         "independent" => {
-            if num_samples.is_some() {
+            if n_samples.is_some() {
                 return Err(PyValueError::new_err(
-                    "num_samples is only valid when mode='with_replacement'",
+                    "n_samples is only valid when mode='with_replacement'",
                 ));
             }
             SpectralMode::Independent
         }
-        "with_replacement" => SpectralMode::WithReplacement { num_samples },
+        "with_replacement" => SpectralMode::WithReplacement { n_samples },
         other => {
             return Err(PyValueError::new_err(format!(
                 "unknown mode '{other}' (expected independent, with_replacement)"

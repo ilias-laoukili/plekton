@@ -36,7 +36,7 @@ pub struct CoupledSignalsResult {
     /// Number of time steps `T`.
     pub n_steps: usize,
     /// Signal dimension `d` per node and step.
-    pub dim: usize,
+    pub n_dims: usize,
     /// Flat row-major `(N, T, d)` signal tensor.
     pub signals_flat: Vec<f64>,
     /// Strictly increasing observation times `0.0, 1.0, ..., (T - 1) as f64`.
@@ -101,7 +101,7 @@ fn balanced_blocks(n_nodes: usize, n_communities: usize) -> (Vec<usize>, Vec<Vec
 /// isolated nodes / edgeless graphs).
 ///
 /// # Errors
-/// Returns [`SynthGraphError::InvalidParameter`] if `n_steps == 0`, `dim == 0`,
+/// Returns [`SynthGraphError::InvalidParameter`] if `n_steps == 0`, `n_dims == 0`,
 /// parameters are non-finite, `noise_std < 0`, edges are out of range, or
 /// `weights` has wrong length or non-positive / non-finite values.
 #[allow(
@@ -114,7 +114,7 @@ pub fn generate_coupled_signals_core(
     weights: Option<&[f64]>,
     directed: bool,
     n_steps: usize,
-    dim: usize,
+    n_dims: usize,
     coupling: f64,
     persistence: f64,
     noise_std: f64,
@@ -125,7 +125,7 @@ pub fn generate_coupled_signals_core(
         edges,
         weights,
         n_steps,
-        dim,
+        n_dims,
         coupling,
         persistence,
         noise_std,
@@ -133,7 +133,7 @@ pub fn generate_coupled_signals_core(
 
     let total = n_nodes
         .checked_mul(n_steps)
-        .and_then(|v| v.checked_mul(dim))
+        .and_then(|v| v.checked_mul(n_dims))
         .ok_or_else(|| {
             SynthGraphError::InvalidParameter("signal tensor dimensions overflow".to_owned())
         })?;
@@ -158,14 +158,14 @@ pub fn generate_coupled_signals_core(
 
     let mut signals_flat = vec![0.0_f64; total];
     let mut rng = seeded_rng(seed);
-    let mut prev = vec![0.0_f64; n_nodes * dim];
-    let mut next = vec![0.0_f64; n_nodes * dim];
+    let mut prev = vec![0.0_f64; n_nodes * n_dims];
+    let mut next = vec![0.0_f64; n_nodes * n_dims];
 
     for u in 0..n_nodes {
-        for f in 0..dim {
+        for f in 0..n_dims {
             let val: f64 = StandardNormal.sample(&mut rng);
-            prev[u * dim + f] = val;
-            signals_flat[u * n_steps * dim + f] = val;
+            prev[u * n_dims + f] = val;
+            signals_flat[u * n_steps * n_dims + f] = val;
         }
     }
 
@@ -176,18 +176,18 @@ pub fn generate_coupled_signals_core(
             } else {
                 0.0
             };
-            for f in 0..dim {
+            for f in 0..n_dims {
                 let mut nbr_mean = 0.0_f64;
                 if recip_deg > 0.0 {
                     for &(v, w) in &in_nbrs[u] {
-                        nbr_mean = w.mul_add(prev[v * dim + f], nbr_mean);
+                        nbr_mean = w.mul_add(prev[v * n_dims + f], nbr_mean);
                     }
                     nbr_mean *= recip_deg;
                 }
                 let eps: f64 = StandardNormal.sample(&mut rng);
                 let val = noise_std.mul_add(
                     eps,
-                    coupling.mul_add(nbr_mean, persistence * prev[u * dim + f]),
+                    coupling.mul_add(nbr_mean, persistence * prev[u * n_dims + f]),
                 );
                 if !val.is_finite() {
                     return Err(SynthGraphError::GenerationFailed(format!(
@@ -195,8 +195,8 @@ pub fn generate_coupled_signals_core(
                          reduce persistence or coupling"
                     )));
                 }
-                next[u * dim + f] = val;
-                signals_flat[(u * n_steps + t) * dim + f] = val;
+                next[u * n_dims + f] = val;
+                signals_flat[(u * n_steps + t) * n_dims + f] = val;
             }
         }
         std::mem::swap(&mut prev, &mut next);
@@ -206,7 +206,7 @@ pub fn generate_coupled_signals_core(
     Ok(CoupledSignalsResult {
         n_nodes,
         n_steps,
-        dim,
+        n_dims,
         signals_flat,
         times,
     })
@@ -221,7 +221,7 @@ fn validate_coupled_inputs(
     edges: &[(usize, usize)],
     weights: Option<&[f64]>,
     n_steps: usize,
-    dim: usize,
+    n_dims: usize,
     coupling: f64,
     persistence: f64,
     noise_std: f64,
@@ -231,9 +231,9 @@ fn validate_coupled_inputs(
             "n_steps must be >= 1".to_owned(),
         ));
     }
-    if dim == 0 {
+    if n_dims == 0 {
         return Err(SynthGraphError::InvalidParameter(
-            "dim must be >= 1".to_owned(),
+            "n_dims must be >= 1".to_owned(),
         ));
     }
     if !coupling.is_finite() || !persistence.is_finite() || !noise_std.is_finite() {

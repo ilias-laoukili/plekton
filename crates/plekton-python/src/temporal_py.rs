@@ -34,7 +34,7 @@ type SignalsPyOut<'py> = (Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<f64>>);
 
 #[pyfunction]
 #[pyo3(signature = (
-    n_nodes, edges, weights, directed, n_steps, dim,
+    n_nodes, edges, weights, directed, n_steps, n_dims,
     coupling, persistence, noise_std, seed
 ))]
 #[allow(
@@ -48,7 +48,7 @@ fn generate_coupled_signals<'py>(
     weights: Option<PyReadonlyArray1<'py, f64>>,
     directed: bool,
     n_steps: usize,
-    dim: usize,
+    n_dims: usize,
     coupling: f64,
     persistence: f64,
     noise_std: f64,
@@ -71,14 +71,17 @@ fn generate_coupled_signals<'py>(
                 weight_vec.as_deref(),
                 directed,
                 n_steps,
-                dim,
+                n_dims,
                 coupling,
                 persistence,
                 noise_std,
                 Some(seed),
             )?;
-            let sig = Array3::from_shape_vec((res.n_nodes, res.n_steps, res.dim), res.signals_flat)
-                .map_err(|e| SynthGraphError::GenerationFailed(format!("signals shape: {e}")))?;
+            let sig =
+                Array3::from_shape_vec((res.n_nodes, res.n_steps, res.n_dims), res.signals_flat)
+                    .map_err(|e| {
+                        SynthGraphError::GenerationFailed(format!("signals shape: {e}"))
+                    })?;
             Ok::<_, SynthGraphError>((sig, Array1::from(res.times)))
         })
         .map_err(map_err)?;

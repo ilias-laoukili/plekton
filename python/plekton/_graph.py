@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import operator
 from collections.abc import Mapping
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, final
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, final
 import numpy as np
 
 from plekton._graph_io import GraphInput, coerce_graph_json
-from plekton._npz import read_npz_schema
+from plekton._npz import read_npz_schema, write_npz
 from plekton._plekton import json_to_graph as _json_to_graph
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -35,6 +36,11 @@ __all__ = ["Graph", "as_graph", "node_labels", "trusted_graph"]
 
 # An edge row holds two endpoints; an edge_index holds two rows.
 _PAIR: Final = 2
+
+try:
+    _PKG_VERSION: str = version("plekton")
+except PackageNotFoundError:  # pragma: no cover - editable source tree without dist-info
+    _PKG_VERSION = "0.0.0+unknown"
 
 
 def _readonly(arr: np.ndarray) -> np.ndarray:
@@ -541,7 +547,7 @@ class Graph:
 
     @classmethod
     def from_npz(cls, path: str | Path) -> Graph:
-        """Load a ``plekton.graph/v2`` ``.npz`` archive written by :func:`plekton.save_npz`."""
+        """Load a ``plekton.graph/v2`` ``.npz`` archive written by :meth:`save_npz`."""
         with np.load(Path(path), allow_pickle=False) as archive:
             _, producer_version = read_npz_schema(archive, "plekton.graph/v2")
             n_nodes = int(archive["n_nodes"].item())
@@ -577,6 +583,45 @@ class Graph:
             directed=directed,
             metadata=meta,
             edge_attrs=edge_attrs or None,
+        )
+
+    def save_npz(
+        self,
+        path: str | Path,
+        *,
+        compressed: bool = True,
+    ) -> Path:
+        """Save this graph to a deterministic ``.npz`` archive (``plekton.graph/v2``).
+
+        Preserves ``edges``, ``n_nodes``, ``directed``, optional ``labels``, ``x``,
+        ``weights``, all ``edge_attrs`` and JSON-serialisable ``metadata``, stamped
+        with ``plekton_schema`` and ``plekton_version``.
+        """
+        arrays: dict[str, np.ndarray] = {
+            "n_nodes": np.asarray(self._n_nodes, dtype=np.int64),
+            "directed": np.asarray(self._directed, dtype=np.bool_),
+            "edges": self._edges,
+        }
+        if self._labels is not None:
+            arrays["labels"] = self._labels
+        if self._x is not None:
+            arrays["x"] = self._x
+        if self._weights is not None:
+            arrays["weights"] = self._weights
+        for name, values in self._edge_attrs.items():
+            arrays[f"edge_attr__{name}"] = values
+        meta = thaw_metadata(self._metadata)
+        if meta:
+            arrays["metadata_json"] = np.asarray(
+                json.dumps(meta, sort_keys=True, allow_nan=False),
+                dtype=str,
+            )
+        return write_npz(
+            path,
+            arrays,
+            schema="plekton.graph/v2",
+            version=_PKG_VERSION,
+            compressed=compressed,
         )
 
     # ── Read-only views ───────────────────────────────────────────────────────

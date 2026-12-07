@@ -43,8 +43,7 @@ import numpy as np
 
 from plekton import fit, metrics, null, sparsify, splits, temporal
 from plekton._generators import generate_ba, generate_csbm, generate_sbm, generate_sbm_from_fit
-from plekton._graph import Graph, require_undirected_plain, thaw_metadata
-from plekton._npz import write_npz
+from plekton._graph import Graph, require_undirected_plain
 from plekton._plekton import generate_from_config as _generate_from_config
 from plekton._plekton import (
     graph_to_json as _graph_to_json,
@@ -152,39 +151,12 @@ def save_npz(
 ) -> Path:
     """Save a :class:`Graph` to a deterministic ``.npz`` archive (``plekton.graph/v2``).
 
-    Preserves ``edges``, ``n_nodes``, ``directed``, optional ``labels``, ``x``,
-    ``weights``, all ``edge_attrs`` and JSON-serialisable ``metadata``, stamped
-    with ``plekton_schema`` and ``plekton_version``.
+    Equivalent to :meth:`Graph.save_npz`.
     """
     if not isinstance(graph, Graph):
         msg = f"save_npz expects a plekton.Graph, got {type(graph).__name__}"
         raise TypeError(msg)
-    arrays: dict[str, np.ndarray] = {
-        "n_nodes": np.asarray(graph.n_nodes, dtype=np.int64),
-        "directed": np.asarray(graph.directed, dtype=np.bool_),
-        "edges": graph.edges,
-    }
-    if graph.labels is not None:
-        arrays["labels"] = graph.labels
-    if graph.x is not None:
-        arrays["x"] = graph.x
-    if graph.weights is not None:
-        arrays["weights"] = graph.weights
-    for name, values in graph.edge_attrs.items():
-        arrays[f"edge_attr__{name}"] = values
-    meta = thaw_metadata(graph.metadata)
-    if meta:
-        arrays["metadata_json"] = np.asarray(
-            json.dumps(meta, sort_keys=True, allow_nan=False),
-            dtype=str,
-        )
-    return write_npz(
-        path,
-        arrays,
-        schema="plekton.graph/v2",
-        version=__version__,
-        compressed=compressed,
-    )
+    return graph.save_npz(path, compressed=compressed)
 
 
 try:
