@@ -18,6 +18,11 @@ markdown_extensions:
   - pymdownx.highlight
   - pymdownx.superfences
 
+# Build tooling, not a page: a MkDocs hook (LaTeX to MathML).
+hooks:
+  - docs/hooks.py
+exclude_docs: /hooks.py
+
 plugins:
   - search
   - mkdocstrings:
