@@ -5,53 +5,39 @@ repo_name: ilias-laoukili/plekton
 
 theme:
   name: material
+  custom_dir: docs/overrides
   font: false
   logo: assets/logo-dark.svg
   favicon: assets/logo.svg
+  # One scheme here; the topbar's theme control switches it (docs/overrides/head.html).
   palette:
-    - media: "(prefers-color-scheme)"
-      primary: custom
-      accent: custom
-      toggle:
-        icon: material/brightness-auto
-        name: Switch to light mode
-    - media: "(prefers-color-scheme: light)"
-      scheme: default
-      primary: custom
-      accent: custom
-      toggle:
-        icon: material/brightness-7
-        name: Switch to dark mode
-    - media: "(prefers-color-scheme: dark)"
-      scheme: slate
-      primary: custom
-      accent: custom
-      toggle:
-        icon: material/brightness-4
-        name: Switch to system preference
+    scheme: default
+    primary: custom
+    accent: custom
   features:
     - navigation.instant
     - navigation.sections
     - navigation.top
-    - search.suggest
-    - search.highlight
     - content.code.copy
     - toc.follow
 
 extra_css:
+  - stylesheets/branding.css
   - stylesheets/plekton.css
 
 markdown_extensions:
   - pymdownx.highlight
   - pymdownx.superfences
 
-# Build tooling, not a page: a MkDocs hook (LaTeX to MathML) and the Griffe extension below.
+# Build tooling, not pages: the MkDocs hook and Griffe extension (hooks.py), the site build
+# (build.py) and Material's template overrides.
 hooks:
   - docs/hooks.py
-exclude_docs: /hooks.py
+exclude_docs: |
+  /*.py
+  /overrides/
 
 plugins:
-  - search
   - mkdocstrings:
       handlers:
         python:
@@ -81,10 +67,10 @@ nav:
       - Sparsification: api/sparsify.md
       - Workflows: api/workflows.md
       - Converters: api/converters.md
-  # The Rust crates' reference is the rustdoc docs.rs builds on each crates.io release.
+  # The Rust crates' rustdoc, built next to these pages by docs/build.py.
   - Rust API:
-      - plekton: https://docs.rs/plekton
-      - plekton-metrics: https://docs.rs/plekton-metrics
-      - plekton-fit: https://docs.rs/plekton-fit
-      - plekton-sparsify: https://docs.rs/plekton-sparsify
-      - plekton-entity: https://docs.rs/plekton-entity
+      - plekton: /plekton/rust/plekton/
+      - plekton-metrics: /plekton/rust/plekton_metrics/
+      - plekton-fit: /plekton/rust/plekton_fit/
+      - plekton-sparsify: /plekton/rust/plekton_sparsify/
+      - plekton-entity: /plekton/rust/plekton_entity/
