@@ -17,18 +17,19 @@
 //!    giving `Z = L⁺ · B · R`.
 //! 4. `R_eff(u, v) ≈ ‖Z[u] − Z[v]‖²`.
 //!
-//! The `k` linear systems are solved with a **dependency-free conjugate-gradient
-//! solver** operating directly on the Laplacian via adjacency-list matrix-vector
-//! products (`(L x)[i] = deg(i)·x[i] − Σ_{j∈N(i)} x[j]`), so this crate needs no
-//! sparse-linear-algebra dependency. A small regularisation (`+1e-6·I`) makes the
-//! Laplacian positive-definite so CG converges on connected and disconnected
-//! graphs alike.
+//! The `k` linear systems are solved with a **dependency-free Jacobi-preconditioned
+//! conjugate-gradient solver** (`M⁻¹ = diag(L_w + reg·I)⁻¹`, `O(n)` memory)
+//! operating directly on the weighted Laplacian via adjacency-list matrix-vector
+//! products (`(L_w x)[i] = d_w(i)·x[i] − Σ_{j∈N(i)} w_{ij}·x[j]`), so this crate
+//! needs no sparse-linear-algebra dependency. A small weight-scaled regularisation
+//! (`+reg·I`) makes the Laplacian positive-definite so PCG converges on connected
+//! and disconnected graphs alike.
 //!
 //! ## Cost
 //!
 //! `k = round(24·ln n / ε²)` projected columns (at least 1, capped by
 //! `max_dim`), streamed in batches of at most 64 columns and solved by at most
-//! `max_cg_iters` iterations of unpreconditioned conjugate gradient costing
+//! `max_cg_iters` iterations of Jacobi-preconditioned conjugate gradient costing
 //! `O(n + m)` apiece: `O(k · max_cg_iters · (n + m))` time in the worst case,
 //! and `O(n · min(k, 64))` `f64` of memory for the active batch plus per-thread
 //! CG scratch. The near-linear running time of Spielman and Srivastava relies
@@ -45,6 +46,9 @@
 //! implementation of the method) gives different scores, each approximating the
 //! same `R_eff` within the JL error bound.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use plekton_metrics::{components::count_components, count_to_f64};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
@@ -120,27 +124,165 @@ fn jl_dimension(n_nodes: usize, config: &ApproxErConfig) -> usize {
     config.max_dim.map_or(k, |cap| k.min(cap.max(1)))
 }
 
-/// Compute approximate effective-resistance scores for every edge.
+/// Convergence diagnostics from the Jacobi-preconditioned conjugate-gradient
+/// solves inside [`approx_er_scores_weighted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApproxErDiagnostics {
+    /// `true` iff every projected column solve met the relative residual
+    /// tolerance `‖r_k‖₂ ≤ cg_tol · ‖b‖₂` within `max_cg_iters`.
+    pub converged: bool,
+    /// Number of projected column solves that reached `max_cg_iters` without
+    /// satisfying the relative tolerance.
+    pub unconverged_cols: usize,
+    /// Largest CG iteration count reached by any column solve.
+    pub max_iters_reached: usize,
+    /// Actual Johnson–Lindenstrauss projection dimension `k` used.
+    pub projection_dim: usize,
+}
+
+/// Output of [`approx_er_scores_weighted`], pairing per-edge resistance
+/// estimates with total effective resistance and PCG convergence diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApproxErOutput {
+    /// Per-edge approximate effective resistance, aligned with the input `edges`.
+    pub scores: Vec<f64>,
+    /// Approximate total effective resistance (Kirchhoff index)
+    /// `R_tot = Σ_{u < v} R_eff(u, v) = n · tr(L_w^+)`, or `None` when the graph
+    /// has fewer than 2 nodes or is disconnected (where `R_tot = ∞`).
+    pub total_effective_resistance: Option<f64>,
+    /// Convergence diagnostics for the Jacobi-preconditioned CG solves.
+    pub diagnostics: ApproxErDiagnostics,
+}
+
+/// Compute approximate effective-resistance scores for every edge (unweighted).
 ///
-/// Returns a `Vec<f64>` aligned with `edges`; higher values indicate more
-/// critical (bridge-like) edges. Self-loops score `0.0`. An empty graph returns
-/// a zero-filled vector of the right length.
-///
-/// See the [module docs](self) for the algorithm and complexity.
+/// Convenience wrapper around [`approx_er_scores_weighted`] returning only the
+/// score vector.
 ///
 /// # Errors
-/// - [`SparsifyError::InvalidEpsilon`] if `config.epsilon` is not a finite
-///   number `> 0` (checked before anything else, whatever `max_dim` is).
-/// - [`SparsifyError::ProjectionTooLarge`] if the `n_nodes × k` projection
-///   overflows or cannot be allocated — `k` grows as `1/ε²`, so a vanishing
-///   `epsilon` without a `max_dim` cap gets here instead of aborting.
+/// See [`approx_er_scores_weighted`].
 pub fn approx_er_scores(
     n_nodes: usize,
     edges: &[(usize, usize)],
     config: &ApproxErConfig,
 ) -> Result<Vec<f64>, SparsifyError> {
-    // `ε = 0` would drive `k` to `usize::MAX` and overflow the projection
-    // buffer; NaN and ±∞ would silently collapse `k` to 1. None is an error bound.
+    approx_er_scores_weighted(n_nodes, edges, None, config).map(|out| out.scores)
+}
+
+/// Compute approximate effective-resistance scores with optional positive edge
+/// weights, total effective resistance, and Jacobi-preconditioned CG
+/// convergence diagnostics.
+///
+/// When `weights` is `Some(w)`, the weighted Laplacian `L_w = D_w - W` and
+/// weighted incidence `B_w` (scaling each edge contribution by `√w_e`) are used,
+/// so `R_eff(u, v) = (e_u - e_v)^T L_w^+ (e_u - e_v)` is the electrical
+/// resistance with edge conductances `w_e`.
+///
+/// # Errors
+/// - [`SparsifyError::InvalidEpsilon`] if `config.epsilon` is not finite and `> 0`.
+/// - [`SparsifyError::InvalidTolerance`] if `config.cg_tol` is not finite and `>= 0`.
+/// - [`SparsifyError::WeightsLengthMismatch`] or [`SparsifyError::InvalidWeight`] if
+///   `weights` is supplied with wrong length or non-finite / non-positive entries.
+/// - [`SparsifyError::EdgeOutOfRange`] if any edge endpoint is `>= n_nodes`.
+/// - [`SparsifyError::ProjectionTooLarge`] if the `n_nodes × k` projection
+///   cannot be allocated.
+pub fn approx_er_scores_weighted(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    config: &ApproxErConfig,
+) -> Result<ApproxErOutput, SparsifyError> {
+    validate_er_inputs(n_nodes, edges, weights, config)?;
+
+    let n_edges = edges.len();
+    if n_edges == 0 || n_nodes == 0 {
+        return Ok(ApproxErOutput {
+            scores: vec![0.0; n_edges],
+            total_effective_resistance: None,
+            diagnostics: ApproxErDiagnostics {
+                converged: true,
+                unconverged_cols: 0,
+                max_iters_reached: 0,
+                projection_dim: 0,
+            },
+        });
+    }
+
+    let lap = build_weighted_laplacian(n_nodes, edges, weights);
+    let k = jl_dimension(n_nodes, config);
+    let (batch_cap, mut batch) = allocate_streaming_batch(n_nodes, k)?;
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "k <= MAX_PROJECTION_COLS; 1/sqrt(k) scale is inherently floating-point"
+    )]
+    let scale = 1.0 / (k as f64).sqrt();
+    let sqrt_weights: Option<Vec<f64>> = weights.map(|ws| ws.iter().map(|w| w.sqrt()).collect());
+    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let mut scores = vec![0.0_f64; n_edges];
+    let is_connected = n_nodes >= 2 && count_components(n_nodes, edges) == 1;
+    let mut trace_acc = 0.0_f64;
+    let unconverged_cols = AtomicUsize::new(0);
+    let max_iters_reached = AtomicUsize::new(0);
+
+    let mut start = 0usize;
+    while start < k {
+        let cols = (k - start).min(batch_cap);
+        let active = &mut batch[..cols * n_nodes];
+        fill_projection_batch(
+            active,
+            n_nodes,
+            cols,
+            edges,
+            sqrt_weights.as_deref(),
+            scale,
+            &mut rng,
+        );
+
+        active.par_chunks_mut(n_nodes).for_each_init(
+            || CgScratch::new(n_nodes),
+            |scratch, column| {
+                let (iters, converged) =
+                    pcg_jacobi_into(&lap, column, config.max_cg_iters, config.cg_tol, scratch);
+                if !converged {
+                    unconverged_cols.fetch_add(1, Ordering::Relaxed);
+                }
+                max_iters_reached.fetch_max(iters, Ordering::Relaxed);
+            },
+        );
+
+        if is_connected {
+            trace_acc += accumulate_centered_trace(active, n_nodes, cols);
+        }
+        accumulate_edge_scores(&mut scores, edges, active, n_nodes, cols);
+        start += cols;
+    }
+
+    for (score, &(u, v)) in scores.iter_mut().zip(edges.iter()) {
+        if u != v {
+            *score = score.max(RESISTANCE_FLOOR);
+        }
+    }
+    let unconverged = unconverged_cols.into_inner();
+    let total_effective_resistance = is_connected.then(|| count_to_f64(n_nodes) * trace_acc);
+    Ok(ApproxErOutput {
+        scores,
+        total_effective_resistance,
+        diagnostics: ApproxErDiagnostics {
+            converged: unconverged == 0,
+            unconverged_cols: unconverged,
+            max_iters_reached: max_iters_reached.into_inner(),
+            projection_dim: k,
+        },
+    })
+}
+
+fn validate_er_inputs(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    config: &ApproxErConfig,
+) -> Result<(), SparsifyError> {
     if config.epsilon <= 0.0 || !config.epsilon.is_finite() {
         return Err(SparsifyError::InvalidEpsilon(config.epsilon));
     }
@@ -148,25 +290,65 @@ pub fn approx_er_scores(
         return Err(SparsifyError::InvalidTolerance(config.cg_tol));
     }
     crate::check_edge_bounds(n_nodes, edges)?;
-
-    let n_edges = edges.len();
-    if n_edges == 0 || n_nodes == 0 {
-        return Ok(vec![0.0; n_edges]);
-    }
-
-    // Adjacency (for Laplacian mat-vec) and degrees, ignoring self-loops.
-    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    let mut degree: Vec<f64> = vec![0.0; n_nodes];
-    for &(u, v) in edges {
-        if u != v {
-            neighbours[u].push(v);
-            neighbours[v].push(u);
-            degree[u] += 1.0;
-            degree[v] += 1.0;
+    if let Some(w) = weights {
+        if w.len() != edges.len() {
+            return Err(SparsifyError::WeightsLengthMismatch {
+                weights: w.len(),
+                edges: edges.len(),
+            });
+        }
+        if let Some(&bad) = w.iter().find(|val| !val.is_finite() || **val <= 0.0) {
+            return Err(SparsifyError::InvalidWeight(bad));
         }
     }
+    Ok(())
+}
 
-    let k = jl_dimension(n_nodes, config);
+struct WeightedLaplacian {
+    neighbours: Vec<Vec<(usize, f64)>>,
+    degree: Vec<f64>,
+    inv_diag: Vec<f64>,
+    reg: f64,
+}
+
+/// Build weighted adjacency, weighted degree vector, Jacobi inverse diagonal,
+/// and scale-equivariant Laplacian regularisation (ignoring self-loops).
+fn build_weighted_laplacian(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+) -> WeightedLaplacian {
+    let mut neighbours: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
+    let mut degree: Vec<f64> = vec![0.0; n_nodes];
+    let mut weight_sum = 0.0_f64;
+    let mut non_loop_edges = 0usize;
+    for (idx, &(u, v)) in edges.iter().enumerate() {
+        if u != v {
+            let w = weights.map_or(1.0, |ws| ws[idx]);
+            neighbours[u].push((v, w));
+            neighbours[v].push((u, w));
+            degree[u] += w;
+            degree[v] += w;
+            weight_sum += w;
+            non_loop_edges += 1;
+        }
+    }
+    let reg = if weights.is_some() && non_loop_edges > 0 {
+        LAPLACIAN_REGULARISATION * (weight_sum / count_to_f64(non_loop_edges))
+    } else {
+        LAPLACIAN_REGULARISATION
+    };
+    let inv_diag = degree.iter().map(|&d| 1.0 / (d + reg)).collect();
+    WeightedLaplacian {
+        neighbours,
+        degree,
+        inv_diag,
+        reg,
+    }
+}
+
+/// Budget-checked allocation for the active streaming projection batch.
+fn allocate_streaming_batch(n_nodes: usize, k: usize) -> Result<(usize, Vec<f64>), SparsifyError> {
     let too_large = || SparsifyError::ProjectionTooLarge { n_nodes, k };
     if k > MAX_PROJECTION_COLS || n_nodes.checked_mul(k).is_none() {
         return Err(too_large());
@@ -176,93 +358,91 @@ pub fn approx_er_scores(
     if batch_entries > MAX_PROJECTION_ENTRIES {
         return Err(too_large());
     }
-
     let mut batch: Vec<f64> = Vec::new();
     batch
         .try_reserve_exact(batch_entries)
         .map_err(|_| too_large())?;
     batch.resize(batch_entries, 0.0);
-
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "k <= MAX_PROJECTION_COLS; 1/sqrt(k) scale is inherently floating-point"
-    )]
-    let scale = 1.0 / (k as f64).sqrt();
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let mut scores = vec![0.0_f64; n_edges];
-
-    let mut start = 0usize;
-    while start < k {
-        let cols = (k - start).min(batch_cap);
-        let active = &mut batch[..cols * n_nodes];
-        active.fill(0.0);
-
-        // Draw one column at a time from stream 0 so memory stays O(n * batch_cap).
-        for col in 0..cols {
-            let base = col * n_nodes;
-            for &(u, v) in edges {
-                if u == v {
-                    continue;
-                }
-                let gaussian: f64 = StandardNormal.sample(&mut rng);
-                let value = gaussian * scale;
-                active[base + u] += value;
-                active[base + v] -= value;
-            }
-        }
-
-        // Solve L_reg · z_j = y_j in place for each column in this batch (parallel),
-        // reusing per-thread scratch vectors so CG never allocates 4×N per column.
-        active.par_chunks_mut(n_nodes).for_each_init(
-            || CgScratch::new(n_nodes),
-            |scratch, column| {
-                conjugate_gradient_into(
-                    &neighbours,
-                    &degree,
-                    column,
-                    config.max_cg_iters,
-                    config.cg_tol,
-                    scratch,
-                );
-            },
-        );
-
-        // Accumulate ‖Z[u] − Z[v]‖² across this batch's columns.
-        #[allow(
-            clippy::suboptimal_flops,
-            reason = "plain mul+add (no FMA) keeps approx_er golden bit-identical across targets"
-        )]
-        scores
-            .par_iter_mut()
-            .zip(edges.par_iter())
-            .for_each(|(acc, &(u, v))| {
-                if u == v {
-                    return;
-                }
-                let mut batch_sum = 0.0_f64;
-                for col in 0..cols {
-                    let base = col * n_nodes;
-                    let delta = active[base + u] - active[base + v];
-                    batch_sum += delta * delta;
-                }
-                *acc += batch_sum;
-            });
-
-        start += cols;
-    }
-
-    for (score, &(u, v)) in scores.iter_mut().zip(edges.iter()) {
-        if u != v {
-            *score = score.max(RESISTANCE_FLOOR);
-        }
-    }
-    Ok(scores)
+    Ok((batch_cap, batch))
 }
 
-/// Per-thread scratch buffers for [`conjugate_gradient_into`].
+/// Fill `cols` Gaussian-projected incidence columns from stream 0.
+fn fill_projection_batch(
+    active: &mut [f64],
+    n_nodes: usize,
+    cols: usize,
+    edges: &[(usize, usize)],
+    sqrt_weights: Option<&[f64]>,
+    scale: f64,
+    rng: &mut ChaCha8Rng,
+) {
+    active.fill(0.0);
+    for col in 0..cols {
+        let base = col * n_nodes;
+        for (idx, &(u, v)) in edges.iter().enumerate() {
+            if u == v {
+                continue;
+            }
+            let gaussian: f64 = StandardNormal.sample(rng);
+            let w_sqrt = sqrt_weights.map_or(1.0, |sw| sw[idx]);
+            let value = gaussian * scale * w_sqrt;
+            active[base + u] += value;
+            active[base + v] -= value;
+        }
+    }
+}
+
+/// Accumulate `tr(L_w^+) ≈ Σ_j Σ_u (Z[u, j] - Z̄_j)²` over a solved batch.
+#[allow(
+    clippy::suboptimal_flops,
+    reason = "plain mul+add keeps trace accumulation deterministic across targets"
+)]
+fn accumulate_centered_trace(active: &[f64], n_nodes: usize, cols: usize) -> f64 {
+    let inv_n = 1.0 / count_to_f64(n_nodes);
+    let mut acc = 0.0_f64;
+    for col in 0..cols {
+        let slice = &active[col * n_nodes..(col + 1) * n_nodes];
+        let mean = slice.iter().sum::<f64>() * inv_n;
+        let col_sq: f64 = slice.iter().map(|&z| (z - mean) * (z - mean)).sum();
+        acc += col_sq;
+    }
+    acc
+}
+
+/// Accumulate `‖Z[u] − Z[v]‖²` across this batch's solved columns.
+#[allow(
+    clippy::suboptimal_flops,
+    reason = "plain mul+add (no FMA) keeps approx_er golden bit-identical across targets"
+)]
+fn accumulate_edge_scores(
+    scores: &mut [f64],
+    edges: &[(usize, usize)],
+    active: &[f64],
+    n_nodes: usize,
+    cols: usize,
+) {
+    scores
+        .par_iter_mut()
+        .zip(edges.par_iter())
+        .for_each(|(acc, &(u, v))| {
+            if u == v {
+                return;
+            }
+            let mut batch_sum = 0.0_f64;
+            for col in 0..cols {
+                let base = col * n_nodes;
+                let delta = active[base + u] - active[base + v];
+                batch_sum += delta * delta;
+            }
+            *acc += batch_sum;
+        });
+}
+
+/// Per-thread scratch buffers for [`pcg_jacobi_into`].
 struct CgScratch {
     x: Vec<f64>,
     residual: Vec<f64>,
+    precond: Vec<f64>,
     direction: Vec<f64>,
     ap: Vec<f64>,
 }
@@ -272,65 +452,95 @@ impl CgScratch {
         Self {
             x: vec![0.0; n],
             residual: vec![0.0; n],
+            precond: vec![0.0; n],
             direction: vec![0.0; n],
             ap: vec![0.0; n],
         }
     }
 }
 
-/// Solve `(L + reg·I) x = b` by conjugate gradient, writing `x` back into `b`.
+/// Solve `(L_w + reg·I) x = b` by Jacobi-preconditioned conjugate gradient,
+/// writing `x` back into `b`.
 ///
-/// The Laplacian is applied matrix-free: `(L x)[i] = deg(i)·x[i] − Σ_{j∈N(i)} x[j]`.
-/// Iterates until the residual norm drops below `tol` or `max_iters` is reached.
+/// Returns `(iterations_used, converged)` where convergence is checked against
+/// the relative L2 residual `‖r‖₂ ≤ tol · ‖b‖₂`.
 #[allow(
     clippy::suboptimal_flops,
-    reason = "plain mul+add (no FMA) keeps CG rounding identical across platforms"
+    reason = "plain mul+add (no FMA) keeps PCG rounding identical across platforms"
 )]
-fn conjugate_gradient_into(
-    neighbours: &[Vec<usize>],
-    degree: &[f64],
+fn pcg_jacobi_into(
+    lap: &WeightedLaplacian,
     b: &mut [f64],
     max_iters: usize,
     tol: f64,
     scratch: &mut CgScratch,
-) {
+) -> (usize, bool) {
     let n = b.len();
     let matvec = |x: &[f64], out: &mut [f64]| {
         for i in 0..n {
-            let neighbour_sum: f64 = neighbours[i].iter().map(|&j| x[j]).sum();
-            out[i] = (degree[i] + LAPLACIAN_REGULARISATION) * x[i] - neighbour_sum;
+            let neighbour_sum: f64 = lap.neighbours[i].iter().map(|&(j, w)| w * x[j]).sum();
+            out[i] = (lap.degree[i] + lap.reg) * x[i] - neighbour_sum;
         }
     };
     let dot = |a: &[f64], c: &[f64]| -> f64 { a.iter().zip(c).map(|(x, y)| x * y).sum() };
 
     scratch.x.fill(0.0);
-    scratch.residual.copy_from_slice(b); // r = b − A·0
-    scratch.direction.copy_from_slice(b);
-    let mut rs_old = dot(&scratch.residual, &scratch.residual);
+    scratch.residual.copy_from_slice(b);
+    let b_norm = dot(&scratch.residual, &scratch.residual).sqrt();
+    if b_norm == 0.0 {
+        b.copy_from_slice(&scratch.x);
+        return (0, true);
+    }
+    let target = tol * b_norm;
+    if b_norm <= target {
+        b.copy_from_slice(&scratch.x);
+        return (0, true);
+    }
 
-    for _ in 0..max_iters {
-        if rs_old.sqrt() < tol {
-            break;
-        }
+    for i in 0..n {
+        scratch.precond[i] = lap.inv_diag[i] * scratch.residual[i];
+    }
+    scratch.direction.copy_from_slice(&scratch.precond);
+    let mut rz_old = dot(&scratch.residual, &scratch.precond);
+
+    let mut iters = 0usize;
+    let mut converged = false;
+    for step in 1..=max_iters {
+        iters = step;
         matvec(&scratch.direction, &mut scratch.ap);
         let denom = dot(&scratch.direction, &scratch.ap);
         if denom.abs() < f64::MIN_POSITIVE {
+            converged = dot(&scratch.residual, &scratch.residual).sqrt() <= target;
             break;
         }
-        let alpha = rs_old / denom;
+        let alpha = rz_old / denom;
+        let mut res_sq = 0.0_f64;
         for i in 0..n {
             scratch.x[i] += alpha * scratch.direction[i];
             scratch.residual[i] -= alpha * scratch.ap[i];
+            res_sq += scratch.residual[i] * scratch.residual[i];
         }
-        let rs_new = dot(&scratch.residual, &scratch.residual);
-        let beta = rs_new / rs_old;
+        if res_sq.sqrt() <= target {
+            converged = true;
+            break;
+        }
+        let mut rz_new = 0.0_f64;
         for i in 0..n {
-            scratch.direction[i] = scratch.residual[i] + beta * scratch.direction[i];
+            scratch.precond[i] = lap.inv_diag[i] * scratch.residual[i];
+            rz_new += scratch.residual[i] * scratch.precond[i];
         }
-        rs_old = rs_new;
+        if rz_old.abs() < f64::MIN_POSITIVE {
+            break;
+        }
+        let beta = rz_new / rz_old;
+        for i in 0..n {
+            scratch.direction[i] = scratch.precond[i] + beta * scratch.direction[i];
+        }
+        rz_old = rz_new;
     }
 
     b.copy_from_slice(&scratch.x);
+    (iters, converged)
 }
 
 #[cfg(test)]
@@ -444,36 +654,38 @@ mod tests {
 
     #[test]
     fn scores_are_unchanged_by_the_sampling_stream() {
-        // Re-frozen deliberately when approx_er_scores moved to column-major
-        // streaming batches (O(n * 64) memory instead of O(n * k)). The
-        // projection still reads stream 0 exclusively, keeping stream 1 free
-        // for Strategy::Sampled.
+        // Re-frozen deliberately in v0.2.0 when `approx_er_scores_weighted`
+        // switched from unpreconditioned CG to Jacobi-preconditioned CG with
+        // relative residual tolerance `‖r‖₂ ≤ cg_tol · ‖b‖₂` (differences from
+        // the previous golden are ~1e-8 from the different PCG stopping path).
+        // The projection still reads stream 0 exclusively, keeping stream 1
+        // free for Strategy::Sampled and sparsify_spectral.
         let edges = [(0, 1), (0, 2), (1, 2), (2, 3), (3, 4), (3, 5), (4, 5)];
         let cases: [(u64, usize, [u64; 7]); 2] = [
             (
                 1,
                 8,
                 [
-                    0x3ff1_7013_5b46_28a2,
-                    0x3fec_b533_36f7_46c5,
-                    0x3ff1_708d_1910_dfd5,
-                    0x4000_dccf_4a89_a05e,
-                    0x3fd5_9164_51a9_cf24,
-                    0x3fed_f6f5_ca2f_4162,
-                    0x3fe2_ab92_ff46_8513,
+                    0x3ff1_7013_5b46_28d6,
+                    0x3fec_b533_3200_92bc,
+                    0x3ff1_708d_16cc_33f2,
+                    0x4000_dccf_4a89_a0fa,
+                    0x3fd5_9164_4e95_1416,
+                    0x3fed_f6f5_c596_a2bb,
+                    0x3fe2_ab92_ff46_860a,
                 ],
             ),
             (
                 7,
                 4,
                 [
-                    0x3fdc_5b90_91aa_ea30,
-                    0x3fdb_4e90_d7a6_a1d8,
-                    0x3fd8_a082_b98e_0518,
-                    0x3fe7_0e2b_6c82_56d5,
-                    0x3fca_a194_a471_d0e3,
-                    0x3fd0_f0bf_4037_a5c5,
-                    0x3fdb_058d_f924_2460,
+                    0x3fdc_5b90_91aa_ea7f,
+                    0x3fdb_4e90_d35f_70a3,
+                    0x3fd8_a082_b4ed_8042,
+                    0x3fe7_0e2b_6c82_6efd,
+                    0x3fca_a194_9dd1_4db8,
+                    0x3fd0_f0bf_3f6c_5693,
+                    0x3fdb_058d_f924_2534,
                 ],
             ),
         ];
@@ -489,8 +701,88 @@ mod tests {
                 .iter()
                 .map(|score| score.to_bits())
                 .collect();
-            assert_eq!(got, want, "seed {seed}, max_dim {max_dim}");
+            assert_eq!(got, want, "seed {seed}, max_dim {max_dim}: {got:#018x?}");
         }
+    }
+
+    #[test]
+    fn weighted_er_matches_inverse_weight_on_path() {
+        // On a tree/path, exact R_eff(e) = 1 / w_e for every edge e.
+        let edges = [(0, 1), (1, 2), (2, 3)];
+        let weights = [0.5, 2.0, 4.0];
+        let config = ApproxErConfig {
+            epsilon: 0.08,
+            seed: 123,
+            max_dim: Some(512),
+            ..ApproxErConfig::default()
+        };
+        let out = approx_er_scores_weighted(4, &edges, Some(&weights), &config).unwrap();
+        assert!(out.diagnostics.converged);
+        assert_eq!(out.diagnostics.unconverged_cols, 0);
+        for (i, &w) in weights.iter().enumerate() {
+            let exact = 1.0 / w;
+            let rel = (out.scores[i] - exact).abs() / exact;
+            assert!(
+                rel < 0.15,
+                "edge {i}: got {}, expected {exact} (rel err {rel})",
+                out.scores[i]
+            );
+        }
+    }
+
+    #[test]
+    fn total_effective_resistance_matches_kn_pn_and_none_when_disconnected() {
+        // Complete graph K_10: exact R_tot = n - 1 = 9.0.
+        let n = 10;
+        let mut kn = Vec::new();
+        for u in 0..n {
+            for v in (u + 1)..n {
+                kn.push((u, v));
+            }
+        }
+        let cfg = ApproxErConfig {
+            epsilon: 0.1,
+            seed: 7,
+            max_dim: Some(256),
+            ..ApproxErConfig::default()
+        };
+        let complete_out = approx_er_scores_weighted(n, &kn, None, &cfg).unwrap();
+        let complete_r = complete_out.total_effective_resistance.unwrap();
+        assert!(
+            ((complete_r - 9.0) / 9.0).abs() < 0.15,
+            "K_10 R_tot got {complete_r}, expected ~9.0"
+        );
+
+        // Path P_8: exact R_tot = n*(n^2 - 1)/6 = 8*63/6 = 84.0.
+        let path: Vec<(usize, usize)> = (0..7).map(|i| (i, i + 1)).collect();
+        let path_out = approx_er_scores_weighted(8, &path, None, &cfg).unwrap();
+        let path_r = path_out.total_effective_resistance.unwrap();
+        assert!(
+            ((path_r - 84.0) / 84.0).abs() < 0.15,
+            "P_8 R_tot got {path_r}, expected ~84.0"
+        );
+
+        // Disconnected graph: R_tot is undefined (None), never fabricated.
+        let disc = [(0, 1), (2, 3)];
+        let out_disc = approx_er_scores_weighted(4, &disc, None, &cfg).unwrap();
+        assert!(out_disc.total_effective_resistance.is_none());
+    }
+
+    #[test]
+    fn diagnostics_flag_unconverged_when_budget_is_tiny() {
+        let path: Vec<(usize, usize)> = (0..49).map(|i| (i, i + 1)).collect();
+        let cfg = ApproxErConfig {
+            epsilon: 0.3,
+            seed: 5,
+            max_cg_iters: 2,
+            cg_tol: 1e-12,
+            max_dim: Some(8),
+        };
+        let out = approx_er_scores_weighted(50, &path, None, &cfg).unwrap();
+        assert!(!out.diagnostics.converged);
+        assert!(out.diagnostics.unconverged_cols > 0);
+        assert_eq!(out.diagnostics.max_iters_reached, 2);
+        assert_eq!(out.diagnostics.projection_dim, 8);
     }
 
     #[test]

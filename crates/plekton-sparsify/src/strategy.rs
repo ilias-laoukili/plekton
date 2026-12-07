@@ -96,6 +96,15 @@ pub enum Guard {
     /// ⌊39 · 0.5⌋ = 19 on that path. Compare methods at an equal edge budget
     /// with [`Guard::Off`], or count the edges actually kept.
     Isolates,
+    /// Preserve every connected component of the input graph by restoring a
+    /// maximum-score spanning forest across any components split by the
+    /// selection (Kruskal's algorithm over unselected edges, ties broken by
+    /// ascending edge index).
+    ///
+    /// As with [`Guard::Isolates`], restored edges come on top of the
+    /// strategy's budget, so the kept count may exceed `⌊retention_ratio · E⌋`
+    /// whenever the requested budget is below `n_nodes - n_components`.
+    Forest,
 }
 
 /// A structural (or feature) edge-scoring metric, dispatched to

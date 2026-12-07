@@ -61,16 +61,21 @@
 
 pub mod approx_er;
 pub mod backbone;
+pub mod disparity;
+pub mod spectral;
 pub mod strategy;
 
 mod ops;
 
 pub use approx_er::{
-    approx_er_scores, ApproxErConfig, MAX_PROJECTION_COLS, MAX_PROJECTION_ENTRIES,
+    approx_er_scores, approx_er_scores_weighted, ApproxErConfig, ApproxErDiagnostics,
+    ApproxErOutput, MAX_PROJECTION_COLS, MAX_PROJECTION_ENTRIES,
 };
 pub use backbone::{
     metric_backbone, proximity_to_distance, proximity_to_distance_with, ProximityTransform,
 };
+pub use disparity::{disparity_filter, DisparityResult, MultipleTestingCorrection};
+pub use spectral::{sparsify_spectral, SpectralMode, SpectralSparsifyResult};
 pub use strategy::{Guard, Metric, Strategy};
 
 use std::cmp::Ordering;
@@ -141,6 +146,23 @@ pub enum SparsifyError {
         /// Expected length `n_nodes * feat_dim`.
         expected: usize,
     },
+    /// An edge weight was non-finite or `<= 0`.
+    #[error("edge weight must be finite and > 0, got {0}")]
+    InvalidWeight(f64),
+    /// The `weights` slice length did not match the number of edges.
+    #[error("weights length ({weights}) does not match edge count ({edges})")]
+    WeightsLengthMismatch {
+        /// Number of weights supplied.
+        weights: usize,
+        /// Number of edges supplied.
+        edges: usize,
+    },
+    /// Disparity filter significance level `alpha` was outside `(0, 1]`.
+    #[error("alpha must be finite and in (0, 1], got {0}")]
+    InvalidAlpha(f64),
+    /// Spectral with-replacement sample count was zero.
+    #[error("num_samples must be >= 1, got {0}")]
+    InvalidSampleCount(usize),
 }
 
 /// Verify every edge endpoint is strictly below `n_nodes`.
@@ -260,6 +282,7 @@ pub fn sparsify(
     match guard {
         Guard::Off => {}
         Guard::Isolates => restore_isolates(n_nodes, edges, scores, &mut mask),
+        Guard::Forest => restore_forest(n_nodes, edges, scores, &mut mask),
     }
 
     let kept_edges = edges
@@ -402,6 +425,63 @@ fn restore_isolates(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], ma
                     }
                 }
             }
+        }
+    }
+}
+
+/// [`Guard::Forest`]: restore a maximum-score spanning forest across any
+/// connected components broken by the selection (Kruskal's algorithm with
+/// deterministic tie-breaking by ascending edge index).
+fn restore_forest(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], mask: &mut [bool]) {
+    const fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            let grand = parent[parent[x]];
+            parent[x] = grand;
+            x = grand;
+        }
+        x
+    }
+
+    if n_nodes == 0 || edges.is_empty() {
+        return;
+    }
+    let mut parent: Vec<usize> = (0..n_nodes).collect();
+    let mut rank = vec![0u8; n_nodes];
+
+    let mut union = |a: usize, b: usize| -> bool {
+        let ra = find(&mut parent, a);
+        let rb = find(&mut parent, b);
+        if ra == rb {
+            return false;
+        }
+        if rank[ra] < rank[rb] {
+            parent[ra] = rb;
+        } else {
+            parent[rb] = ra;
+            if rank[ra] == rank[rb] {
+                rank[ra] = rank[ra].saturating_add(1);
+            }
+        }
+        true
+    };
+
+    let mut unselected: Vec<usize> = Vec::new();
+    for (idx, &(u, v)) in edges.iter().enumerate() {
+        if u == v {
+            continue;
+        }
+        if mask[idx] {
+            union(u, v);
+        } else {
+            unselected.push(idx);
+        }
+    }
+
+    unselected.sort_by(|&a, &b| ops::cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b)));
+    for idx in unselected {
+        let (u, v) = edges[idx];
+        if union(u, v) {
+            mask[idx] = true;
         }
     }
 }
@@ -663,5 +743,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(da.kept_mask, vec![false, true, false, true]);
+    }
+
+    #[test]
+    fn forest_guard_preserves_connected_components_and_prefers_high_scores() {
+        // 40-node path: aggressive threshold breaks it into 20 components under
+        // Guard::Isolates, but Guard::Forest must keep all 39 edges (1 component).
+        let path: Vec<(usize, usize)> = (0..39).map(|i| (i, i + 1)).collect();
+        let scores: Vec<f64> = (0..39)
+            .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let strategy = Strategy::Threshold {
+            retention_ratio: 0.25,
+            keep_lowest: false,
+        };
+        let res = sparsify(40, &path, &scores, &strategy, Guard::Forest).unwrap();
+        assert_eq!(
+            plekton_metrics::components::count_components(40, &res.kept_edges),
+            1
+        );
+        assert_eq!(res.kept_edges.len(), 39);
+
+        // Two disconnected triangles (2 components): Guard::Forest keeps a spanning
+        // forest of at least 4 edges preserving exactly 2 components and preferring
+        // the highest-scoring edges in each triangle.
+        let two_tris = [(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5)];
+        let tri_scores = [0.9, 0.8, 0.1, 0.2, 0.95, 0.85];
+        let res2 = sparsify(
+            6,
+            &two_tris,
+            &tri_scores,
+            &Strategy::Threshold {
+                retention_ratio: 0.2, // budget = 1 edge
+                keep_lowest: false,
+            },
+            Guard::Forest,
+        )
+        .unwrap();
+        assert_eq!(
+            plekton_metrics::components::count_components(6, &res2.kept_edges),
+            2
+        );
+        assert_eq!(res2.kept_edges.len(), 4);
+        assert!(!res2.kept_mask[2], "lowest edge in triangle 1 dropped");
+        assert!(!res2.kept_mask[3], "lowest edge in triangle 2 dropped");
     }
 }

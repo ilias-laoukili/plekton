@@ -121,8 +121,21 @@ def test_the_isolates_guard_does_not_keep_a_path_connected() -> None:
 def test_an_unknown_guard_is_refused() -> None:
     """A guard that does not exist is refused, not ignored."""
     scores = sparsify.similarity_scores(GRAPH, "jaccard")
-    with pytest.raises(ValueError, match=r"unknown guard 'forest' \(expected none, isolates\)"):
-        sparsify.select_mask(GRAPH, scores, "threshold", retention_ratio=0.5, guard="forest")
+    with pytest.raises(
+        ValueError,
+        match=r"unknown guard 'bogus' \(expected none, isolates, forest\)",
+    ):
+        sparsify.select_mask(GRAPH, scores, "threshold", retention_ratio=0.5, guard="bogus")  # type: ignore[arg-type]
+
+
+def test_forest_guard_preserves_connected_components_on_path() -> None:
+    """``guard="forest"`` restores a spanning forest so the path stays connected."""
+    path = plekton.Graph([(i, i + 1) for i in range(_PATH_NODES - 1)], n_nodes=_PATH_NODES)
+    scores = np.array([1.0 if i % 2 == 0 else 0.0 for i in range(path.n_edges)])
+    keep = sparsify.select_mask(path, scores, "threshold", retention_ratio=0.25, guard="forest")
+    sparse = path.edge_subgraph(keep)
+    assert plekton.metrics.components(sparse) == 1
+    assert sparse.n_edges == _PATH_NODES - 1
 
 
 def test_the_old_keyword_is_gone() -> None:
@@ -289,3 +302,109 @@ def test_degree_aware_sampled_keep_lowest_max_dim_and_nan_backbone() -> None:
     )
     with pytest.raises(ValueError, match="finite"):
         sparsify.similarity_scores(GRAPH, "feature_cosine", features=bad_feats)
+
+
+def test_weighted_approx_er_diagnostics_and_warning() -> None:
+    """Weighted ER uses graph.weights, reports diagnostics, and warns on non-convergence."""
+    path_edges = np.array([[0, 1], [1, 2], [2, 3]], dtype=np.int64)
+    weights = np.array([0.5, 2.0, 4.0], dtype=np.float64)
+    g = plekton.Graph(path_edges, n_nodes=4, weights=weights)
+    scores, diag = sparsify.approx_effective_resistance(
+        g,
+        epsilon=0.08,
+        max_dim=512,
+        seed=123,
+        return_diagnostics=True,
+    )
+    assert diag["converged"] is True
+    assert diag["unconverged_cols"] == 0
+    assert diag["total_effective_resistance"] is not None
+    expected = 1.0 / weights
+    np.testing.assert_allclose(scores, expected, rtol=0.15)
+
+    # Disconnected graph has total_effective_resistance=None, never 0.0.
+    disc = plekton.Graph([[0, 1], [2, 3]], n_nodes=4)
+    _, disc_diag = sparsify.approx_effective_resistance(
+        disc,
+        max_dim=16,
+        seed=1,
+        return_diagnostics=True,
+    )
+    assert disc_diag["total_effective_resistance"] is None
+
+    # Tiny CG budget triggers RuntimeWarning when return_diagnostics=False.
+    long_path = plekton.Graph([(i, i + 1) for i in range(49)], n_nodes=50)
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        sparsify.approx_effective_resistance(
+            long_path,
+            max_dim=8,
+            max_cg_iters=2,
+            cg_tol=1e-12,
+            seed=5,
+        )
+
+
+def test_spectral_sparsify_returns_weighted_graph_and_matches_weights_helper() -> None:
+    """Spectral sparsification returns a weighted Graph preserving labels/x and unbiased weights."""
+    g = plekton.generate_sbm(60, 2, 0.35, 0.05, seed=11)
+    sparse = sparsify.spectral_sparsify(
+        g,
+        0.5,
+        mode="independent",
+        epsilon=0.25,
+        max_dim=64,
+        seed=11,
+    )
+    mask, kept_w = sparsify.spectral_sparsify_weights(
+        g,
+        0.5,
+        mode="independent",
+        epsilon=0.25,
+        max_dim=64,
+        seed=11,
+    )
+    assert isinstance(sparse, plekton.Graph)
+    assert sparse.n_nodes == g.n_nodes
+    assert sparse.labels is not None
+    assert sparse.weights is not None
+    np.testing.assert_array_equal(sparse.edges, g.edges[mask])
+    np.testing.assert_array_equal(sparse.weights, kept_w)
+    assert np.all(sparse.weights > 0.0)
+
+    # With-replacement mode and error paths.
+    sparse_wr = sparsify.spectral_sparsify(
+        g,
+        0.5,
+        mode="with_replacement",
+        num_samples=80,
+        max_dim=32,
+        seed=11,
+    )
+    assert sparse_wr.weights is not None
+    assert sparse_wr.n_edges <= 80
+    with pytest.raises(ValueError, match="num_samples"):
+        sparsify.spectral_sparsify(g, 0.5, mode="independent", num_samples=10, seed=1)
+
+
+def test_disparity_filter_mask_analytic_and_corrections() -> None:
+    """Disparity filter matches Serrano et al. analytic p-values and corrections."""
+    edges = np.array([[0, 1], [0, 2], [0, 3], [0, 4]], dtype=np.int64)
+    weights = np.array([97.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    g = plekton.Graph(edges, n_nodes=5, weights=weights)
+
+    mask, pvals, adj = sparsify.disparity_filter_mask(
+        g,
+        alpha=0.05,
+        correction="bh",
+        return_pvalues=True,
+    )
+    assert mask.tolist() == [True, False, False, False]
+    assert pvals[0] == pytest.approx(0.03**3, rel=1e-12)
+    assert adj[0] == pytest.approx(4.0 * (0.03**3), rel=1e-12)
+
+    mask_bonf = sparsify.disparity_filter_mask(g, alpha=0.05, correction="bonferroni")
+    assert mask_bonf.tolist() == [True, False, False, False]
+
+    unweighted = plekton.Graph(edges, n_nodes=5)
+    with pytest.raises(ValueError, match="weights"):
+        sparsify.disparity_filter_mask(unweighted, alpha=0.05)

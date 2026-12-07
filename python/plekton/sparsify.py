@@ -20,11 +20,12 @@ algorithms.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+import warnings
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
-from plekton._graph import Graph, as_graph
+from plekton._graph import Graph, as_graph, trusted_graph
 from plekton._plekton import sparsify as _ext
 from plekton._seed import resolve_seed
 
@@ -33,15 +34,33 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 __all__ = [
     "approx_effective_resistance",
+    "disparity_filter_mask",
     "metric_backbone_mask",
     "select_mask",
     "similarity_scores",
+    "spectral_sparsify",
+    "spectral_sparsify_weights",
 ]
 
 
 def _f64(values: npt.ArrayLike) -> np.ndarray:
     """Coerce a per-edge score/distance vector to contiguous ``float64``."""
     return np.ascontiguousarray(values, dtype=np.float64)
+
+
+def _warn_unconverged(
+    caller: str,
+    *,
+    unconverged_cols: int,
+    projection_dim: int,
+    max_cg_iters: int,
+) -> None:
+    msg = (
+        f"{caller}: Jacobi-preconditioned CG did not converge on "
+        f"{unconverged_cols}/{projection_dim} projected columns within "
+        f"max_cg_iters={max_cg_iters}; raise max_cg_iters or pass return_diagnostics=True"
+    )
+    warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
 
 def similarity_scores(
@@ -72,33 +91,94 @@ def similarity_scores(
     return _ext.similarity_scores(g.edges, g.n_nodes, metric, feats)
 
 
+@overload
 def approx_effective_resistance(
     graph: Graph | npt.ArrayLike,
     *,
+    weights: npt.ArrayLike | None = None,
     epsilon: float = 0.3,
     seed: int | None = None,
     max_dim: int | None = None,
+    max_cg_iters: int = 500,
+    cg_tol: float = 1e-6,
+    return_diagnostics: Literal[False] = False,
     n_nodes: int | None = None,
-) -> np.ndarray:
+) -> np.ndarray: ...
+
+
+@overload
+def approx_effective_resistance(
+    graph: Graph | npt.ArrayLike,
+    *,
+    weights: npt.ArrayLike | None = None,
+    epsilon: float = 0.3,
+    seed: int | None = None,
+    max_dim: int | None = None,
+    max_cg_iters: int = 500,
+    cg_tol: float = 1e-6,
+    return_diagnostics: Literal[True],
+    n_nodes: int | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]: ...
+
+
+def approx_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL & PCG solver controls
+    graph: Graph | npt.ArrayLike,
+    *,
+    weights: npt.ArrayLike | None = None,
+    epsilon: float = 0.3,
+    seed: int | None = None,
+    max_dim: int | None = None,
+    max_cg_iters: int = 500,
+    cg_tol: float = 1e-6,
+    return_diagnostics: bool = False,
+    n_nodes: int | None = None,
+) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
     """Per-edge approximate effective resistance (Spielman-Srivastava).
 
+    Uses Jacobi-preconditioned conjugate gradient on the (optionally weighted)
+    graph Laplacian ``L_w = D_w - W``. When ``weights`` is ``None`` and
+    ``graph`` carries ``graph.weights``, those positive edge conductances are
+    used automatically.
+
     ``epsilon`` controls the Johnson-Lindenstrauss approximation error;
-    ``max_dim`` optionally caps the projection dimension ``k`` so the method
-    stays fast on large graphs (lower ``k`` trades ranking accuracy for speed:
-    e.g. default ``k`` gives ~2–3% median relative error vs ~12% at
-    ``max_dim=64``). Returns ``float64[E]`` (higher = more critical edge).
-    ``seed=None`` draws a seed; pass one to reproduce the scores. Raises
-    ``ValueError`` if ``epsilon`` is not a finite number ``> 0``, or if it is so
-    small that the projection cannot be allocated.
+    ``max_dim`` optionally caps the projection dimension ``k``. When
+    ``return_diagnostics=True``, returns ``(scores, diagnostics)`` where
+    ``diagnostics`` reports ``converged``, ``unconverged_cols``,
+    ``max_iters_reached``, ``projection_dim``, and
+    ``total_effective_resistance`` (``None`` when disconnected or ``n < 2``).
+    When ``return_diagnostics=False``, emits a ``RuntimeWarning`` if any PCG
+    column did not converge within ``max_cg_iters``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.approx_effective_resistance")
-    return _ext.approx_effective_resistance(
-        g.edges,
-        g.n_nodes,
-        epsilon,
-        resolve_seed(seed),
-        max_dim,
+    w = g.weights if weights is None else _f64(weights)
+    scores, total_er, converged, unconverged, max_iters, k = (
+        _ext.approx_effective_resistance_weighted(
+            g.edges,
+            g.n_nodes,
+            w,
+            epsilon,
+            resolve_seed(seed),
+            max_dim,
+            max_cg_iters,
+            cg_tol,
+        )
     )
+    if return_diagnostics:
+        return scores, {
+            "converged": converged,
+            "unconverged_cols": unconverged,
+            "max_iters_reached": max_iters,
+            "projection_dim": k,
+            "total_effective_resistance": total_er,
+        }
+    if not converged:
+        _warn_unconverged(
+            "sparsify.approx_effective_resistance",
+            unconverged_cols=unconverged,
+            projection_dim=k,
+            max_cg_iters=max_cg_iters,
+        )
+    return scores
 
 
 def select_mask(  # noqa: PLR0913 - the graph, the score, and the selection policy, which vary independently
@@ -110,7 +190,7 @@ def select_mask(  # noqa: PLR0913 - the graph, the score, and the selection poli
     keep_lowest: bool = False,
     min_per_node: int = 1,
     seed: int | None = None,
-    guard: Literal["none", "isolates"] = "isolates",
+    guard: Literal["none", "isolates", "forest"] = "isolates",
     n_nodes: int | None = None,
 ) -> np.ndarray:
     """Select edges under ``strategy``; return a ``bool[E]`` keep-mask.
@@ -121,23 +201,21 @@ def select_mask(  # noqa: PLR0913 - the graph, the score, and the selection poli
     (threshold), ``min_per_node`` (degree_aware), ``seed`` (sampled; ``None``
     draws one).
 
-    ``"sampled"`` draws edges without replacement, favouring high scores: an
-    edge's chance of being kept grows with its score but is not proportional to
-    it. The kept edges are not reweighted, so sampling by
-    :func:`approx_effective_resistance` carries no spectral guarantee. Sampling
-    reads its own random stream, so the seed given to
-    :func:`approx_effective_resistance` can be reused here without reusing its
-    draws.
+    ``"sampled"`` draws edges without replacement, favouring high scores without
+    reweighting; for true spectral sparsification with unbiased reweighting, use
+    :func:`spectral_sparsify`.
 
-    ``guard`` repairs the selection afterwards. With ``"isolates"`` (the default),
-    every node that had an edge gets its highest-scoring one back if the selection
-    dropped them all, so no node is left isolated; ``"none"`` keeps the selection
-    as it is. The guard does not keep the graph connected: the kept edges can
-    still split it into several components. The edges it restores come on top of
-    the strategy's target, so the mask can keep more edges than
-    ``retention_ratio`` asks for (20 instead of 19 on a 40-node path at ``0.5``);
-    to compare methods at an equal edge budget, use ``guard="none"`` or count
-    ``mask.sum()``. Apply the mask with ``graph.edge_subgraph(mask)``.
+    ``guard`` repairs the selection afterwards:
+
+    - ``"none"``: keep the raw selection as is.
+    - ``"isolates"`` (default): restore the highest-scoring incident edge for
+      every node that would otherwise become isolated (does not preserve
+      connectedness).
+    - ``"forest"``: restore a maximum-score spanning forest across every
+      connected component broken by the selection (Kruskal's algorithm with
+      deterministic edge-index tie-breaking), preserving the exact number of
+      connected components. May exceed ``retention_ratio`` when the requested
+      budget is smaller than ``n_nodes - n_components``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.select_mask")
     return _ext.select_mask(
@@ -151,6 +229,206 @@ def select_mask(  # noqa: PLR0913 - the graph, the score, and the selection poli
         resolve_seed(seed),
         guard,
     )
+
+
+@overload
+def spectral_sparsify_weights(
+    graph: Graph | npt.ArrayLike,
+    retention_ratio: float,
+    *,
+    weights: npt.ArrayLike | None = None,
+    mode: Literal["independent", "with_replacement"] = "independent",
+    num_samples: int | None = None,
+    epsilon: float = 0.3,
+    seed: int | None = None,
+    max_dim: int | None = None,
+    max_cg_iters: int = 500,
+    cg_tol: float = 1e-6,
+    return_diagnostics: Literal[False] = False,
+    n_nodes: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+@overload
+def spectral_sparsify_weights(
+    graph: Graph | npt.ArrayLike,
+    retention_ratio: float,
+    *,
+    weights: npt.ArrayLike | None = None,
+    mode: Literal["independent", "with_replacement"] = "independent",
+    num_samples: int | None = None,
+    epsilon: float = 0.3,
+    seed: int | None = None,
+    max_dim: int | None = None,
+    max_cg_iters: int = 500,
+    cg_tol: float = 1e-6,
+    return_diagnostics: Literal[True],
+    n_nodes: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]: ...
+
+
+def spectral_sparsify_weights(  # noqa: PLR0913 - spectral mode + JL/PCG controls
+    graph: Graph | npt.ArrayLike,
+    retention_ratio: float,
+    *,
+    weights: npt.ArrayLike | None = None,
+    mode: Literal["independent", "with_replacement"] = "independent",
+    num_samples: int | None = None,
+    epsilon: float = 0.3,
+    seed: int | None = None,
+    max_dim: int | None = None,
+    max_cg_iters: int = 500,
+    cg_tol: float = 1e-6,
+    return_diagnostics: bool = False,
+    n_nodes: int | None = None,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Spielman-Srivastava spectral sparsification returning ``(mask, kept_weights)``.
+
+    Samples edges proportional to leverage ``w_e * R_eff(e)`` and reweights
+    retained edges so that ``E[L_sparse] = L`` exactly. ``kept_weights`` is a
+    1D ``float64`` array aligned with ``graph.edges[mask]``.
+    """
+    g = as_graph(graph, n_nodes, caller="sparsify.spectral_sparsify_weights")
+    w = g.weights if weights is None else _f64(weights)
+    mask, kept_weights, converged, unconverged, max_iters, k = _ext.spectral_sparsify(
+        g.edges,
+        g.n_nodes,
+        w,
+        retention_ratio,
+        mode,
+        num_samples,
+        epsilon,
+        resolve_seed(seed),
+        max_dim,
+        max_cg_iters,
+        cg_tol,
+    )
+    if return_diagnostics:
+        return (
+            mask,
+            kept_weights,
+            {
+                "converged": converged,
+                "unconverged_cols": unconverged,
+                "max_iters_reached": max_iters,
+                "projection_dim": k,
+            },
+        )
+    if not converged:
+        _warn_unconverged(
+            "sparsify.spectral_sparsify_weights",
+            unconverged_cols=unconverged,
+            projection_dim=k,
+            max_cg_iters=max_cg_iters,
+        )
+    return mask, kept_weights
+
+
+def spectral_sparsify(  # noqa: PLR0913 - spectral mode + JL/PCG controls
+    graph: Graph | npt.ArrayLike,
+    retention_ratio: float,
+    *,
+    weights: npt.ArrayLike | None = None,
+    mode: Literal["independent", "with_replacement"] = "independent",
+    num_samples: int | None = None,
+    epsilon: float = 0.3,
+    seed: int | None = None,
+    max_dim: int | None = None,
+    max_cg_iters: int = 500,
+    cg_tol: float = 1e-6,
+    n_nodes: int | None = None,
+) -> Graph:
+    """Spielman-Srivastava spectral sparsification returning a weighted :class:`~plekton.Graph`.
+
+    Preserves all nodes, labels, features, and selected ``edge_attrs`` while
+    storing the unbiased reweighted positive weights on ``result.weights``.
+    """
+    g = as_graph(graph, n_nodes, caller="sparsify.spectral_sparsify")
+    mask, kept_weights = spectral_sparsify_weights(
+        g,
+        retention_ratio,
+        weights=weights,
+        mode=mode,
+        num_samples=num_samples,
+        epsilon=epsilon,
+        seed=seed,
+        max_dim=max_dim,
+        max_cg_iters=max_cg_iters,
+        cg_tol=cg_tol,
+        return_diagnostics=False,
+    )
+    return trusted_graph(
+        np.ascontiguousarray(g.edges[mask]),
+        g.n_nodes,
+        labels=g.labels,
+        x=g.x,
+        weights=kept_weights,
+        directed=False,
+        edge_attrs={k: np.ascontiguousarray(v[mask]) for k, v in g.edge_attrs.items()},
+    )
+
+
+@overload
+def disparity_filter_mask(
+    graph: Graph | npt.ArrayLike,
+    alpha: float = 0.05,
+    *,
+    weights: npt.ArrayLike | None = None,
+    correction: Literal["none", "bonferroni", "bh"] = "none",
+    return_pvalues: Literal[False] = False,
+    n_nodes: int | None = None,
+) -> np.ndarray: ...
+
+
+@overload
+def disparity_filter_mask(
+    graph: Graph | npt.ArrayLike,
+    alpha: float = 0.05,
+    *,
+    weights: npt.ArrayLike | None = None,
+    correction: Literal["none", "bonferroni", "bh"] = "none",
+    return_pvalues: Literal[True],
+    n_nodes: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+
+
+def disparity_filter_mask(
+    graph: Graph | npt.ArrayLike,
+    alpha: float = 0.05,
+    *,
+    weights: npt.ArrayLike | None = None,
+    correction: Literal["none", "bonferroni", "bh"] = "none",
+    return_pvalues: bool = False,
+    n_nodes: int | None = None,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Disparity filter backbone mask for weighted undirected graphs.
+
+    Implements Serrano, Boguñá & Vespignani (*PNAS* 106(16), 6483-6488, 2009,
+    https://doi.org/10.1073/pnas.0808904106). Uses ``weights`` if provided,
+    otherwise ``graph.weights``; raises ``ValueError`` if neither is supplied.
+
+    ``correction`` selects multiple-testing adjustment: ``"none"`` (default),
+    ``"bonferroni"``, or ``"bh"`` (Benjamini-Hochberg FDR). Set
+    ``return_pvalues=True`` to return ``(mask, p_values, adjusted_p_values)``.
+    """
+    g = as_graph(graph, n_nodes, caller="sparsify.disparity_filter_mask")
+    w = g.weights if weights is None else _f64(weights)
+    if w is None:
+        msg = (
+            "sparsify.disparity_filter_mask requires positive edge weights "
+            "(pass weights= or a weighted Graph)"
+        )
+        raise ValueError(msg)
+    mask, p_values, adjusted_p_values = _ext.disparity_filter(
+        g.edges,
+        g.n_nodes,
+        w,
+        alpha,
+        correction,
+    )
+    if return_pvalues:
+        return mask, p_values, adjusted_p_values
+    return mask
 
 
 def metric_backbone_mask(

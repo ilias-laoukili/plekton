@@ -10,8 +10,10 @@
 use ndarray::Array1;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use plekton_sparsify::{
-    approx_er_scores, metric_backbone as backbone_select, proximity_to_distance_with, score_edges,
-    sparsify, ApproxErConfig, Guard, Metric, ProximityTransform, SparsifyError, Strategy,
+    approx_er_scores, approx_er_scores_weighted, disparity_filter as disparity_select,
+    metric_backbone as backbone_select, proximity_to_distance_with, score_edges, sparsify,
+    sparsify_spectral, ApproxErConfig, Guard, Metric, MultipleTestingCorrection,
+    ProximityTransform, SparsifyError, SpectralMode, Strategy,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
@@ -110,6 +112,192 @@ fn approx_effective_resistance<'py>(
     Ok(Array1::from(scores).into_pyarray(py))
 }
 
+type ApproxErPyOutput<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Option<f64>,
+    bool,
+    usize,
+    usize,
+    usize,
+);
+
+#[pyfunction]
+#[pyo3(signature = (edges, n_nodes, weights, epsilon, seed, max_dim, max_cg_iters, cg_tol))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat PyO3 binding mirroring ApproxErConfig + optional weights"
+)]
+fn approx_effective_resistance_weighted<'py>(
+    py: Python<'py>,
+    edges: PyReadonlyArray2<'py, i64>,
+    n_nodes: usize,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    epsilon: f64,
+    seed: u64,
+    max_dim: Option<usize>,
+    max_cg_iters: usize,
+    cg_tol: f64,
+) -> PyResult<ApproxErPyOutput<'py>> {
+    let edge_pairs = read_edges(&edges, n_nodes)?;
+    let weight_vec = match weights {
+        Some(ref w) => Some(
+            w.as_slice()
+                .map_err(|_| PyValueError::new_err("weights must be C-contiguous"))?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let config = ApproxErConfig {
+        epsilon,
+        seed,
+        max_cg_iters,
+        cg_tol,
+        max_dim,
+    };
+    let out = py
+        .allow_threads(|| {
+            approx_er_scores_weighted(n_nodes, &edge_pairs, weight_vec.as_deref(), &config)
+        })
+        .map_err(|e| map_err(&e))?;
+    let diag = out.diagnostics;
+    Ok((
+        Array1::from(out.scores).into_pyarray(py),
+        out.total_effective_resistance,
+        diag.converged,
+        diag.unconverged_cols,
+        diag.max_iters_reached,
+        diag.projection_dim,
+    ))
+}
+
+type SpectralPyOutput<'py> = (
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<f64>>,
+    bool,
+    usize,
+    usize,
+    usize,
+);
+
+#[pyfunction]
+#[pyo3(signature = (
+    edges, n_nodes, weights, retention_ratio, mode, num_samples,
+    epsilon, seed, max_dim, max_cg_iters, cg_tol
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat PyO3 binding for Spielman–Srivastava spectral sparsification"
+)]
+fn spectral_sparsify<'py>(
+    py: Python<'py>,
+    edges: PyReadonlyArray2<'py, i64>,
+    n_nodes: usize,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    retention_ratio: f64,
+    mode: &str,
+    num_samples: Option<usize>,
+    epsilon: f64,
+    seed: u64,
+    max_dim: Option<usize>,
+    max_cg_iters: usize,
+    cg_tol: f64,
+) -> PyResult<SpectralPyOutput<'py>> {
+    let edge_pairs = read_edges(&edges, n_nodes)?;
+    let weight_vec = match weights {
+        Some(ref w) => Some(
+            w.as_slice()
+                .map_err(|_| PyValueError::new_err("weights must be C-contiguous"))?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let spectral_mode = match mode {
+        "independent" => {
+            if num_samples.is_some() {
+                return Err(PyValueError::new_err(
+                    "num_samples is only valid when mode='with_replacement'",
+                ));
+            }
+            SpectralMode::Independent
+        }
+        "with_replacement" => SpectralMode::WithReplacement { num_samples },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown mode '{other}' (expected independent, with_replacement)"
+            )));
+        }
+    };
+    let config = ApproxErConfig {
+        epsilon,
+        seed,
+        max_cg_iters,
+        cg_tol,
+        max_dim,
+    };
+    let res = py
+        .allow_threads(|| {
+            sparsify_spectral(
+                n_nodes,
+                &edge_pairs,
+                weight_vec.as_deref(),
+                retention_ratio,
+                spectral_mode,
+                &config,
+            )
+        })
+        .map_err(|e| map_err(&e))?;
+    let diag = res.diagnostics;
+    Ok((
+        Array1::from(res.kept_mask).into_pyarray(py),
+        Array1::from(res.kept_weights).into_pyarray(py),
+        diag.converged,
+        diag.unconverged_cols,
+        diag.max_iters_reached,
+        diag.projection_dim,
+    ))
+}
+
+type DisparityPyOutput<'py> = (
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+);
+
+#[pyfunction]
+#[pyo3(signature = (edges, n_nodes, weights, alpha, correction))]
+fn disparity_filter<'py>(
+    py: Python<'py>,
+    edges: PyReadonlyArray2<'py, i64>,
+    n_nodes: usize,
+    weights: PyReadonlyArray1<'py, f64>,
+    alpha: f64,
+    correction: &str,
+) -> PyResult<DisparityPyOutput<'py>> {
+    let edge_pairs = read_edges(&edges, n_nodes)?;
+    let weight_vec = weights
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("weights must be C-contiguous"))?
+        .to_vec();
+    let corr = match correction {
+        "none" => MultipleTestingCorrection::None,
+        "bonferroni" => MultipleTestingCorrection::Bonferroni,
+        "bh" => MultipleTestingCorrection::BenjaminiHochberg,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown correction '{other}' (expected none, bonferroni, bh)"
+            )));
+        }
+    };
+    let res = py
+        .allow_threads(|| disparity_select(n_nodes, &edge_pairs, &weight_vec, alpha, corr))
+        .map_err(|e| map_err(&e))?;
+    Ok((
+        Array1::from(res.kept_mask).into_pyarray(py),
+        Array1::from(res.p_values).into_pyarray(py),
+        Array1::from(res.adjusted_p_values).into_pyarray(py),
+    ))
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     edges, n_nodes, scores, strategy, retention_ratio,
@@ -159,9 +347,10 @@ fn select_mask<'py>(
     let guard = match guard {
         "none" => Guard::Off,
         "isolates" => Guard::Isolates,
+        "forest" => Guard::Forest,
         other => {
             return Err(PyValueError::new_err(format!(
-                "unknown guard '{other}' (expected none, isolates)"
+                "unknown guard '{other}' (expected none, isolates, forest)"
             )));
         }
     };
@@ -222,8 +411,11 @@ pub fn register<'py>(
     let m = PyModule::new(py, "sparsify")?;
     m.add_function(wrap_pyfunction!(similarity_scores, &m)?)?;
     m.add_function(wrap_pyfunction!(approx_effective_resistance, &m)?)?;
+    m.add_function(wrap_pyfunction!(approx_effective_resistance_weighted, &m)?)?;
     m.add_function(wrap_pyfunction!(select_mask, &m)?)?;
     m.add_function(wrap_pyfunction!(metric_backbone_mask, &m)?)?;
+    m.add_function(wrap_pyfunction!(spectral_sparsify, &m)?)?;
+    m.add_function(wrap_pyfunction!(disparity_filter, &m)?)?;
     parent.add_submodule(&m)?;
     Ok(m)
 }

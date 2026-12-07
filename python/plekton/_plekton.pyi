@@ -234,6 +234,19 @@ class sparsify:  # noqa: N801 - mirrors PyO3 submodule name
         """Compute per-edge Spielman–Srivastava approximate effective resistance."""
 
     @staticmethod
+    def approx_effective_resistance_weighted(
+        edges: NDArray[np.int64],
+        n_nodes: int,
+        weights: NDArray[np.float64] | None,
+        epsilon: float,
+        seed: int,
+        max_dim: int | None,
+        max_cg_iters: int,
+        cg_tol: float,
+    ) -> tuple[NDArray[np.float64], float | None, bool, int, int, int]:
+        """Compute weighted approximate effective resistance, total ER, and PCG diagnostics."""
+
+    @staticmethod
     def select_mask(
         edges: NDArray[np.int64],
         n_nodes: int,
@@ -245,7 +258,7 @@ class sparsify:  # noqa: N801 - mirrors PyO3 submodule name
         seed: int,
         guard: str,
     ) -> NDArray[np.bool_]:
-        """Select edges under ``threshold``, ``degree_aware``, or ``sampled``; guard ``none`` or ``isolates``."""
+        """Select edges under ``threshold``, ``degree_aware``, or ``sampled``; guard ``none``, ``isolates``, or ``forest``."""
 
     @staticmethod
     def metric_backbone_mask(
@@ -257,3 +270,29 @@ class sparsify:  # noqa: N801 - mirrors PyO3 submodule name
         similarity_transform: str = "linear",
     ) -> NDArray[np.bool_]:
         """Keep shortest-path-preserving metric-backbone edges."""
+
+    @staticmethod
+    def spectral_sparsify(
+        edges: NDArray[np.int64],
+        n_nodes: int,
+        weights: NDArray[np.float64] | None,
+        retention_ratio: float,
+        mode: str,
+        num_samples: int | None,
+        epsilon: float,
+        seed: int,
+        max_dim: int | None,
+        max_cg_iters: int,
+        cg_tol: float,
+    ) -> tuple[NDArray[np.bool_], NDArray[np.float64], bool, int, int, int]:
+        """Spielman–Srivastava spectral sparsification with unbiased edge reweighting."""
+
+    @staticmethod
+    def disparity_filter(
+        edges: NDArray[np.int64],
+        n_nodes: int,
+        weights: NDArray[np.float64],
+        alpha: float,
+        correction: str,
+    ) -> tuple[NDArray[np.bool_], NDArray[np.float64], NDArray[np.float64]]:
+        """Serrano–Boguñá–Vespignani disparity filter backbone extraction."""
