@@ -92,6 +92,24 @@ def test_null_distribution_builtin_and_custom_callable_agree() -> None:
     assert null.is_graphical(np.array([2**63, 2**63], dtype=np.uint64)) is False
     assert null.is_graphical([2**63 + 1, 2**63 + 1]) is False
 
+    # Weighted graph with custom callable drops weights on BOTH observed and replicas with warning.
+    wg = plekton.Graph(
+        [[0, 1], [1, 2], [2, 3], [0, 3]],
+        n_nodes=4,
+        weights=[10.0, 10.0, 10.0, 10.0],
+        x=np.array([[0.0], [1.0], [2.0], [3.0]], dtype=np.float32),
+    )
+    with pytest.warns(RuntimeWarning, match="unweighted"):
+        w_res = null.null_distribution(
+            wg,
+            plekton.metrics.dirichlet_energy,
+            n_samples=5,
+            n_swaps=0,
+            seed=1,
+        )
+    assert w_res["observed"] == pytest.approx(float(w_res["samples"][0]))
+    assert w_res["z_score"] is None
+
     with pytest.raises(ValueError, match="n_samples"):
         null.null_distribution(tri, "clustering", n_samples=0, seed=1)
     with pytest.raises(ValueError, match="unknown metric"):

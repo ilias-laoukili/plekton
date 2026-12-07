@@ -17,6 +17,7 @@ deterministic Monte Carlo null distributions::
 from __future__ import annotations
 
 import math
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -193,6 +194,11 @@ def null_distribution(
     callable ``metric(g: Graph) -> float | None`` (whose null graphs are still
     rewired in parallel in Rust/Rayon).
 
+    Because Maslov-Sneppen rewiring is unweighted, any ``weights`` or
+    ``edge_attrs`` on ``graph`` are dropped for both the observed graph and all
+    null replicas when evaluating a custom callable (with a ``RuntimeWarning``),
+    ensuring an apples-to-apples comparison.
+
     Replica ``r`` draws from stream ``r`` of ``ChaCha8Rng::seed_from_u64(seed)``,
     so results are bit-identical regardless of ``RAYON_NUM_THREADS``.
 
@@ -230,23 +236,20 @@ def null_distribution(
         )
         raise TypeError(msg)
 
+    if g.weights is not None or g.edge_attrs:
+        msg = (
+            "null.null_distribution: Maslov-Sneppen rewiring is unweighted; dropping "
+            "weights/edge_attrs on both the observed graph and null replicas for "
+            "an apples-to-apples comparison"
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+
     lbls_opt = (
         g.labels
         if labels is None
         else node_labels(g, labels, caller="null.null_distribution")
     )
-    obs_graph = (
-        g
-        if labels is None
-        else trusted_graph(
-            g.edges,
-            g.n_nodes,
-            labels=lbls_opt,
-            x=g.x,
-            weights=g.weights,
-            edge_attrs=g.edge_attrs,
-        )
-    )
+    obs_graph = trusted_graph(g.edges, g.n_nodes, labels=lbls_opt, x=g.x)
     observed = _coerce_scalar(metric(obs_graph))
     batch_edges = _ext.rewire_degree_preserving_batch(
         g.n_nodes,
