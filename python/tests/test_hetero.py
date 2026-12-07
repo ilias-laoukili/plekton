@@ -87,3 +87,11 @@ def test_duplicate_edge_triple_and_malformed_edge_index_are_refused() -> None:
     bad_shape = {**base, "edges": [{**edge, "edge_index": [[0, 1]]}]}
     with pytest.raises(ValueError, match=r"\(2, E\)"):
         to_hetero_data(bad_shape)
+
+
+def test_missing_nodes_or_edges_keys_are_refused() -> None:
+    """A hetero document omitting ``nodes`` or ``edges`` fails loudly instead of returning empty."""
+    with pytest.raises(ValueError, match="nodes"):
+        to_hetero_data({"schema": SCHEMA, "edges": []})
+    with pytest.raises(ValueError, match="edges"):
+        to_hetero_data({"schema": SCHEMA, "nodes": {}})

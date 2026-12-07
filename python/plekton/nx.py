@@ -200,17 +200,65 @@ def _parse_community(attrs: dict[str, Any]) -> tuple[int, bool]:
     return community, True
 
 
-def networkx_to_json(graph: nx.Graph) -> str:
+def _carried_original_ids(
+    graph: nx.Graph,
+    ordered: list[tuple[int | str, Any]],
+) -> list[int | str] | None:
+    """Recover ``original_id`` node attributes when every node carries a unique valid one."""
+    if not ordered or not all("original_id" in graph.nodes[node] for _, node in ordered):
+        return None
+    carried = [_original_id(graph.nodes[node]["original_id"]) for _, node in ordered]
+    if len(set(carried)) != len(carried):
+        return None
+    return carried
+
+
+def _check_no_self_loops(graph: nx.Graph) -> None:
+    """Refuse self-loops when ``drop_self_loops=False``."""
+    for u, v in graph.edges():
+        if u == v:
+            msg = (
+                f"networkx_to_json: self-loop on node {u!r} is not supported in "
+                "plekton.graph/v1; pass drop_self_loops=True to discard self-loops"
+            )
+            raise ValueError(msg)
+
+
+def _order_nodes(graph: nx.Graph) -> tuple[list[tuple[int | str, Any]], bool]:
+    """Order nodes canonically and recover carried ``original_id`` attributes when present."""
+    ordered = sorted(
+        ((_original_id(node), node) for node in graph.nodes()),
+        key=lambda pair: _id_order(pair[0]),
+    )
+    renumbered = any(original_id != index for index, (original_id, _) in enumerate(ordered))
+    carried = None if renumbered else _carried_original_ids(graph, ordered)
+    if carried is not None:
+        ordered = sorted(
+            ((orig, node) for orig, (_, node) in zip(carried, ordered, strict=True)),
+            key=lambda pair: _id_order(pair[0]),
+        )
+        renumbered = any(original_id != index for index, (original_id, _) in enumerate(ordered))
+    return ordered, renumbered
+
+
+def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     """Serialise a NetworkX graph into canonical ``plekton.graph/v1`` JSON.
 
     A graph whose ids are already exactly ``0 .. n-1`` keeps them, and no node
-    carries ``original_id``. Otherwise every node is renumbered, integer ids in
-    ascending order and then string ids (so the numbering does not depend on the
-    order nodes were added in), and every node keeps its NetworkX id in
-    ``original_id``: the field is on all nodes or on none, and without it ``id`` is
-    the NetworkX id. :func:`to_networkx` brings ``original_id`` back as a node
-    attribute, and ``nx.relabel_nodes`` with that attribute restores the ids. A
-    node id that is neither an integer nor a string raises :class:`TypeError`.
+    carries ``original_id`` — unless every node already carries a unique
+    ``original_id`` attribute (for instance from :func:`to_networkx`), in which
+    case those ids are preserved across the round-trip. Otherwise every node is
+    renumbered, integer ids in ascending order and then string ids (so the
+    numbering does not depend on the order nodes were added in), and every node
+    keeps its NetworkX id in ``original_id``: the field is on all nodes or on
+    none, and without it ``id`` is the NetworkX id. :func:`to_networkx` brings
+    ``original_id`` back as a node attribute, and ``nx.relabel_nodes`` with that
+    attribute restores the ids. A node id that is neither an integer nor a
+    string raises :class:`TypeError`.
+
+    Self-loops ``(u, u)`` are refused with :class:`ValueError` because
+    ``plekton.graph/v1`` represents simple graphs; pass
+    ``drop_self_loops=True`` to discard them explicitly.
 
     ``n_components`` counts connected components (weakly connected ones for a
     directed graph). ``homophily`` is the fraction of edges whose endpoints share a
@@ -220,12 +268,10 @@ def networkx_to_json(graph: nx.Graph) -> str:
     written in community ``0`` because the field is required, but it has no label.
     ``avg_degree_actual`` is omitted, with its reason, for a graph without nodes.
     """
-    ordered = sorted(
-        ((_original_id(node), node) for node in graph.nodes()),
-        key=lambda pair: _id_order(pair[0]),
-    )
-    # Ids that are exactly 0..n-1 sort into their own positions: nothing to renumber.
-    renumbered = any(original_id != index for index, (original_id, _) in enumerate(ordered))
+    if not drop_self_loops:
+        _check_no_self_loops(graph)
+
+    ordered, renumbered = _order_nodes(graph)
     position = {node: index for index, (_, node) in enumerate(ordered)}
     n_nodes = len(ordered)
 

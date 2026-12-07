@@ -39,6 +39,25 @@ class FeaturesNotProvidedError(RuntimeError):
     """
 
 
+def _require_hetero_sections(document: dict[str, object]) -> tuple[dict[str, object], list[object]]:
+    """Validate that a hetero-graph document carries both ``nodes`` and ``edges``."""
+    if "nodes" not in document:
+        msg = f"{SCHEMA} document is missing required 'nodes' mapping"
+        raise ValueError(msg)
+    raw_nodes = document["nodes"]
+    if not isinstance(raw_nodes, dict):
+        msg = f"{SCHEMA} 'nodes' must be a mapping, got {type(raw_nodes).__name__}"
+        raise TypeError(msg)
+    if "edges" not in document:
+        msg = f"{SCHEMA} document is missing required 'edges' list"
+        raise ValueError(msg)
+    raw_edges = document["edges"]
+    if not isinstance(raw_edges, list):
+        msg = f"{SCHEMA} 'edges' must be a list, got {type(raw_edges).__name__}"
+        raise TypeError(msg)
+    return raw_nodes, raw_edges
+
+
 def to_hetero_data(graph: GraphInput, *, require_features: bool = False) -> HeteroData:
     """Build a :class:`HeteroData` from a heterogeneous graph artifact.
 
@@ -93,16 +112,24 @@ def to_hetero_data(graph: GraphInput, *, require_features: bool = False) -> Hete
         )
         raise FeaturesNotProvidedError(msg)
 
+    raw_nodes, raw_edges = _require_hetero_sections(document)
+
     data = HeteroData()
-    for node_type, ids in (document.get("nodes") or {}).items():
+    for node_type, ids in raw_nodes.items():
         # `num_nodes` and no `x`: PyG's own representation of a structure-only
         # node type. Setting an `x` of ones here is the exact substitution this
         # module exists to refuse.
+        if not isinstance(ids, list):
+            msg = f"{SCHEMA} nodes[{node_type!r}] must be a list, got {type(ids).__name__}"
+            raise TypeError(msg)
         data[node_type].num_nodes = len(ids)
         data[node_type].ids = list(ids)
 
     seen_triples: set[tuple[str, str, str]] = set()
-    for edge in document.get("edges") or []:
+    for edge in raw_edges:
+        if not isinstance(edge, dict):
+            msg = f"{SCHEMA} edge entry must be a mapping, got {type(edge).__name__}"
+            raise TypeError(msg)
         key = (edge["src_type"], edge["relation"], edge["dst_type"])
         if key in seen_triples:
             msg = f"duplicate edge type {key!r} in {SCHEMA}"

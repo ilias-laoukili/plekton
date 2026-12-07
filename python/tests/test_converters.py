@@ -368,6 +368,23 @@ class TestToNetworkx:
         with pytest.raises(ValueError, match="JSON compliant"):
             networkx_to_json(g_nan)
 
+    def test_networkx_to_json_self_loops_and_original_id_double_roundtrip(self) -> None:
+        """Self-loops fail unless drop_self_loops=True; original_id survives JSON->nx->JSON."""
+        g_loop = nx.Graph([(0, 1), (0, 0)])
+        with pytest.raises(ValueError, match="self-loop"):
+            networkx_to_json(g_loop)
+        dropped = json.loads(networkx_to_json(g_loop, drop_self_loops=True))
+        assert dropped["metadata"]["n_edges"] == 1
+
+        g_str = nx.Graph()
+        g_str.add_node("alice", community=0)
+        g_str.add_node("bob", community=1)
+        g_str.add_edge("alice", "bob")
+        first = json.loads(networkx_to_json(g_str))
+        second = json.loads(networkx_to_json(to_networkx(first)))
+        assert [n["original_id"] for n in second["nodes"]] == ["alice", "bob"]
+        assert second["edges"] == first["edges"]
+
     def test_python_bindings_reject_nan_features_bad_b_matrix_shape_and_nan_threshold(
         self,
     ) -> None:
