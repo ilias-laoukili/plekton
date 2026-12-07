@@ -1,0 +1,91 @@
+/* plekton docs: anamorph's identity on Material for MkDocs.
+ * A navy header over neutral surfaces, system fonts (mkdocs.yml sets font: false),
+ * 1px hairlines, 8px radii, no gradients, no heavy shadows. The palette is anamorph's
+ * (docs/shared-styles/branding.css), whose navy is also the stroke of assets/logo.svg. */
+
+:root {
+  --md-text-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --md-code-font: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* Both schemes keep the navy header of anamorph's topbar, with white text on it. */
+[data-md-color-scheme="default"],
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #2C3849;
+  --md-primary-fg-color--light: #2C3849;
+  --md-primary-fg-color--dark: #2C3849;
+  --md-primary-bg-color: #ffffff;
+}
+
+[data-md-color-scheme="default"] {
+  --md-default-bg-color: #ffffff;
+  --md-default-fg-color: #1b1b2b;
+  --md-default-fg-color--light: #5c5f72;
+  --md-default-fg-color--lightest: #e3e3ee;
+  --md-typeset-color: #1b1b2b;
+  --md-typeset-a-color: #33567D;
+  --md-accent-fg-color: #33567D;
+  --md-accent-fg-color--transparent: rgba(51, 86, 125, .1);
+  --md-typeset-table-color: #e3e3ee;
+  --md-code-bg-color: #f5f5fa;
+  --md-code-fg-color: #1b1b2b;
+  --plekton-border: #e3e3ee;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-default-bg-color: #16161e;
+  --md-default-fg-color: #e6e6f0;
+  --md-default-fg-color--light: #8b91a5;
+  --md-default-fg-color--lightest: #2b2b38;
+  --md-typeset-color: #e6e6f0;
+  --md-typeset-a-color: #9FB4CC;
+  --md-accent-fg-color: #9FB4CC;
+  --md-accent-fg-color--transparent: rgba(159, 180, 204, .1);
+  --md-typeset-table-color: #2b2b38;
+  --md-code-bg-color: #1f1f2b;
+  --md-code-fg-color: #e6e6f0;
+  --plekton-border: #2b2b38;
+}
+
+/* Flat header with one hairline, as on anamorph's topbar (also once scrolled). */
+.md-header {
+  box-shadow: none;
+  border-bottom: 1px solid #2b2b38;
+}
+
+/* Hairlines and 8px radii in place of Material's shadows and tinted borders. */
+.md-typeset pre > code,
+.md-typeset table:not([class]),
+.md-typeset .admonition,
+.md-typeset details {
+  border: 1px solid var(--plekton-border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+/* Docstring "Notes" sections render as Material notes: keep them in the palette. */
+.md-typeset .admonition.note,
+.md-typeset details.note {
+  border-color: var(--plekton-border);
+}
+.md-typeset .note > .admonition-title,
+.md-typeset .note > summary {
+  background-color: var(--md-code-bg-color);
+}
+.md-typeset .note > .admonition-title::before,
+.md-typeset .note > summary::before {
+  background-color: var(--md-typeset-a-color);
+}
+
+/* Flat footer: the page's own paper under a hairline, muted text. */
+.md-footer {
+  --md-footer-bg-color: var(--md-default-bg-color);
+  --md-footer-bg-color--dark: var(--md-default-bg-color);
+  --md-footer-fg-color: var(--md-default-fg-color--light);
+  --md-footer-fg-color--light: var(--md-default-fg-color--light);
+  --md-footer-fg-color--lighter: var(--md-default-fg-color--light);
+  border-top: 1px solid var(--plekton-border);
+}
+
+::selection { background: #2C3849; color: #ffffff; }
+:focus-visible { outline: 2px solid var(--md-typeset-a-color); outline-offset: 2px; }
