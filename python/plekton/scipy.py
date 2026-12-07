@@ -124,8 +124,10 @@ def from_scipy_sparse(
 
     For undirected graphs, ``matrix`` must be symmetric or strictly
     upper-triangular with no diagonal self-loops; passing an asymmetric matrix
-    raises :class:`ValueError`. Pass ``edge_attr`` to store non-zero matrix
-    values under ``graph.edge_attrs[edge_attr]``.
+    raises :class:`ValueError`. Returned edges follow the sparse matrix's
+    lexicographic ``(u, v)`` row order (the same edge set as a generator, though
+    not necessarily the same row permutation). Pass ``edge_attr`` to store
+    non-zero matrix values under ``graph.edge_attrs[edge_attr]``.
     """
     if not isinstance(directed, bool):
         msg = f"directed must be a bool, got {type(directed).__name__}"

@@ -10,8 +10,8 @@ Quick start
 -----------
 >>> from plekton.distributions import fit_from_dataset, generate_realistic
 >>> model = fit_from_dataset(pyg_data)
->>> graph = generate_realistic(500, 2, 0.8, 8.0, model, seed=42)
->>> print(graph.x.shape)
+>>> data = generate_realistic(500, 2, 0.8, 8.0, model, seed=42)  # PyG Data
+>>> print(data.x.shape, data.num_edges)
 """
 
 from __future__ import annotations

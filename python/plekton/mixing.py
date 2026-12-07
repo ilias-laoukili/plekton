@@ -68,8 +68,11 @@ def mixing_graph(  # noqa: PLR0913 - one keyword argument per field of MixingReq
     attribute (``target``, ``within``, ``random``, ``r``), the ``clustering``
     report and the ``seed`` that ran. When no node can take a tie (no node at all,
     or every wanted degree ``0``), ``wanted_degree`` and ``mean_degree`` are
-    ``None``, with the reason in ``metadata["metrics_skipped"]``. With
-    ``strength``, the tie strengths are in ``edge_attrs["strength"]``, one per edge.
+    ``None``, with the reason in ``metadata["metrics_skipped"]``. When
+    ``strength`` is supplied, pass a dict
+    ``{"mean": float, "spread": float, "same": {attr: float}}`` with ``mean`` in
+    ``(0, 1)`` (``spread`` and ``same`` are optional); the per-edge tie strengths
+    are stored in ``edge_attrs["strength"]``.
     """
     used = resolve_seed(seed)
     result: dict[str, Any] = mixing_graph_native(

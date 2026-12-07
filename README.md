@@ -174,9 +174,11 @@ bridge = [(v, 16) for v in (0, 1, 2, 3, 8, 9, 10, 11)]
 graph = plekton.Graph(circle_a + circle_b + bridge, n_nodes=17)
 communities = plekton.fit.overlapping_communities(graph, seed=1)
 
-# Group-disjoint split: no household straddles train, validation and test.
+# Group-disjoint split (returns boolean masks of length N): no household straddles splits.
 households = [f"h{i // 4}" for i in range(400)]
-train, val, test = plekton.splits.grouped_split(households, fracs=(0.64, 0.16, 0.20), seed=0)
+train_mask, val_mask, test_mask = plekton.splits.grouped_split(
+    households, fracs=(0.64, 0.16, 0.20), seed=0
+)
 ```
 
 Like every graph function, `plekton.fit.overlapping_communities` takes a `plekton.Graph`, or an `(E, 2)` edge array with `n_nodes=`.
