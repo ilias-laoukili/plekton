@@ -524,7 +524,13 @@ fn sample_hawkes_node_events(
     let mut excitation = 0.0_f64;
     loop {
         let lambda_bar = mu + excitation;
-        if lambda_bar <= 0.0 || !lambda_bar.is_finite() {
+        if !lambda_bar.is_finite() {
+            return Err(SynthGraphError::GenerationFailed(
+                "Hawkes conditional intensity overflowed f64 (reduce hawkes_decay or burstiness)"
+                    .to_owned(),
+            ));
+        }
+        if lambda_bar <= 0.0 {
             break;
         }
         let unit_exp: f64 = Exp1.sample(rng);
@@ -1092,6 +1098,25 @@ mod tests {
         assert!(
             v_adn > 5.0 * v_uni,
             "ADN should be heavily overdispersed vs uniform Poisson: adn={v_adn}, uni={v_uni}"
+        );
+
+        // Extreme hawkes_decay near f64::MAX must fail loudly on intensity overflow
+        // rather than silently truncating node timelines.
+        let overflow_err = generate_temporal_events_core(
+            20,
+            2,
+            100.0,
+            2.0,
+            0.5,
+            0.9,
+            None,
+            Some(1e308),
+            true,
+            Some(42),
+        );
+        assert!(
+            overflow_err.is_err(),
+            "Hawkes intensity overflow must return an error instead of truncating silently"
         );
     }
 
