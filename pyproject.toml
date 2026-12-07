@@ -81,6 +81,8 @@ docs = [
     "latex2mathml>=3.81,<4",
     # mkdocstrings formats separate_signature with Ruff; without it, long signatures stay on one line.
     "ruff>=0.8",
+    # The site's search index (docs/build.py): Pagefind's binary, from PyPI rather than npm.
+    "pagefind[bin]>=1.6,<2",
 ]
 
 [tool.maturin]

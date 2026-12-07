@@ -1,0 +1,196 @@
+<!-- plekton chrome: the topbar, ⌘K search and theme control of every page. Material renders it
+     as its header (main.html, hence data-md-component="header"); docs/build.py puts it at the top
+     of each rustdoc page. Ported from anamorph's docs/shared-styles/topbar.html; styles in
+     stylesheets/branding.css. shortcut: the links are absolute and assume the site is served
+     under /plekton/ (the GitHub Pages project path); if it moves, replace /plekton in
+     docs/overrides/ and docs/build.py. -->
+<nav class="plekton-topbar" data-md-component="header" data-pagefind-ignore aria-label="Site">
+  <label class="plekton-drawer" for="__drawer" title="Navigation" aria-label="Navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg></label>
+  <a class="plekton-brand" href="/plekton/"><img src="/plekton/assets/logo-dark.svg" alt="" width="22" height="22"> plekton</a>
+  <a href="/plekton/" data-section="docs">Docs</a>
+  <a href="/plekton/api/core/" data-section="api">Python API</a>
+  <a href="/plekton/rust/plekton/" data-section="rust">Rust API</a>
+  <a href="https://github.com/ilias-laoukili/plekton">GitHub</a>
+  <button id="plekton-search" type="button" aria-haspopup="dialog" aria-controls="plekton-search-modal">
+    <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/></svg>
+    <span>Search docs</span>
+    <kbd>⌘K</kbd>
+  </button>
+  <div id="plekton-theme-seg" class="theme-seg" role="group" aria-label="Color theme">
+    <button type="button" data-theme-choice="auto" title="Follow system theme" aria-label="System theme"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5"/><path d="M5.5 14.2h5M8 11.5v2.7"/></svg></button>
+    <button type="button" data-theme-choice="light" title="Light theme" aria-label="Light theme"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.2v1.6M8 13.2v1.6M1.2 8h1.6M13.2 8h1.6M3.2 3.2l1.1 1.1M11.7 11.7l1.1 1.1M12.8 3.2l-1.1 1.1M4.3 11.7l-1.1 1.1"/></svg></button>
+    <button type="button" data-theme-choice="dark" title="Dark theme" aria-label="Dark theme"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 9.7A5.6 5.6 0 1 1 6.3 2.8a4.6 4.6 0 0 0 6.9 6.9z"/></svg></button>
+  </div>
+</nav>
+<div id="plekton-search-modal" hidden>
+  <div class="plekton-search-backdrop"></div>
+  <div class="plekton-search-panel" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <input id="plekton-search-input" type="search" placeholder="Search docs" autocomplete="off" spellcheck="false" aria-label="Search documentation">
+    <div id="plekton-search-results"></div>
+  </div>
+</div>
+<script>
+(function () {
+  var BASE = "/plekton";
+  var GROUPS = ["Docs", "Python API", "Rust API"];
+  var HINT = "Type to search the docs, the Python API and the Rust API.";
+  var modal = document.getElementById("plekton-search-modal");
+  var input = document.getElementById("plekton-search-input");
+  var resultsEl = document.getElementById("plekton-search-results");
+  var seg = document.getElementById("plekton-theme-seg");
+  var pagefind = null, pfFailed = false, lastFocus = null, debounceT = null;
+  var items = [], selIdx = -1, searchSeq = 0;
+
+  function note(text) {
+    resultsEl.innerHTML = "";
+    var d = document.createElement("div");
+    d.className = "plekton-sr-note";
+    d.textContent = text;
+    resultsEl.appendChild(d);
+    items = []; selIdx = -1;
+  }
+  function openModal() {
+    lastFocus = document.activeElement;
+    modal.hidden = false;
+    input.value = "";
+    note(HINT);
+    input.focus();
+    ensurePagefind();
+  }
+  function closeModal() {
+    modal.hidden = true;
+    if (lastFocus && lastFocus.focus) { lastFocus.focus(); }
+  }
+  function ensurePagefind() {
+    if (pagefind || pfFailed) { return Promise.resolve(); }
+    return import(BASE + "/pagefind/pagefind.js")
+      .then(function (m) { pagefind = m; })
+      .catch(function () { pfFailed = true; });
+  }
+  function setSelected(i) {
+    if (!items.length) { return; }
+    if (selIdx >= 0 && items[selIdx]) { items[selIdx].classList.remove("active"); }
+    selIdx = (i + items.length) % items.length;
+    items[selIdx].classList.add("active");
+    items[selIdx].scrollIntoView({ block: "nearest" });
+  }
+  function render(groups) {
+    resultsEl.innerHTML = "";
+    items = []; selIdx = -1;
+    GROUPS.forEach(function (g) {
+      var list = groups[g];
+      if (!list || !list.length) { return; }
+      var h = document.createElement("div");
+      h.className = "plekton-sr-group";
+      h.textContent = g;
+      resultsEl.appendChild(h);
+      list.slice(0, 5).forEach(function (d) {
+        var a = document.createElement("a");
+        a.className = "plekton-sr-item";
+        a.href = d.url;   /* Pagefind prefixes its own location's base (/plekton) */
+        var t = document.createElement("div");
+        t.className = "sr-title";
+        t.textContent = (d.meta && d.meta.title) || d.url;
+        var e = document.createElement("div");
+        e.className = "sr-excerpt";
+        e.innerHTML = d.excerpt || "";   /* Pagefind's escaped text, <mark> only */
+        a.appendChild(t); a.appendChild(e);
+        resultsEl.appendChild(a);
+        items.push(a);
+      });
+      if (list.length > 5) {
+        var m = document.createElement("div");
+        m.className = "plekton-sr-more";
+        m.textContent = "+" + (list.length - 5) + " more in " + g;
+        resultsEl.appendChild(m);
+      }
+    });
+    if (!items.length) { note("No results."); } else { setSelected(0); }
+  }
+  function runSearch(q) {
+    if (!q) { note(HINT); return; }
+    var seq = ++searchSeq;
+    ensurePagefind().then(function () {
+      if (pfFailed) { note("No search index here: python docs/build.py builds it."); return; }
+      pagefind.search(q).then(function (res) {
+        if (seq !== searchSeq) { return; }
+        Promise.all(res.results.slice(0, 30).map(function (r) { return r.data(); }))
+          .then(function (datas) {
+            if (seq !== searchSeq) { return; }
+            var groups = {};
+            datas.forEach(function (d) {
+              var g = (d.meta && d.meta.section) || "Docs";
+              (groups[g] = groups[g] || []).push(d);
+            });
+            render(groups);
+          });
+      });
+    });
+  }
+
+  input.addEventListener("input", function () {
+    clearTimeout(debounceT);
+    var q = input.value.trim();
+    debounceT = setTimeout(function () { runSearch(q); }, 120);
+  });
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowDown") { e.preventDefault(); setSelected(selIdx + 1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setSelected(selIdx - 1); }
+    else if (e.key === "Enter" && items[selIdx]) { e.preventDefault(); items[selIdx].click(); }
+  });
+  document.getElementById("plekton-search").addEventListener("click", openModal);
+  /* A result can open without a page load (Material's instant navigation): close on the click. */
+  modal.addEventListener("click", function (e) {
+    if (e.target.closest("a") || e.target.classList.contains("plekton-search-backdrop")) { closeModal(); }
+  });
+  /* Capture phase, ahead of rustdoc, whose s and / would open its own (hidden) search. */
+  addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !modal.hidden) { closeModal(); return; }
+    var t = e.target;
+    var typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+    var plain = !typing && !e.metaKey && !e.ctrlKey && !e.altKey;
+    if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") || (plain && (e.key === "/" || e.key === "s" || e.key === "S"))) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (modal.hidden) { openModal(); }
+    }
+  }, true);
+
+  /* Theme control: stores the preference; plektonTheme (head.html) applies it. */
+  function pref() {
+    try { return localStorage.getItem("plekton-theme") || "auto"; } catch (err) { return "auto"; }
+  }
+  function sync() {
+    var p = pref();
+    plektonTheme(p);
+    seg.querySelectorAll("button").forEach(function (b) {
+      b.classList.toggle("active", b.dataset.themeChoice === p);
+      b.setAttribute("aria-pressed", String(b.dataset.themeChoice === p));
+    });
+  }
+  seg.addEventListener("click", function (e) {
+    var b = e.target.closest("button");
+    if (!b) { return; }
+    try { localStorage.setItem("plekton-theme", b.dataset.themeChoice); } catch (err) {}
+    sync();
+  });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", sync);
+  sync();
+
+  /* Underline the current section. Material's instant navigation keeps this bar from page to
+     page, so it marks again on each page it loads (document$). */
+  function mark() {
+    var path = location.pathname;
+    var here = path.indexOf(BASE + "/rust/") === 0 ? "rust" : path.indexOf(BASE + "/api/") === 0 ? "api" : "docs";
+    document.querySelectorAll(".plekton-topbar [data-section]").forEach(function (a) {
+      var on = a.dataset.section === here;
+      a.classList.toggle("active", on);
+      if (on) { a.setAttribute("aria-current", "true"); } else { a.removeAttribute("aria-current"); }
+    });
+  }
+  mark();
+  addEventListener("DOMContentLoaded", function () {
+    if (window.document$) { window.document$.subscribe(mark); }
+  });
+})();
+</script>

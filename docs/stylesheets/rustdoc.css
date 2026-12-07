@@ -1,0 +1,50 @@
+/* plekton docs: the brand tokens of branding.css on rustdoc's theme variables, for the Rust API
+ * under rust/ (docs/build.py links this file into each rustdoc page). Ported from anamorph's
+ * docs/shared-styles/rustdoc-map.css. rustdoc declares its variables under :root[data-theme=...]:
+ * this block matches that specificity and comes later; the tokens already follow the theme. */
+:root[data-theme], :root:not([data-theme]) {
+  --main-background-color: var(--brand-paper);
+  --main-color: var(--brand-ink);
+  --sidebar-background-color: var(--brand-surface);
+  --sidebar-background-color-hover: var(--brand-border);
+  --sidebar-border-color: var(--brand-border);
+  --sidebar-current-link-background-color: var(--brand-border);
+  --code-block-background-color: var(--brand-surface);
+  --border-color: var(--brand-border);
+  --headings-border-bottom-color: var(--brand-border);
+  --table-alt-row-background-color: var(--brand-surface);
+  --button-background-color: var(--brand-surface);
+  --right-side-color: var(--brand-muted);
+  --scrollbar-track-background-color: var(--brand-surface);
+  /* One link colour in place of rustdoc's colour per item kind. */
+  --link-color: var(--brand-link);
+  --type-link-color: var(--brand-link);
+  --trait-link-color: var(--brand-link);
+  --function-link-color: var(--brand-link);
+  --macro-link-color: var(--brand-link);
+  --mod-link-color: var(--brand-link);
+  --assoc-item-link-color: var(--brand-link);
+  --keyword-link-color: var(--brand-link);
+  --sidebar-link-color: var(--brand-link);
+  --font-family: var(--brand-font-sans);
+  --font-family-code: var(--brand-font-mono);
+}
+/* The few rules where rustdoc names its fonts itself. */
+.rustdoc-breadcrumbs, ul.all-items, .deprecated-count, .scraped-example-list { font-family: var(--brand-font-sans); }
+kbd { font-family: var(--brand-font-mono); }
+
+/* The topbar's search and theme control stand in for rustdoc's own. */
+#search-button, .settings-menu { display: none !important; }
+
+/* Code blocks as bordered cards, as on the Material pages. */
+.rustdoc .example-wrap pre, .rustdoc pre.rust { border: 1px solid var(--border-color); border-radius: 8px; }
+
+/* Room for the fixed topbar. rustdoc's sidebar sticks under it; on small screens rustdoc's own
+   topbar (--topbar-height, unset on wide screens) sits between the two. */
+html { scroll-padding-top: var(--brand-topbar-h); }
+.rustdoc { padding-top: var(--brand-topbar-h); }
+.sidebar {
+  top: calc(var(--brand-topbar-h) + var(--topbar-height, 0px)) !important;
+  height: calc(100vh - var(--brand-topbar-h) - var(--topbar-height, 0px)) !important;
+}
+rustdoc-topbar { top: var(--brand-topbar-h); }
