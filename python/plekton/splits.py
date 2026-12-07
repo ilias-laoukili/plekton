@@ -262,6 +262,104 @@ def _degeneracy_problems(
     return problems
 
 
+def _pack_multiclass(
+    groups: dict[str, list[int]],
+    fracs: tuple[float, float, float],
+    labels: np.ndarray,
+    seed: int,
+) -> list[np.ndarray]:
+    """Pack whole groups across splits while balancing every integer class count."""
+    n = labels.size
+    _, inv = np.unique(labels, return_inverse=True)
+    n_classes = int(inv.max()) + 1 if n else 0
+    total_per_class = np.bincount(inv, minlength=n_classes).astype(float)
+    active = [s for s, f in enumerate(fracs) if f > 0.0]
+
+    masks = [np.zeros(n, dtype=bool) for _ in range(_N_SPLITS)]
+    counts = [0, 0, 0]
+    targets = [f * n for f in fracs]
+    class_counts = np.zeros((_N_SPLITS, n_classes), dtype=float)
+    class_targets = np.array([f * total_per_class for f in fracs], dtype=float)
+    denom = np.maximum(class_targets, 1.0)
+
+    group_hists = {k: np.bincount(inv[idx], minlength=n_classes) for k, idx in groups.items()}
+    rng = np.random.default_rng(seed)
+    keys = list(groups)
+    rng.shuffle(keys)
+    keys.sort(key=lambda k: -len(groups[k]))
+
+    for key in keys:
+        idx = groups[key]
+        hist = group_hists[key]
+        # Prefer the split with the smallest Pearson chi-squared delta across classes.
+        best = min(
+            active,
+            key=lambda s: (
+                float(
+                    np.sum(
+                        (
+                            (class_counts[s] + hist - class_targets[s]) ** 2
+                            - (class_counts[s] - class_targets[s]) ** 2
+                        )
+                        / denom[s],
+                    ),
+                ),
+                counts[s] - targets[s],
+            ),
+        )
+        masks[best][idx] = True
+        counts[best] += len(idx)
+        class_counts[best] += hist
+
+    return masks
+
+
+def _multiclass_degeneracy_problems(
+    masks: tuple[np.ndarray, np.ndarray, np.ndarray],
+    labels: np.ndarray,
+    fracs: tuple[float, float, float],
+    prior_tolerance: float,
+) -> list[str]:
+    """Check that every class present in the corpus stays within prior tolerance per split."""
+    n = labels.size
+    classes, inv = np.unique(labels, return_inverse=True)
+    global_counts = np.bincount(inv, minlength=len(classes))
+    active = [s for s, f in enumerate(fracs) if f > 0.0]
+    problems: list[str] = []
+    for c_idx, cls in enumerate(classes):
+        global_prior = float(global_counts[c_idx]) / n
+        for s in active:
+            split_n = int(masks[s].sum())
+            prior = float((inv[masks[s]] == c_idx).sum()) / split_n if split_n else 0.0
+            ratio = prior / global_prior if global_prior else 0.0
+            if prior <= 0.0 or ratio > prior_tolerance or ratio < 1.0 / prior_tolerance:
+                problems.append(
+                    f"{_SPLIT_NAMES[s]} class {int(cls)} prior {prior:.2%} is {ratio:.1f}x "
+                    f"the corpus rate {global_prior:.2%}",
+                )
+    return problems
+
+
+def _parse_group_labels(labels: np.ndarray | None, n: int) -> tuple[np.ndarray | None, bool]:
+    """Validate ``labels`` for :func:`grouped_split` and report whether it is binary."""
+    if labels is None:
+        return None, True
+    arr = np.asarray(labels)
+    if arr.ndim != 1 or len(arr) != n:
+        msg = f"labels must be 1-D with {n} entries; got shape {arr.shape}"
+        raise ValueError(msg)
+    if arr.dtype == np.bool_:
+        return arr, True
+    if not np.issubdtype(arr.dtype, np.integer):
+        msg = f"labels must be non-negative integers or bool, got dtype {arr.dtype}"
+        raise ValueError(msg)
+    if n and int(arr.min()) < 0:
+        msg = "labels must be non-negative integers or bool"
+        raise ValueError(msg)
+    is_binary = bool(((arr == 0) | (arr == 1)).all())
+    return arr, is_binary
+
+
 def grouped_split(
     group_keys: list[str],
     fracs: tuple[float, float, float] = (0.64, 0.16, 0.20),
@@ -275,14 +373,18 @@ def grouped_split(
     """Group-disjoint train/val/test split keyed on ``group_keys``.
 
     Every node sharing a group key is placed in a single split so no group
-    straddles the train/val/test boundary. When binary ``labels`` (0/1) are
-    supplied, positive-bearing groups are stratified across active splits.
-    ``seed=None`` draws a seed (pass one to reproduce the split); it breaks ties
-    between groups of equal size.
+    straddles the train/val/test boundary. When ``labels`` are supplied (binary
+    0/1/bool or non-negative integer class ids), groups are stratified across
+    active splits to preserve class proportions. ``seed=None`` draws a seed
+    (pass one to reproduce the split); it breaks ties between groups of equal
+    size.
+
+    Returns three boolean masks ``(train_mask, val_mask, test_mask)`` of shape
+    ``(len(group_keys),)``.
 
     Raises:
         DegenerateSplitError: when ``strict=True`` and realised sizes or
-            positive-class priors fall outside tolerances.
+            per-class priors fall outside tolerances.
         ValueError: when ``fracs``, tolerances, ``group_keys``, or ``labels`` are invalid.
 
     """
@@ -296,33 +398,35 @@ def grouped_split(
     for i, k in enumerate(group_keys):
         groups.setdefault(k, []).append(i)
 
-    labelled: np.ndarray | None = None
-    if labels is not None:
-        labelled = np.asarray(labels)
-        if labelled.ndim != 1 or len(labelled) != len(group_keys):
-            msg = f"labels must be 1-D with {len(group_keys)} entries; got shape {labelled.shape}"
-            raise ValueError(msg)
-        if labelled.dtype != np.bool_ and not (
-            np.issubdtype(labelled.dtype, np.number)
-            and bool(((labelled == 0) | (labelled == 1)).all())
-        ):
-            msg = "labels must be binary (0/1 or bool)"
-            raise ValueError(msg)
-        pos_set = {group_keys[int(i)] for i in np.flatnonzero(labelled)}
-        positive_keys = [k for k in groups if k in pos_set]
-        negative_keys = [k for k in groups if k not in pos_set]
+    labelled, is_binary = _parse_group_labels(labels, len(group_keys))
+    used_seed = resolve_seed(seed)
+    if labelled is not None and not is_binary:
+        masks = _pack_multiclass(groups, fracs, labelled, used_seed)
+        _assert_group_disjoint(masks, groups, len(group_keys))
+        train_mask, val_mask, test_mask = masks
+        diag = split_diagnostics((train_mask, val_mask, test_mask), group_keys, None)
+        problems = _degeneracy_problems(diag, fracs, size_tolerance, prior_tolerance)
+        problems.extend(
+            _multiclass_degeneracy_problems(
+                (train_mask, val_mask, test_mask),
+                labelled,
+                fracs,
+                prior_tolerance,
+            ),
+        )
     else:
-        positive_keys, negative_keys = [], list(groups)
+        if labelled is not None:
+            pos_set = {group_keys[int(i)] for i in np.flatnonzero(labelled)}
+            positive_keys = [k for k in groups if k in pos_set]
+            negative_keys = [k for k in groups if k not in pos_set]
+        else:
+            positive_keys, negative_keys = [], list(groups)
+        masks = _GroupPacker(groups, fracs, labelled, used_seed).pack(positive_keys, negative_keys)
+        _assert_group_disjoint(masks, groups, len(group_keys))
+        train_mask, val_mask, test_mask = masks
+        diag = split_diagnostics((train_mask, val_mask, test_mask), group_keys, labelled)
+        problems = _degeneracy_problems(diag, fracs, size_tolerance, prior_tolerance)
 
-    masks = _GroupPacker(groups, fracs, labelled, resolve_seed(seed)).pack(
-        positive_keys,
-        negative_keys,
-    )
-    _assert_group_disjoint(masks, groups, len(group_keys))
-    train_mask, val_mask, test_mask = masks
-
-    diag = split_diagnostics((train_mask, val_mask, test_mask), group_keys, labelled)
-    problems = _degeneracy_problems(diag, fracs, size_tolerance, prior_tolerance)
     if problems and strict:
         raise DegenerateSplitError(
             "group-disjoint split is degenerate — "

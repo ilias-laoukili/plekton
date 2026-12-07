@@ -268,5 +268,36 @@ def test_two_way_temporal_split_does_not_purge_tail_val_and_validates_inputs() -
         grouped_split(["a", "b", "c"], prior_tolerance=float("nan"), seed=0)
     with pytest.raises(ValueError, match="1-D"):
         temporal_split(np.zeros((2, 3)))
-    with pytest.raises(ValueError, match="binary"):
-        grouped_split(["a", "b", "c"], labels=np.array([0, 2, 1]), seed=0)
+    with pytest.raises(ValueError, match="non-negative integers"):
+        grouped_split(["a", "b", "c"], labels=np.array([0.0, 1.5, 0.0]), seed=0)
+    with pytest.raises(ValueError, match="non-negative integers"):
+        grouped_split(["a", "b", "c"], labels=np.array([-1, 0, 1]), seed=0)
+
+
+def test_grouped_split_multiclass_stratification_and_determinism() -> None:
+    """Multi-class integer labels (e.g. cSBM) stratify cleanly without group leakage."""
+    n = 400
+    groups = [f"g{i // 4}" for i in range(n)]
+    labels = np.array([i % 4 for i in range(n)], dtype=np.int64)
+
+    tr1, va1, te1 = grouped_split(groups, fracs=(0.64, 0.16, 0.20), labels=labels, seed=42)
+    tr2, va2, te2 = grouped_split(groups, fracs=(0.64, 0.16, 0.20), labels=labels, seed=42)
+    np.testing.assert_array_equal(tr1, tr2)
+    np.testing.assert_array_equal(va1, va2)
+    np.testing.assert_array_equal(te1, te2)
+    assert int((tr1 | va1 | te1).sum()) == n
+    assert not (tr1 & va1).any()
+    assert not (tr1 & te1).any()
+    assert not (va1 & te1).any()
+
+    # Every class appears in every split near its 25% global rate.
+    for mask in (tr1, va1, te1):
+        for cls in range(4):
+            rate = float((labels[mask] == cls).mean())
+            assert 0.15 <= rate <= 0.35
+
+    # Degeneracy check: a class trapped inside a single group fails under strict=True.
+    skewed_groups = [f"g{i // 4}" for i in range(40)]
+    skewed_labels = np.array([0] * 12 + [1] * 12 + [2] * 12 + [3] * 4, dtype=np.int64)
+    with pytest.raises(DegenerateSplitError, match="class 3"):
+        grouped_split(skewed_groups, labels=skewed_labels, seed=0)
