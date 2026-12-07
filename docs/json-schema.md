@@ -1,6 +1,6 @@
 # JSON Schema Reference
 
-Machine-readable schemas live in [`schemas/graph.schema.json`](../schemas/graph.schema.json) (`plekton.graph/v1`) and [`schemas/hetero_graph.schema.json`](../schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
+Machine-readable schemas live in [`schemas/graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.schema.json) (`plekton.graph/v1`) and [`schemas/hetero_graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
 
 ## Config input (`generate_from_config`)
 
