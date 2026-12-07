@@ -371,15 +371,23 @@ class TestToNetworkx:
     def test_python_bindings_reject_nan_features_bad_b_matrix_shape_and_nan_threshold(
         self,
     ) -> None:
-        """Rust Python bindings reject NaN features, non-square b_matrix, and NaN SLPA threshold."""
-        g_nan = plekton.Graph(
-            np.array([[0, 1]], dtype=np.int64),
-            n_nodes=2,
-            labels=np.array([0, 1], dtype=np.int64),
-            x=np.array([[float("nan")], [1.0]], dtype=np.float32),
-        )
+        """Graph and Rust bindings reject NaN features, non-square b_matrix, and NaN threshold."""
+        nan_x = np.array([[float("nan")], [1.0]], dtype=np.float32)
         with pytest.raises(ValueError, match="finite"):
-            plekton.to_json(g_nan)
+            plekton.Graph(
+                np.array([[0, 1]], dtype=np.int64),
+                n_nodes=2,
+                labels=np.array([0, 1], dtype=np.int64),
+                x=nan_x,
+            )
+        with pytest.raises(ValueError, match="finite"):
+            plekton._plekton.graph_to_json(  # noqa: SLF001
+                np.array([[0], [1]], dtype=np.int64),
+                2,
+                np.array([0, 1], dtype=np.int64),
+                nan_x,
+                None,
+            )
 
         with pytest.raises(ValueError, match="shape"):
             plekton.generate_sbm_from_fit(

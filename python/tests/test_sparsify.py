@@ -282,3 +282,10 @@ def test_degree_aware_sampled_keep_lowest_max_dim_and_nan_backbone() -> None:
             distances_are_similarity=True,
             similarity_transform="bogus",  # type: ignore[arg-type]
         )
+
+    bad_feats = np.array(
+        [[float("nan"), 1.0], [0.0, 1.0], [1.0, 0.0], [0.5, 0.5]],
+        dtype=np.float32,
+    )
+    with pytest.raises(ValueError, match="finite"):
+        sparsify.similarity_scores(GRAPH, "feature_cosine", features=bad_feats)

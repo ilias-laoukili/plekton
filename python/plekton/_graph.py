@@ -202,6 +202,9 @@ def _check_features(x: npt.ArrayLike | None, n_nodes: int) -> np.ndarray | None:
     if arr.ndim != _PAIR or arr.shape[0] != n_nodes:
         msg = f"x must have shape ({n_nodes}, F), one row per node, got {arr.shape}"
         raise ValueError(msg)
+    if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
+        msg = "x must contain only finite values (no NaN or Inf)"
+        raise ValueError(msg)
     return np.ascontiguousarray(arr)
 
 

@@ -66,6 +66,9 @@ def similarity_scores(
             msg = "sparsify.similarity_scores: feature_cosine needs features; the graph has no x"
             raise ValueError(msg)
         feats = np.ascontiguousarray(source, dtype=np.float32)
+        if not np.isfinite(feats).all():
+            msg = "sparsify.similarity_scores: features must contain only finite values"
+            raise ValueError(msg)
     return _ext.similarity_scores(g.edges, g.n_nodes, metric, feats)
 
 

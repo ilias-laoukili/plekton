@@ -398,6 +398,14 @@ def test_to_hetero_data_refuses_a_graph() -> None:
         to_hetero_data(Graph(EDGES, n_nodes=4))
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_node_features_are_refused(bad: float) -> None:
+    """NaN and Inf in ``x`` are rejected at Graph construction instead of propagating."""
+    x = np.array([[bad, 1.0], [0.0, 1.0], [1.0, 0.0], [0.5, 0.5]], dtype=np.float32)
+    with pytest.raises(ValueError, match="finite"):
+        Graph(EDGES, n_nodes=4, x=x)
+
+
 # ── Seeds ─────────────────────────────────────────────────────────────────────
 
 
