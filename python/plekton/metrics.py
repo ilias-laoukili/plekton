@@ -17,11 +17,13 @@ size threshold return ``None`` rather than fabricating ``0.0``::
 
 from __future__ import annotations
 
+import math
+import warnings
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
-from plekton._graph import Graph, as_graph, node_labels
+from plekton._graph import Graph, as_graph, check_weights, node_labels
 from plekton._plekton import metrics as _ext
 from plekton.sparsify import approx_effective_resistance as _approx_er
 
@@ -135,14 +137,21 @@ def dirichlet_energy(
     if source is None:
         msg = "metrics.dirichlet_energy: features are required; the graph has no x"
         raise ValueError(msg)
-    arr = np.asarray(source, dtype=np.float64)
+    raw = np.asarray(source)
+    if not (np.issubdtype(raw.dtype, np.floating) or np.issubdtype(raw.dtype, np.integer)):
+        msg = (
+            "metrics.dirichlet_energy: features must be a real numeric array "
+            f"(not {raw.dtype})"
+        )
+        raise TypeError(msg)
+    arr = np.asarray(raw, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr.reshape(-1, 1)
     elif arr.ndim != 2:  # noqa: PLR2004 - feature matrix must be 1D or 2D
         msg = f"metrics.dirichlet_energy: expected 1D or 2D features, got shape {arr.shape}"
         raise ValueError(msg)
     feats = np.ascontiguousarray(arr, dtype=np.float64)
-    w = g.weights if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
+    w = g.weights if weights is None else check_weights(weights, g.n_edges)
     val: float | None = _ext.dirichlet_energy(g.n_nodes, g.edges, w, feats, normalized)
     return val
 
@@ -198,23 +207,48 @@ def total_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL &
     the graph is disconnected or has fewer than 2 nodes (where ``R_tot`` is infinite
     or undefined), never fabricating ``0.0``.
     """
+    g = as_graph(graph, n_nodes, caller="metrics.total_effective_resistance")
+    w = g.weights if weights is None else check_weights(weights, g.n_edges)
+    if not math.isfinite(epsilon) or epsilon <= 0.0:
+        msg = f"epsilon must be a finite number > 0, got {epsilon}"
+        raise ValueError(msg)
+    if not math.isfinite(cg_tol) or cg_tol <= 0.0:
+        msg = f"cg_tol must be a finite number > 0, got {cg_tol}"
+        raise ValueError(msg)
+    if max_cg_iters < 1:
+        msg = f"max_cg_iters must be >= 1, got {max_cg_iters}"
+        raise ValueError(msg)
+    if max_dim is not None and max_dim < 1:
+        msg = f"max_dim must be >= 1, got {max_dim}"
+        raise ValueError(msg)
+
+    # Disconnected graphs and graphs with < 2 nodes have undefined / infinite R_tot;
+    # short-circuit in O(V + E) so we never waste JL+CG work or emit spurious warnings.
+    if g.n_nodes < 2 or _ext.components(g.n_nodes, g.edges) != 1:  # noqa: PLR2004 - pair needs 2 nodes
+        if return_diagnostics:
+            return None, {
+                "converged": True,
+                "unconverged_cols": 0,
+                "max_iters_reached": 0,
+                "projection_dim": 0,
+                "total_effective_resistance": None,
+            }
+        return None
+
     _, diag = _approx_er(
-        graph,
-        weights=weights,
+        g,
+        weights=w,
         epsilon=epsilon,
         seed=seed,
         max_dim=max_dim,
         max_cg_iters=max_cg_iters,
         cg_tol=cg_tol,
         return_diagnostics=True,
-        n_nodes=n_nodes,
     )
     val: float | None = diag["total_effective_resistance"]
     if return_diagnostics:
         return val, diag
     if not diag["converged"]:
-        import warnings  # noqa: PLC0415 - warning path only on non-convergence
-
         msg = (
             "metrics.total_effective_resistance: Jacobi-preconditioned CG did not converge on "
             f"{diag['unconverged_cols']}/{diag['projection_dim']} projected columns within "

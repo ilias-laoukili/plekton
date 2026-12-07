@@ -113,6 +113,94 @@ pub fn dirichlet_energy(
     feat_dim: usize,
     normalized: bool,
 ) -> Result<Option<f64>, DirichletError> {
+    validate_dirichlet_inputs(n_nodes, edges, weights, features, feat_dim)?;
+
+    let mut non_loop_count = 0usize;
+    let node_norm: Option<(Vec<f64>, Vec<f64>)> = if normalized {
+        // Track each node's max incident weight `m_u` and scaled degree
+        // `s_u = Σ (w_e / m_u)` so `w_e / d_u = (w_e / m_u) / s_u ∈ (0, 1]`
+        // never overflows for weights near `f64::MAX` or underflows near `f64::MIN_POSITIVE`.
+        let mut max_w = vec![0.0_f64; n_nodes];
+        for (i, &(u, v)) in edges.iter().enumerate() {
+            if u != v {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > max_w[u] {
+                    max_w[u] = w;
+                }
+                if w > max_w[v] {
+                    max_w[v] = w;
+                }
+                non_loop_count += 1;
+            }
+        }
+        let mut scaled_deg = vec![0.0_f64; n_nodes];
+        for (i, &(u, v)) in edges.iter().enumerate() {
+            if u != v {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                scaled_deg[u] += w / max_w[u];
+                scaled_deg[v] += w / max_w[v];
+            }
+        }
+        Some((max_w, scaled_deg))
+    } else {
+        for &(u, v) in edges {
+            if u != v {
+                non_loop_count += 1;
+            }
+        }
+        None
+    };
+
+    if non_loop_count == 0 {
+        return Ok(None);
+    }
+
+    let mut total = 0.0_f64;
+    for (i, &(u, v)) in edges.iter().enumerate() {
+        if u == v {
+            continue;
+        }
+        let w = weights.map_or(1.0, |ws| ws[i]);
+        let row_u = &features[u * feat_dim..(u + 1) * feat_dim];
+        let row_v = &features[v * feat_dim..(v + 1) * feat_dim];
+        let edge_term: f64 = node_norm.as_ref().map_or_else(
+            || {
+                let sq: f64 = row_u
+                    .iter()
+                    .zip(row_v.iter())
+                    .map(|(&xu, &xv)| {
+                        let diff = xu - xv;
+                        diff * diff
+                    })
+                    .sum();
+                w * sq
+            },
+            |(max_w, scaled_deg)| {
+                let su = ((w / max_w[u]) / scaled_deg[u]).sqrt();
+                let sv = ((w / max_w[v]) / scaled_deg[v]).sqrt();
+                row_u
+                    .iter()
+                    .zip(row_v.iter())
+                    .map(|(&xu, &xv)| {
+                        let diff = xv.mul_add(-sv, xu * su);
+                        diff * diff
+                    })
+                    .sum()
+            },
+        );
+        total += edge_term;
+    }
+
+    Ok(Some(total))
+}
+
+fn validate_dirichlet_inputs(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    features: &[f64],
+    feat_dim: usize,
+) -> Result<(), DirichletError> {
     if feat_dim == 0 {
         return Err(DirichletError::ZeroFeatureDim);
     }
@@ -145,72 +233,7 @@ pub fn dirichlet_energy(
             return Err(DirichletError::InvalidWeight(bad));
         }
     }
-
-    let mut non_loop_count = 0usize;
-    let inv_sqrt_deg: Option<Vec<f64>> = if normalized {
-        let mut deg = vec![0.0_f64; n_nodes];
-        for (i, &(u, v)) in edges.iter().enumerate() {
-            if u != v {
-                let w = weights.map_or(1.0, |ws| ws[i]);
-                deg[u] += w;
-                deg[v] += w;
-                non_loop_count += 1;
-            }
-        }
-        Some(
-            deg.into_iter()
-                .map(|d| if d > 0.0 { 1.0 / d.sqrt() } else { 0.0 })
-                .collect(),
-        )
-    } else {
-        for &(u, v) in edges {
-            if u != v {
-                non_loop_count += 1;
-            }
-        }
-        None
-    };
-
-    if non_loop_count == 0 {
-        return Ok(None);
-    }
-
-    let mut total = 0.0_f64;
-    for (i, &(u, v)) in edges.iter().enumerate() {
-        if u == v {
-            continue;
-        }
-        let w = weights.map_or(1.0, |ws| ws[i]);
-        let row_u = &features[u * feat_dim..(u + 1) * feat_dim];
-        let row_v = &features[v * feat_dim..(v + 1) * feat_dim];
-        let sq_dist: f64 = inv_sqrt_deg.as_ref().map_or_else(
-            || {
-                row_u
-                    .iter()
-                    .zip(row_v.iter())
-                    .map(|(&xu, &xv)| {
-                        let diff = xu - xv;
-                        diff * diff
-                    })
-                    .sum()
-            },
-            |inv_d| {
-                let su = inv_d[u];
-                let sv = inv_d[v];
-                row_u
-                    .iter()
-                    .zip(row_v.iter())
-                    .map(|(&xu, &xv)| {
-                        let diff = xv.mul_add(-sv, xu * su);
-                        diff * diff
-                    })
-                    .sum()
-            },
-        );
-        total = w.mul_add(sq_dist, total);
-    }
-
-    Ok(Some(total))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -280,5 +303,22 @@ mod tests {
             dirichlet_energy(2, &[(0, 1)], None, &[], 0, false),
             Err(DirichletError::ZeroFeatureDim)
         );
+    }
+
+    #[test]
+    fn normalized_energy_is_scale_invariant_at_extreme_weights() {
+        let edges = [(0, 1), (0, 2)];
+        let feats = [1.0, 2.0, 3.0];
+        let unit = dirichlet_energy(3, &edges, None, &feats, 1, true)
+            .unwrap()
+            .unwrap();
+        let tiny = dirichlet_energy(3, &edges, Some(&[1e-309, 1e-309]), &feats, 1, true)
+            .unwrap()
+            .unwrap();
+        let huge = dirichlet_energy(3, &edges, Some(&[1e308, 1e308]), &feats, 1, true)
+            .unwrap()
+            .unwrap();
+        assert!((tiny - unit).abs() < 1e-12, "tiny={tiny}, unit={unit}");
+        assert!((huge - unit).abs() < 1e-12, "huge={huge}, unit={unit}");
     }
 }

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
-from plekton._graph import Graph, as_graph, trusted_graph
+from plekton._graph import Graph, as_graph, check_weights, trusted_graph
 from plekton._plekton import sparsify as _ext
 from plekton._seed import resolve_seed
 
@@ -150,7 +150,7 @@ def approx_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL 
     column did not converge within ``max_cg_iters``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.approx_effective_resistance")
-    w = g.weights if weights is None else _f64(weights)
+    w = g.weights if weights is None else check_weights(weights, g.n_edges)
     scores, total_er, converged, unconverged, max_iters, k = (
         _ext.approx_effective_resistance_weighted(
             g.edges,
@@ -289,7 +289,7 @@ def spectral_sparsify_weights(  # noqa: PLR0913 - spectral mode + JL/PCG control
     1D ``float64`` array aligned with ``graph.edges[mask]``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.spectral_sparsify_weights")
-    w = g.weights if weights is None else _f64(weights)
+    w = g.weights if weights is None else check_weights(weights, g.n_edges)
     mask, kept_weights, converged, unconverged, max_iters, k = _ext.spectral_sparsify(
         g.edges,
         g.n_nodes,
@@ -414,7 +414,7 @@ def disparity_filter_mask(
     ``return_pvalues=True`` to return ``(mask, p_values, adjusted_p_values)``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.disparity_filter_mask")
-    w = g.weights if weights is None else _f64(weights)
+    w = g.weights if weights is None else check_weights(weights, g.n_edges)
     if w is None:
         msg = (
             "sparsify.disparity_filter_mask requires positive edge weights "

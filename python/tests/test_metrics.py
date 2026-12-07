@@ -187,7 +187,16 @@ def test_dirichlet_energy_and_total_effective_resistance() -> None:
     assert r_tot == pytest.approx(7.0, rel=0.15)
 
     disc = plekton.Graph([[0, 1], [2, 3]], n_nodes=4)
-    assert plekton.metrics.total_effective_resistance(disc, seed=1) is None
+    assert plekton.metrics.total_effective_resistance(disc, seed=1, max_cg_iters=1) is None
+
+    with pytest.raises(TypeError, match="numeric"):
+        plekton.metrics.dirichlet_energy(bip, features=np.array([[1.0 + 2.0j]] * 4))
+    with pytest.raises(TypeError, match="numeric"):
+        plekton.metrics.dirichlet_energy(bip, features=np.array([[True]] * 4))
+    with pytest.raises(ValueError, match=r"metrics\.total_effective_resistance"):
+        plekton.metrics.total_effective_resistance(
+            plekton.Graph([[0, 1]], n_nodes=2, directed=True),
+        )
 
 
 def test_degree_ks_returns_none_on_empty_graph() -> None:

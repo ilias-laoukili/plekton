@@ -210,6 +210,15 @@ def _check_features(x: npt.ArrayLike | None, n_nodes: int) -> np.ndarray | None:
     return np.ascontiguousarray(arr)
 
 
+def check_weights(weights: npt.ArrayLike, n_edges: int) -> NDArray[np.float64]:
+    """Validate positive finite 1D float64 edge weights aligned with ``edges``."""
+    checked = _check_weights(weights, n_edges)
+    if checked is None:  # pragma: no cover - weights is non-None by signature
+        msg = "weights must not be None"
+        raise TypeError(msg)
+    return checked
+
+
 def _check_weights(
     weights: npt.ArrayLike | None,
     n_edges: int,
