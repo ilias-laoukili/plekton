@@ -40,7 +40,9 @@ pub enum ProximityTransform {
     #[default]
     Linear,
     /// Simas & Rocha (2015) inverse isomorphism on normalised similarities:
-    /// `d = (s_max / s) − 1` in `[0, ∞)` (requires strictly positive finite scores).
+    /// `d = (s_max / s) − 1` in `[0, ∞)` for `s > 0`, and `+∞` for `s == 0`
+    /// (zero proximity carries infinite distance and is excluded from the
+    /// finite metric backbone). Rejects negative or non-finite scores.
     Inverse,
 }
 
@@ -48,22 +50,22 @@ pub enum ProximityTransform {
 ///
 /// # Errors
 /// - [`SparsifyError::InvalidDistance`] if any score is non-finite, or (for
-///   [`ProximityTransform::Inverse`]) if any score is `≤ 0`.
+///   [`ProximityTransform::Inverse`]) if any score is negative.
 pub fn proximity_to_distance_with(
     scores: &[f64],
     transform: ProximityTransform,
 ) -> Result<Vec<f64>, SparsifyError> {
     for &s in scores {
-        if !s.is_finite() {
-            return Err(SparsifyError::InvalidDistance(s));
-        }
-        if transform == ProximityTransform::Inverse && s <= 0.0 {
+        if !s.is_finite() || (transform == ProximityTransform::Inverse && s < 0.0) {
             return Err(SparsifyError::InvalidDistance(s));
         }
     }
     let s_max = scores.iter().copied().fold(0.0_f64, f64::max);
     if s_max <= 0.0 {
-        return Ok(vec![1.0; scores.len()]);
+        return Ok(match transform {
+            ProximityTransform::Linear => vec![1.0; scores.len()],
+            ProximityTransform::Inverse => vec![f64::INFINITY; scores.len()],
+        });
     }
     Ok(match transform {
         ProximityTransform::Linear => scores
@@ -72,7 +74,13 @@ pub fn proximity_to_distance_with(
             .collect(),
         ProximityTransform::Inverse => scores
             .iter()
-            .map(|&s| ((s_max / s) - 1.0).max(0.0))
+            .map(|&s| {
+                if s == 0.0 {
+                    f64::INFINITY
+                } else {
+                    ((s_max / s) - 1.0).max(0.0)
+                }
+            })
             .collect(),
     })
 }
@@ -111,14 +119,16 @@ pub fn proximity_to_distance(scores: &[f64], is_distance_metric: bool) -> Vec<f6
 /// Compute the metric backbone of a weighted graph.
 ///
 /// `distances` are per-edge weights aligned with `edges` (use
-/// [`proximity_to_distance`] to derive them from similarity scores). An edge is
-/// kept iff its weight is within `epsilon` of the shortest-path distance between
-/// its endpoints. Self-loops are always dropped.
+/// [`proximity_to_distance`] or [`proximity_to_distance_with`] to derive them
+/// from similarity scores). An edge is kept iff its finite weight is within
+/// `epsilon` of the shortest-path distance between its endpoints. Self-loops
+/// and `+∞`-distance edges (zero proximity under [`ProximityTransform::Inverse`])
+/// are always dropped.
 ///
 /// # Errors
 /// - [`SparsifyError::LengthMismatch`] if `distances.len() != edges.len()`.
 /// - [`SparsifyError::InvalidTolerance`] if `epsilon` is negative or non-finite.
-/// - [`SparsifyError::InvalidDistance`] if any entry in `distances` is negative or non-finite.
+/// - [`SparsifyError::InvalidDistance`] if any entry in `distances` is `NaN` or negative.
 pub fn metric_backbone(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -135,28 +145,28 @@ pub fn metric_backbone(
         return Err(SparsifyError::InvalidTolerance(epsilon));
     }
     for &weight in distances {
-        if !weight.is_finite() || weight < 0.0 {
+        if weight.is_nan() || weight < 0.0 {
             return Err(SparsifyError::InvalidDistance(weight));
         }
     }
     crate::check_edge_bounds(n_nodes, edges)?;
 
-    // Weighted adjacency for Dijkstra.
+    // Weighted adjacency for Dijkstra (finite weights only; +∞ edges carry zero proximity).
     let mut adjacency: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
     for (edge_index, &(u, v)) in edges.iter().enumerate() {
-        if u == v {
+        let weight = distances[edge_index];
+        if u == v || !weight.is_finite() {
             continue;
         }
-        let weight = distances[edge_index];
         adjacency[u].push((v, weight));
         adjacency[v].push((u, weight));
     }
 
-    // Assign each edge to its higher-degree endpoint so hubs run one Dijkstra
+    // Assign each finite edge to its higher-degree endpoint so hubs run one Dijkstra
     // instead of every leaf running its own (e.g., 1 Dijkstra on any star graph).
     let mut edges_of_source: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_nodes];
     for (edge_index, &(u, v)) in edges.iter().enumerate() {
-        if u == v {
+        if u == v || !distances[edge_index].is_finite() {
             continue;
         }
         if adjacency[u].len() >= adjacency[v].len() {
@@ -425,11 +435,24 @@ mod tests {
         assert_eq!(linear, vec![0.0, 0.5, 1.0]);
 
         let inverse =
-            proximity_to_distance_with(&[1.0, 0.5, 0.25], ProximityTransform::Inverse).unwrap();
-        assert_eq!(inverse, vec![0.0, 1.0, 3.0]);
+            proximity_to_distance_with(&[1.0, 0.5, 0.25, 0.0], ProximityTransform::Inverse)
+                .unwrap();
+        assert_eq!(inverse[..3], [0.0, 1.0, 3.0]);
+        assert!(inverse[3].is_infinite() && inverse[3].is_sign_positive());
+
+        let all_zero =
+            proximity_to_distance_with(&[0.0, 0.0], ProximityTransform::Inverse).unwrap();
+        assert!(all_zero
+            .iter()
+            .all(|d| d.is_infinite() && d.is_sign_positive()));
+
+        // Zero-proximity edge under inverse transform maps to +∞ and is excluded from backbone.
+        let edges = [(0, 1), (1, 2), (0, 2), (2, 3)];
+        let bb = metric_backbone(4, &edges, &inverse, 1e-9).unwrap();
+        assert_eq!(bb.kept_mask, vec![true, true, false, false]);
 
         assert!(matches!(
-            proximity_to_distance_with(&[1.0, 0.0], ProximityTransform::Inverse),
+            proximity_to_distance_with(&[1.0, -0.1], ProximityTransform::Inverse),
             Err(SparsifyError::InvalidDistance(_))
         ));
         assert!(matches!(

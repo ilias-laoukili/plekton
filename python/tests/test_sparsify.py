@@ -259,10 +259,19 @@ def test_degree_aware_sampled_keep_lowest_max_dim_and_nan_backbone() -> None:
     assert inv_mask.dtype == np.bool_
     assert inv_mask.shape == (GRAPH.n_edges,)
 
+    zero_inv_mask = sparsify.metric_backbone_mask(
+        GRAPH,
+        np.array([1.0, 0.5, 0.5, 0.0], dtype=np.float64),
+        distances_are_similarity=True,
+        similarity_transform="inverse",
+    )
+    assert zero_inv_mask.dtype == np.bool_
+    assert not bool(zero_inv_mask[3])
+
     with pytest.raises(ValueError, match="edge distance"):
         sparsify.metric_backbone_mask(
             GRAPH,
-            np.array([1.0, 0.5, 0.5, 0.0], dtype=np.float64),
+            np.array([1.0, 0.5, 0.5, -0.1], dtype=np.float64),
             distances_are_similarity=True,
             similarity_transform="inverse",
         )
