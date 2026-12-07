@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 [dependencies]
 chrono           = { version = "0.4", default-features = false, features = ["alloc"] }
 csv              = "1"
-plekton-metrics = { path = "../plekton-metrics", version = "0.1.0" }
+plekton-metrics = { path = "../plekton-metrics", version = "0.1.1" }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
 thiserror        = { workspace = true }

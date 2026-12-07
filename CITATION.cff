@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: plekton
 message: "If you use plekton in your work, please cite it using this metadata."
 type: software
-version: 0.1.0
+version: 0.1.1
 license: Apache-2.0
 repository-code: "https://github.com/ilias-laoukili/plekton"
 url: "https://github.com/ilias-laoukili/plekton"

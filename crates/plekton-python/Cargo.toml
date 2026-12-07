@@ -21,10 +21,10 @@ name       = "_plekton"
 crate-type = ["cdylib"]
 
 [dependencies]
-plekton          = { path = "../plekton-core",     version = "0.1.0" }
-plekton-fit      = { path = "../plekton-fit",      version = "0.1.0" }
-plekton-metrics  = { path = "../plekton-metrics",  version = "0.1.0" }
-plekton-sparsify = { path = "../plekton-sparsify", version = "0.1.0" }
+plekton          = { path = "../plekton-core",     version = "0.1.1" }
+plekton-fit      = { path = "../plekton-fit",      version = "0.1.1" }
+plekton-metrics  = { path = "../plekton-metrics",  version = "0.1.1" }
+plekton-sparsify = { path = "../plekton-sparsify", version = "0.1.1" }
 
 # Python/NumPy bridge — abi3-py311 produces a single stable-ABI wheel
 # usable on any Python ≥ 3.11. Keep in lock-step with `requires-python`.

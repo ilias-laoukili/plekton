@@ -15,7 +15,7 @@ readme      = "README.md"
 crate-type = ["rlib"]
 
 [dependencies]
-plekton-metrics = { path = "../plekton-metrics", version = "0.1.0" }
+plekton-metrics = { path = "../plekton-metrics", version = "0.1.1" }
 rand             = "0.8"
 rand_chacha      = "0.3"
 rand_distr       = "0.4"

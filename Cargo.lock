@@ -653,7 +653,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "plekton"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jsonschema",
  "plekton-entity",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "plekton-entity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "csv",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "plekton-fit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rand",
  "rand_chacha",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "plekton-metrics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "serde",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "plekton-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ndarray",
  "numpy",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "plekton-sparsify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plekton-metrics",
  "rand",
