@@ -6,13 +6,13 @@
 
 Nodes are partitioned into $K$ communities; each pair of nodes in blocks $(a, b)$ connects independently with probability $B_{ab}$ (either uniform intra/inter probabilities `p_in` / `p_out`, or an arbitrary symmetric $K \times K$ matrix `B` and arbitrary block sizes via `generate_sbm_from_fit`) [1].
 
-Instead of testing all $\binom{N}{2}$ node pairs in $O(N^2)$ time, `plekton` draws geometric skip distances between consecutive edges inside each block pair, running in $O(E)$ time for sparse graphs.
+Instead of testing all $\binom{N}{2}$ node pairs in $O(N^2)$ time, `plekton` draws geometric skip distances between consecutive edges inside each block pair (Batagelj & Brandes, 2005 [9]), decoding intra-block upper-triangle indices by binary search in $O(\log(N/K))$ and inter-block indices in $O(1)$, for $O(N + E \log N + K^2)$ expected time.
 
-## 2. Degree-Corrected SBM (DC-SBM) — Exact $O(N + E)$
+## 2. Degree-Corrected SBM (DC-SBM)
 
 A standard SBM gives every node in a block the same expected degree, which misses the hubs seen in real networks. DC-SBM assigns each node a non-negative activity weight $\theta_i$ (normalized to unit mean within its block), either drawn from a heavy-tailed $\text{Pareto}(\gamma - 1)$ distribution ($\gamma > 2$) or estimated from a real graph via `plekton-fit` [2].
 
-Each edge $(u, v)$ between blocks $(a, b)$ is present independently with exact probability $p_{uv} = \min(1,\, B_{ab}\,\theta_u\,\theta_v)$. Partitioning each block's positive-weight nodes into **dyadic weight buckets** $[2^r, 2^{r+1})$ bounds the rejection ceiling within every bucket pair to at most $4\times$ the true probability (acceptance rate $> 25\%$ on every proposal), giving exact sampling in $O(N + E + K^2 \log^2 N)$ expected time without collapsing to $O(N^2)$ under heavy tails.
+Each edge $(u, v)$ between blocks $(a, b)$ is present independently with exact probability $p_{uv} = \min(1,\, B_{ab}\,\theta_u\,\theta_v)$. Partitioning each block's positive-weight nodes into **dyadic weight buckets** $[2^r, 2^{r+1})$ bounds the rejection ceiling within every bucket pair to at most $4\times$ the true probability (acceptance rate $> 25\%$ on every proposal), giving exact sampling in $O(N + E \log N + K^2 \log^2 N)$ expected time without collapsing to $O(N^2)$ under heavy tails.
 
 ## 3. Contextual SBM (cSBM)
 
@@ -34,9 +34,16 @@ Generates graphs that satisfy simultaneous homophily, heterophily, or full categ
 
 `plekton` pairs these generators with structural evaluation and reduction primitives: degree assortativity and honest structural metrics (`plekton-metrics`) [5], Spielman–Srivastava approximate effective resistance used as edge scores for selection, without the reweighting that gives their sparsifiers a spectral guarantee (`plekton-sparsify`) [6], the shortest-path-preserving metric backbone (`plekton-sparsify`) [7], and Speaker–Listener Label Propagation (SLPA) for overlapping community detection (`plekton-fit`) [8].
 
+## Guarantees and Trade-offs
+
+- **Zero-copy memory layout** — generators hand canonical edges `(E, 2)`, labels, and features over from Rust without copying, holding 16 bytes per edge; the doubled PyG `edge_index` `(2, 2E)` (32 extra bytes per edge) is materialised only on demand. JSON export (`plekton.to_json`) is opt-in.
+- **Honest metrics** — mathematically undefined or threshold-skipped metrics return `None`, never a fabricated `0.0`, with a `metrics_skipped` entry recording the reason (for example, global transitivity is skipped above 20,000 nodes and local clustering above 10,000 nodes).
+- **Simple graphs** — SBM, DC-SBM, cSBM, and BA produce simple undirected graphs (no self-loops, no parallel edges); directed graphs come from `mixing_graph(..., directed=True)` and `plekton-entity`. `plekton.Graph` refuses self-loops, duplicate edges, undirected edges listed in both directions, out-of-range node ids, non-integer edge dtypes, and non-finite (`NaN`/`Inf`) node features.
+- **Sparsification guards** — `guard="isolates"` (the default in `select_mask`) restores every non-isolated node's highest-scoring incident edge so no node is left stranded, but it does **not** keep the graph connected and may slightly exceed `retention_ratio`. Pass `guard="none"` for strict edge-budget comparisons.
+
 ## Determinism
 
-Every generator (`sbm`, `csbm`, `ba`, `mixing`) and both `plekton-fit` detectors (label propagation, SLPA) draw from a single `rand_chacha::ChaCha8Rng` stream seeded with `seed_from_u64(seed)` and consumed in a fixed order. The same seed therefore gives the same output. The Python API always passes the seed explicitly: `seed=None` draws one in Python, and the generators record it in `graph.metadata["seed"]`, so an unseeded graph can still be regenerated (in Rust, `seed: None` draws OS entropy and is not reproducible). Golden tests pin it exactly — edges, labels and features of SBM, DC-SBM, BA and cSBM in `crates/plekton-core/tests/determinism_golden.rs`, label propagation and SLPA in `crates/plekton-fit/tests/determinism_golden.rs` — and CI runs them on Linux, macOS and Windows. `mixing_graph` is tested for same-seed reproducibility but has no golden.
+Every generator (`sbm`, `csbm`, `ba`, `mixing`) and both `plekton-fit` detectors (label propagation, SLPA) draw from a single `rand_chacha::ChaCha8Rng` stream seeded with `seed_from_u64(seed)` and consumed in a fixed order. The same seed therefore gives the same output. The Python API always passes the seed explicitly: `seed=None` draws one in Python, and the generators record it in `graph.metadata["seed"]`, so an unseeded graph can still be regenerated (in Rust, `seed: None` draws OS entropy and is not reproducible). Golden tests pin it exactly — edges, labels, and features of SBM, DC-SBM, BA, cSBM, and `mixing_graph` in `crates/plekton-core/tests/determinism_golden.rs`, label propagation and SLPA in `crates/plekton-fit/tests/determinism_golden.rs` — and CI runs them on Linux, macOS, and Windows.
 
 `plekton-sparsify` seeds the same way but splits the work over two streams of `ChaCha8Rng::seed_from_u64(seed)`: the effective-resistance projection reads stream 0 and weighted sampling (`"sampled"`) reads stream 1, so one seed given to both does not make the sampling re-read the draws that produced its scores.
 
