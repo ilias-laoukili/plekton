@@ -5,13 +5,13 @@
 :root[data-theme], :root:not([data-theme]) {
   --main-background-color: var(--brand-paper);
   --main-color: var(--brand-ink);
-  --sidebar-background-color: var(--brand-surface);
+  --sidebar-background-color: var(--brand-paper);
   --sidebar-background-color-hover: var(--brand-border);
   --sidebar-border-color: var(--brand-border);
   --sidebar-current-link-background-color: var(--brand-border);
   --code-block-background-color: var(--brand-surface);
   --border-color: var(--brand-border);
-  --headings-border-bottom-color: var(--brand-border);
+  --headings-border-bottom-color: transparent;
   --table-alt-row-background-color: var(--brand-surface);
   --button-background-color: var(--brand-surface);
   --right-side-color: var(--brand-muted);
@@ -29,9 +29,16 @@
   --font-family: var(--brand-font-sans);
   --font-family-code: var(--brand-font-mono);
 }
-/* The few rules where rustdoc names its fonts itself. */
-.rustdoc-breadcrumbs, ul.all-items, .deprecated-count, .scraped-example-list { font-family: var(--brand-font-sans); }
+/* rustdoc names Fira Sans itself in one rule: the same selectors take the brand font instead.
+   shortcut: copied from rustdoc 1.100's stylesheet, recheck it when rustdoc changes that rule. */
+#crate-search, h1, h2, h3, h4, h5, h6, .sidebar, rustdoc-topbar, .search-input,
+.search-results .result-name, .item-table dt > a, .out-of-band, .sub-heading, span.since, a.src,
+rustdoc-toolbar, summary.hideme, .scraped-example-list, .rustdoc-breadcrumbs, .search-switcher,
+ul.all-items, .deprecated-count { font-family: var(--brand-font-sans); }
 kbd { font-family: var(--brand-font-mono); }
+/* Material's scale: code at .85em, page titles at 2rem (rustdoc keeps its own on phones). */
+.rustdoc pre, .docblock :not(pre) > code, .item-table dd code { font-size: .85em; }
+@media (min-width: 701px) { .main-heading h1 { font-size: 2rem; } }
 
 /* The topbar's search and theme control stand in for rustdoc's own. */
 #search-button, .settings-menu { display: none !important; }
