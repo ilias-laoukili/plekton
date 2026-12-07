@@ -19,8 +19,14 @@ use crate::{
 /// Why `homophily` is `null` for a graph without edges.
 const NO_EDGES: &str = "the graph has no edges";
 
-/// Why `homophily` is `null` for a graph written without labels.
+/// Why `homophily` is `null` for a `v1` graph written without labels.
 const NO_LABELS: &str = "the graph carries no labels; every node is written in community 0";
+
+/// Why `homophily` is `null` for a `v2` graph written without labels.
+const NO_LABELS_V2: &str = "the graph carries no labels";
+
+/// Why undirected-only summary metrics are `null` on a directed `v2` graph.
+const DIRECTED_UNSUPPORTED: &str = "this metric is defined here for undirected graphs only";
 
 // Helpers: core result → GraphOutput
 
@@ -132,8 +138,12 @@ fn assemble_graph_output(
     GraphOutput {
         metadata: Metadata {
             schema: crate::types::GRAPH_SCHEMA_ID.to_string(),
+            plekton_version: None,
             n_nodes,
             n_edges: edges_usize.len(),
+            directed: None,
+            weighted: None,
+            seed: None,
             homophily,
             avg_degree_actual,
             n_components: Some(n_components),
@@ -150,8 +160,127 @@ fn assemble_graph_output(
         nodes,
         edges: edges_usize
             .iter()
-            .map(|&(source, target)| EdgeJson { source, target })
+            .map(|&(source, target)| EdgeJson {
+                source,
+                target,
+                weight: None,
+            })
             .collect(),
+    }
+}
+
+/// Assemble a `plekton.graph/v2` [`GraphOutput`], stamping `plekton_version`,
+/// `directed`, `weighted`, and optional `seed`.
+fn assemble_graph_output_v2(
+    n_nodes: usize,
+    edges_usize: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    directed: bool,
+    seed: Option<u64>,
+    homophily: Result<f64, &'static str>,
+    nodes: Vec<NodeJson>,
+) -> GraphOutput {
+    let (avg_degree_actual, n_components, transitivity_global, density, assortativity) = if directed
+    {
+        if n_nodes == 0 {
+            (None, 0, None, None, None)
+        } else {
+            let n_edges = edges_usize.len();
+            let avg_deg =
+                plekton_metrics::count_to_f64(n_edges) / plekton_metrics::count_to_f64(n_nodes);
+            let comps = count_components(n_nodes, edges_usize);
+            let dens = if n_nodes >= 2 {
+                let n = plekton_metrics::count_to_f64(n_nodes);
+                Some(plekton_metrics::count_to_f64(n_edges) / (n * (n - 1.0)))
+            } else {
+                None
+            };
+            (Some(avg_deg), comps, None, dens, None)
+        }
+    } else {
+        compute_metrics(n_nodes, edges_usize)
+    };
+
+    let mut metrics_skipped = Vec::new();
+    let homophily = match homophily {
+        Ok(value) => Some(value),
+        Err(reason) => {
+            metrics_skipped.push(SkippedMetric::undefined("homophily", reason));
+            None
+        }
+    };
+    if avg_degree_actual.is_none() {
+        metrics_skipped.push(SkippedMetric::undefined(
+            "avg_degree_actual",
+            "the graph has no nodes, so there is no mean to take",
+        ));
+    }
+    if transitivity_global.is_none() {
+        metrics_skipped.push(if directed {
+            SkippedMetric::undefined("transitivity_global", DIRECTED_UNSUPPORTED)
+        } else if n_nodes > TRANSITIVITY_THRESHOLD {
+            SkippedMetric::too_large("transitivity_global", n_nodes, TRANSITIVITY_THRESHOLD)
+        } else {
+            SkippedMetric::undefined(
+                "transitivity_global",
+                "no node has two neighbours, so there is no open triplet to be a fraction of",
+            )
+        });
+    }
+    metrics_skipped.push(SkippedMetric::new(
+        "clustering_mean_local",
+        "this producer computes global transitivity only; mean local clustering is a \
+         different statistic and was never measured here",
+    ));
+    if density.is_none() {
+        metrics_skipped.push(SkippedMetric::undefined(
+            "density",
+            "the graph has fewer than two nodes, so no pair of them can be an edge",
+        ));
+    }
+    if assortativity.is_none() {
+        metrics_skipped.push(SkippedMetric::undefined(
+            "assortativity",
+            if directed {
+                DIRECTED_UNSUPPORTED
+            } else {
+                "the graph has no edges, or every edge joins the same degree pair"
+            },
+        ));
+    }
+
+    let edges = edges_usize
+        .iter()
+        .enumerate()
+        .map(|(idx, &(source, target))| EdgeJson {
+            source,
+            target,
+            weight: weights.map(|w| w[idx]),
+        })
+        .collect();
+
+    GraphOutput {
+        metadata: Metadata {
+            schema: crate::types::GRAPH_SCHEMA_V2_ID.to_string(),
+            plekton_version: Some(crate::types::PLEKTON_VERSION.to_string()),
+            n_nodes,
+            n_edges: edges_usize.len(),
+            directed: Some(directed),
+            weighted: Some(weights.is_some()),
+            seed,
+            homophily,
+            avg_degree_actual,
+            n_components: Some(n_components),
+            clustering_coeff: transitivity_global,
+            transitivity_global,
+            clustering_mean_local: None,
+            metrics_skipped,
+            density,
+            assortativity,
+            feature_schema: None,
+        },
+        nodes,
+        edges,
     }
 }
 
@@ -211,7 +340,7 @@ pub fn arrays_to_graph_output(
         edges_usize.push((u, v));
     }
 
-    let community = |node_idx: usize| labels.map_or(0, |labels| labels[node_idx]);
+    let community = |node_idx: usize| Some(labels.map_or(0, |labels| labels[node_idx]));
     let nodes = match x_flat {
         Some((flat, feat_dim)) => {
             let expected = n_nodes.checked_mul(feat_dim).ok_or_else(|| {
@@ -259,13 +388,160 @@ pub fn arrays_to_graph_output(
     ))
 }
 
-/// Converts an SBM result into the JSON output structure.
+fn build_nodes_json(
+    n_nodes: usize,
+    x_flat: Option<(&[f32], usize)>,
+    mut community_for: impl FnMut(usize) -> Option<usize>,
+) -> Result<Vec<NodeJson>, SynthGraphError> {
+    match x_flat {
+        Some((flat, feat_dim)) => {
+            let expected = n_nodes.checked_mul(feat_dim).ok_or_else(|| {
+                SynthGraphError::Feature(format!(
+                    "n_nodes ({n_nodes}) * feat_dim ({feat_dim}) overflows usize"
+                ))
+            })?;
+            if flat.len() != expected {
+                return Err(SynthGraphError::Feature(format!(
+                    "feature buffer length {} does not match n_nodes ({n_nodes}) * feat_dim ({feat_dim})",
+                    flat.len()
+                )));
+            }
+            if flat.iter().any(|v| !v.is_finite()) {
+                return Err(SynthGraphError::Feature(
+                    "x must contain only finite values".into(),
+                ));
+            }
+            Ok((0..n_nodes)
+                .map(|node_idx| NodeJson {
+                    id: node_idx,
+                    community: community_for(node_idx),
+                    features: Some(flat[node_idx * feat_dim..(node_idx + 1) * feat_dim].to_vec()),
+                })
+                .collect())
+        }
+        None => Ok((0..n_nodes)
+            .map(|node_idx| NodeJson {
+                id: node_idx,
+                community: community_for(node_idx),
+                features: None,
+            })
+            .collect()),
+    }
+}
+
+fn validate_simple_edges(
+    n_nodes: usize,
+    edges: &[(i64, i64)],
+    directed: bool,
+) -> Result<Vec<(usize, usize)>, SynthGraphError> {
+    let mut edges_usize = Vec::with_capacity(edges.len());
+    let mut seen_edges = std::collections::HashSet::with_capacity(edges.len());
+    for &(src, dst) in edges {
+        let Ok(u) = usize::try_from(src) else {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "edge endpoint {src} must be non-negative"
+            )));
+        };
+        let Ok(v) = usize::try_from(dst) else {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "edge endpoint {dst} must be non-negative"
+            )));
+        };
+        if u >= n_nodes || v >= n_nodes {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "edge ({u}, {v}) out of bounds for n_nodes={n_nodes}"
+            )));
+        }
+        if u == v {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "edge ({u}, {v}) is a self-loop"
+            )));
+        }
+        if !directed && u > v {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "undirected edge ({u}, {v}) is not canonical (expected u < v)"
+            )));
+        }
+        if !seen_edges.insert((u, v)) {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "duplicate edge ({u}, {v})"
+            )));
+        }
+        edges_usize.push((u, v));
+    }
+    Ok(edges_usize)
+}
+
+/// Validates and converts raw edges, optional node labels, optional node
+/// features, optional positive edge weights, and orientation into a
+/// `plekton.graph/v2` [`GraphOutput`].
+///
+/// Unlike the `v1` writer ([`arrays_to_graph_output`]), unlabelled graphs omit
+/// `community` on every node instead of writing `0`, directed arcs are
+/// preserved, positive finite weights are written per edge, and
+/// `metadata.plekton_version` records the producer crate version.
+///
+/// # Errors
+/// Returns [`SynthGraphError::InvalidParameter`] for bad labels, out-of-range
+/// or non-simple edges, or non-finite/non-positive/mismatched weights, or
+/// [`SynthGraphError::Feature`] for invalid node features.
+pub fn arrays_to_graph_output_v2(
+    n_nodes: usize,
+    edges: &[(i64, i64)],
+    labels: Option<&[usize]>,
+    x_flat: Option<(&[f32], usize)>,
+    weights: Option<&[f64]>,
+    directed: bool,
+    seed: Option<u64>,
+) -> Result<GraphOutput, SynthGraphError> {
+    if let Some(labels) = labels.filter(|labels| labels.len() != n_nodes) {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "labels has {} entries for n_nodes={n_nodes}",
+            labels.len()
+        )));
+    }
+    if let Some(w) = weights {
+        if w.len() != edges.len() {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "weights has {} entries for {} edges",
+                w.len(),
+                edges.len()
+            )));
+        }
+        if let Some((idx, &bad)) = w
+            .iter()
+            .enumerate()
+            .find(|(_, val)| !val.is_finite() || **val <= 0.0)
+        {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "weight at edge {idx} must be finite and > 0, got {bad}"
+            )));
+        }
+    }
+    let edges_usize = validate_simple_edges(n_nodes, edges, directed)?;
+    let nodes = build_nodes_json(n_nodes, x_flat, |idx| labels.map(|lbls| lbls[idx]))?;
+    let homophily = match labels {
+        Some(labels) => edge_homophily(edges, labels)?.ok_or(NO_EDGES),
+        None => Err(NO_LABELS_V2),
+    };
+    Ok(assemble_graph_output_v2(
+        n_nodes,
+        &edges_usize,
+        weights,
+        directed,
+        seed,
+        homophily,
+        nodes,
+    ))
+}
+
+/// Converts an SBM result into the `v1` JSON output structure.
 #[must_use]
 pub fn sbm_result_to_graph_output(result: &SbmCoreResult) -> GraphOutput {
     let nodes = (0..result.n_nodes)
         .map(|node_idx| NodeJson {
             id: node_idx,
-            community: result.labels[node_idx],
+            community: Some(result.labels[node_idx]),
             features: None,
         })
         .collect();
@@ -278,7 +554,29 @@ pub fn sbm_result_to_graph_output(result: &SbmCoreResult) -> GraphOutput {
     )
 }
 
-/// Converts a cSBM result into the JSON output structure.
+/// Converts an SBM result into the `v2` JSON output structure.
+#[must_use]
+pub fn sbm_result_to_graph_output_v2(result: &SbmCoreResult, seed: Option<u64>) -> GraphOutput {
+    let nodes = (0..result.n_nodes)
+        .map(|node_idx| NodeJson {
+            id: node_idx,
+            community: Some(result.labels[node_idx]),
+            features: None,
+        })
+        .collect();
+    let edges_usize = edges_to_usize(&result.canonical_edges, result.n_nodes);
+    assemble_graph_output_v2(
+        result.n_nodes,
+        &edges_usize,
+        None,
+        false,
+        seed,
+        result.effective_h.ok_or(NO_EDGES),
+        nodes,
+    )
+}
+
+/// Converts a cSBM result into the `v1` JSON output structure.
 #[must_use]
 pub fn csbm_result_to_graph_output(result: &CsbmCoreResult) -> GraphOutput {
     let nodes = (0..result.n_nodes)
@@ -288,7 +586,7 @@ pub fn csbm_result_to_graph_output(result: &CsbmCoreResult) -> GraphOutput {
                 .to_vec();
             NodeJson {
                 id: node_idx,
-                community: result.labels[node_idx],
+                community: Some(result.labels[node_idx]),
                 features: Some(feats),
             }
         })
@@ -300,6 +598,107 @@ pub fn csbm_result_to_graph_output(result: &CsbmCoreResult) -> GraphOutput {
         result.effective_h.ok_or(NO_EDGES),
         nodes,
     )
+}
+
+/// Converts a cSBM result into the `v2` JSON output structure.
+#[must_use]
+pub fn csbm_result_to_graph_output_v2(result: &CsbmCoreResult, seed: Option<u64>) -> GraphOutput {
+    let nodes = (0..result.n_nodes)
+        .map(|node_idx| {
+            let feats: Vec<f32> = result.x_flat
+                [node_idx * result.feat_dim..(node_idx + 1) * result.feat_dim]
+                .to_vec();
+            NodeJson {
+                id: node_idx,
+                community: Some(result.labels[node_idx]),
+                features: Some(feats),
+            }
+        })
+        .collect();
+    let edges_usize = edges_to_usize(&result.canonical_edges, result.n_nodes);
+    assemble_graph_output_v2(
+        result.n_nodes,
+        &edges_usize,
+        None,
+        false,
+        seed,
+        result.effective_h.ok_or(NO_EDGES),
+        nodes,
+    )
+}
+
+/// Collects optional node labels from [`NodeJson`] entries.
+///
+/// Returns `Ok(Some(labels))` when every node carries a `community`, `Ok(None)`
+/// when no node does (or when `nodes` is empty), and an error when labels are
+/// only partially supplied.
+///
+/// # Errors
+/// Returns [`SynthGraphError::InvalidParameter`] if some (but not all) nodes
+/// carry a `community` field.
+pub fn collect_node_labels(nodes: &[NodeJson]) -> Result<Option<Vec<usize>>, SynthGraphError> {
+    let any_present = nodes.iter().any(|n| n.community.is_some());
+    if !any_present {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(c) = node.community else {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "node {} is missing community — all nodes must have a community label or none",
+                node.id
+            )));
+        };
+        out.push(c);
+    }
+    Ok(Some(out))
+}
+
+/// Collects optional positive finite edge weights from [`EdgeJson`] entries.
+///
+/// Validates consistency with `weighted_hint` (`metadata.weighted` in `v2`).
+///
+/// # Errors
+/// Returns [`SynthGraphError::InvalidParameter`] if weights are partial,
+/// contradict `weighted_hint`, or contain non-finite or non-positive values.
+pub fn collect_edge_weights(
+    edges: &[EdgeJson],
+    weighted_hint: Option<bool>,
+) -> Result<Option<Vec<f64>>, SynthGraphError> {
+    let any_present = edges.iter().any(|e| e.weight.is_some());
+    if weighted_hint == Some(false) && any_present {
+        return Err(SynthGraphError::InvalidParameter(
+            "metadata.weighted is false, but an edge carries a weight".into(),
+        ));
+    }
+    if edges.is_empty() {
+        return Ok((weighted_hint == Some(true)).then(Vec::new));
+    }
+    if !any_present {
+        if weighted_hint == Some(true) {
+            return Err(SynthGraphError::InvalidParameter(
+                "metadata.weighted is true, but edges carry no weight".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(edges.len());
+    for (idx, edge) in edges.iter().enumerate() {
+        let Some(w) = edge.weight else {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "edge {idx} ({}, {}) is missing weight — all edges must carry a weight or none",
+                edge.source, edge.target
+            )));
+        };
+        if !w.is_finite() || w <= 0.0 {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "edge {idx} ({}, {}) weight must be finite and > 0, got {w}",
+                edge.source, edge.target
+            )));
+        }
+        out.push(w);
+    }
+    Ok(Some(out))
 }
 
 /// Collects node features into a flat buffer.
@@ -428,7 +827,10 @@ mod tests {
 
         // No labels: every node in community 0, and no homophily to report.
         let unlabelled = arrays_to_graph_output(3, &[(0, 1), (1, 2)], None, None)?;
-        assert!(unlabelled.nodes.iter().all(|node| node.community == 0));
+        assert!(unlabelled
+            .nodes
+            .iter()
+            .all(|node| node.community == Some(0)));
         assert_eq!(unlabelled.metadata.homophily, None);
         assert_eq!(
             skipped_reason(&unlabelled, "homophily"),

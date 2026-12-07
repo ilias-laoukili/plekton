@@ -8,12 +8,21 @@ use serde::{Deserialize, Serialize};
 
 // JSON output structs — canonical graph-JSON contract: metadata / nodes / edges
 
-/// Format id stamped into every graph JSON's `metadata.schema`.
+/// Format id stamped into every `v1` graph JSON's `metadata.schema`.
 ///
 /// The external contract is `schemas/graph.schema.json`.
 pub const GRAPH_SCHEMA_ID: &str = "plekton.graph/v1";
 
-/// Serde default: files written before the tag existed read as the current id.
+/// Format id stamped into every `v2` graph JSON's `metadata.schema`.
+///
+/// The external contract is `schemas/graph.v2.schema.json`.
+pub const GRAPH_SCHEMA_V2_ID: &str = "plekton.graph/v2";
+
+/// `SemVer` string of the `plekton` crate, written as `metadata.plekton_version`
+/// on `v2` exports for provenance (never used to gate read compatibility).
+pub const PLEKTON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Serde default: files written before the tag existed read as `v1`.
 fn graph_schema_id() -> String {
     GRAPH_SCHEMA_ID.to_string()
 }
@@ -21,13 +30,25 @@ fn graph_schema_id() -> String {
 /// Graph-level statistics serialised in the JSON metadata block.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Metadata {
-    /// Graph-JSON format id ([`GRAPH_SCHEMA_ID`]).
+    /// Graph-JSON format id ([`GRAPH_SCHEMA_ID`] or [`GRAPH_SCHEMA_V2_ID`]).
     #[serde(default = "graph_schema_id")]
     pub schema: String,
+    /// `SemVer` string of the `plekton` producer (`v2` exports; provenance only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plekton_version: Option<String>,
     /// Number of nodes in the generated graph.
     pub n_nodes: usize,
-    /// Number of canonical (undirected) edges in the graph.
+    /// Number of canonical edges (or arcs, when `directed == Some(true)`).
     pub n_edges: usize,
+    /// Whether edges are directed arcs (`v2` exports; `None` in `v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directed: Option<bool>,
+    /// Whether every edge carries a positive finite weight (`v2` exports; `None` in `v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighted: Option<bool>,
+    /// Optional PRNG seed recorded by a generator (`v2` exports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     /// Effective homophily — the fraction of edges whose endpoints share a
     /// community label. Differs from the *requested* homophily because of
     /// rounding when block sizes are unequal.
@@ -97,19 +118,26 @@ pub struct NodeJson {
     /// Node index — globally unique within the graph; `0..n_nodes`.
     pub id: usize,
     /// Community / block assignment used as the node's classification label.
-    pub community: usize,
+    ///
+    /// Always `Some(_)` in `v1` documents; `None` (omitted) on unlabelled `v2`
+    /// graphs so unlabelled round-trips never invent community `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community: Option<usize>,
     /// Optional feature vector. Present for cSBM, absent for plain SBM / BA.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<f32>>,
 }
 
-/// Canonical undirected edge in the JSON output (`source < target`).
+/// Edge (or directed arc, in `v2`) in the JSON output.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct EdgeJson {
-    /// Lower-indexed endpoint of the edge.
+    /// Source endpoint (`source < target` for undirected graphs).
     pub source: usize,
-    /// Higher-indexed endpoint of the edge.
+    /// Target endpoint.
     pub target: usize,
+    /// Optional strictly positive finite edge weight (`v2` weighted graphs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
 }
 
 /// Root structure of the JSON output format.

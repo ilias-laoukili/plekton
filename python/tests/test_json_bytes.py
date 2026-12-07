@@ -80,14 +80,27 @@ _TO_JSON = {
 
 
 @pytest.mark.parametrize("name", sorted(_FROM_CONFIG))
-def test_generate_from_config_writes_the_same_bytes(name: str) -> None:
-    """``generate_from_config`` writes an ordinary graph exactly as before."""
+def test_generate_from_config_v1_writes_the_same_bytes(name: str) -> None:
+    """``generate_from_config`` with ``schema='v1'`` writes the exact frozen v1 bytes."""
     config, digest = _FROM_CONFIG[name]
-    assert _sha256(plekton.generate_from_config(json.dumps(config))) == digest
+    v1_cfg = {**config, "schema": "v1"}
+    assert _sha256(plekton.generate_from_config(json.dumps(v1_cfg))) == digest
 
 
 @pytest.mark.parametrize("seed", sorted(_TO_JSON))
-def test_to_json_writes_the_same_bytes(seed: int) -> None:
-    """``to_json`` writes an ordinary generated graph exactly as before."""
+def test_to_json_v1_writes_the_same_bytes(seed: int) -> None:
+    """``to_json(..., schema='v1')`` writes the exact frozen v1 bytes."""
     graph = plekton.generate_sbm(60, 3, p_in=0.2, p_out=0.02, seed=seed)
-    assert _sha256(plekton.to_json(graph)) == _TO_JSON[seed]
+    assert _sha256(plekton.to_json(graph, schema="v1")) == _TO_JSON[seed]
+
+
+def test_v2_json_is_deterministic_and_stamps_producer_version() -> None:
+    """Default ``v2`` exports are byte-identical across calls and stamp ``plekton_version``."""
+    graph = plekton.generate_sbm(60, 3, p_in=0.2, p_out=0.02, seed=3)
+    first = plekton.to_json(graph)
+    second = plekton.to_json(graph)
+    assert first == second
+    meta = json.loads(first)["metadata"]
+    assert meta["schema"] == "plekton.graph/v2"
+    assert meta["plekton_version"] == plekton.__version__
+    assert meta["seed"] == 3

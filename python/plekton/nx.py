@@ -44,12 +44,20 @@ def _graph_to_networkx(
     drop_edge_attrs: bool,
 ) -> nx.Graph:
     """Convert an in-memory ``plekton.Graph`` directly without a JSON round-trip."""
-    require_undirected_plain(
-        graph,
-        target="to_networkx",
-        verb="converted",
-        drop_edge_attrs=drop_edge_attrs,
-    )
+    if graph.directed and not directed:
+        require_undirected_plain(
+            graph,
+            target="to_networkx",
+            verb="converted",
+            drop_edge_attrs=drop_edge_attrs,
+        )
+    elif graph.edge_attrs and not drop_edge_attrs:
+        names = ", ".join(sorted(graph.edge_attrs))
+        msg = (
+            f"to_networkx does not carry edge attributes ({names}); pass "
+            "drop_edge_attrs=True to convert without them"
+        )
+        raise ValueError(msg)
 
     out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
     out.graph.update(thaw_metadata(graph.metadata))
@@ -58,26 +66,35 @@ def _graph_to_networkx(
     x_list: list[list[float]] | None = None if graph.x is None else graph.x.tolist()
     if x_list is not None:
         if labels_list is None:
-            out.add_nodes_from(
-                (node_id, {"community": 0, "features": row})
-                for node_id, row in enumerate(x_list)
-            )
+            out.add_nodes_from((node_id, {"features": row}) for node_id, row in enumerate(x_list))
         else:
             out.add_nodes_from(
                 (node_id, {"community": lbl, "features": row})
                 for node_id, (lbl, row) in enumerate(zip(labels_list, x_list, strict=True))
             )
     elif labels_list is None:
-        out.add_nodes_from((node_id, {"community": 0}) for node_id in range(graph.n_nodes))
+        out.add_nodes_from(range(graph.n_nodes))
     else:
         out.add_nodes_from(
             (node_id, {"community": lbl}) for node_id, lbl in enumerate(labels_list)
         )
 
     edge_rows = graph.edges.tolist()
-    out.add_edges_from(edge_rows)
-    if directed:
-        out.add_edges_from((dst, src) for src, dst in edge_rows)
+    if graph.weights is None:
+        out.add_edges_from(edge_rows)
+        if directed and not graph.directed:
+            out.add_edges_from((dst, src) for src, dst in edge_rows)
+    else:
+        weights_list = graph.weights.tolist()
+        out.add_edges_from(
+            (src, dst, {"weight": w})
+            for (src, dst), w in zip(edge_rows, weights_list, strict=True)
+        )
+        if directed and not graph.directed:
+            out.add_edges_from(
+                (dst, src, {"weight": w})
+                for (src, dst), w in zip(edge_rows, weights_list, strict=True)
+            )
 
     return out
 
@@ -104,14 +121,16 @@ def to_networkx(
         )
 
     doc = coerce_graph_dict(graph)
-
-    out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
-
     metadata = doc.get("metadata") or {}
+    doc_directed = bool(metadata.get("directed", False))
+    out: nx.Graph = nx.DiGraph() if (directed or doc_directed) else nx.Graph()
     out.graph.update(metadata)
 
     for node in doc.get("nodes", []):
-        attrs: dict[str, Any] = {"community": int(node.get("community", 0))}
+        attrs: dict[str, Any] = {}
+        community = node.get("community")
+        if community is not None:
+            attrs["community"] = int(community)
         features = node.get("features")
         if features is not None:
             attrs["features"] = list(features)
@@ -123,9 +142,12 @@ def to_networkx(
     for edge in doc.get("edges", []):
         source = int(edge["source"])
         target = int(edge["target"])
-        out.add_edge(source, target)
-        if directed:
-            out.add_edge(target, source)
+        edge_attrs: dict[str, Any] = {}
+        if "weight" in edge and edge["weight"] is not None:
+            edge_attrs["weight"] = float(edge["weight"])
+        out.add_edge(source, target, **edge_attrs)
+        if directed and not doc_directed:
+            out.add_edge(target, source, **edge_attrs)
 
     return out
 

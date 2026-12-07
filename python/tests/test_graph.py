@@ -365,12 +365,17 @@ def test_a_single_community_has_homophily_one_everywhere() -> None:
 
 
 def test_to_json_without_labels_writes_no_homophily() -> None:
-    """Without labels, every node goes in community 0 and no homophily is reported."""
-    # Community 0 is written because the field is required; measuring it would invent.
-    written = json.loads(plekton.to_json(Graph(EDGES, n_nodes=4)))
-    assert {node["community"] for node in written["nodes"]} == {0}
-    assert written["metadata"]["homophily"] is None
-    assert _skipped(written["metadata"], "homophily") == [
+    """v2 omits community on unlabelled graphs; v1 writes stand-in 0 with null homophily."""
+    g = Graph(EDGES, n_nodes=4)
+    v2 = json.loads(plekton.to_json(g))
+    assert all("community" not in node for node in v2["nodes"])
+    assert v2["metadata"]["homophily"] is None
+    assert Graph.from_json(json.dumps(v2)).labels is None
+
+    v1 = json.loads(plekton.to_json(g, schema="v1"))
+    assert {node["community"] for node in v1["nodes"]} == {0}
+    assert v1["metadata"]["homophily"] is None
+    assert _skipped(v1["metadata"], "homophily") == [
         {
             "metric": "homophily",
             "reason": (
@@ -542,3 +547,95 @@ def test_package_exposes_version() -> None:
     assert isinstance(plekton.__version__, str)
     assert plekton.__version__ == version("plekton")
     assert "__version__" in plekton.__all__
+
+
+def test_graph_weights_validation_subgraph_pickle_and_edge_index() -> None:
+    """Positive finite edge weights round-trip across Graph, edge_subgraph, pickle and PyG."""
+    w = np.array([0.5, 1.5, 2.0, 3.25], dtype=np.float64)
+    g = Graph(EDGES, n_nodes=4, weights=w)
+    assert g.weights is not None
+    assert not g.weights.flags.writeable
+    np.testing.assert_array_equal(g.weights, w)
+    assert "weighted" in repr(g)
+
+    sub = g.edge_subgraph([True, False, True, False])
+    assert sub.weights is not None
+    np.testing.assert_array_equal(sub.weights, [0.5, 2.0])
+
+    unpickled = pickle.loads(pickle.dumps(g))  # noqa: S301
+    np.testing.assert_array_equal(unpickled.weights, w)
+
+    w_doubled = np.concatenate((w, w))
+    from_ei = Graph.from_edge_index(g.edge_index, n_nodes=4, weights=w_doubled)
+    np.testing.assert_array_equal(from_ei.weights, w)
+
+    for bad_w in ([0.0, 1.0, 1.0, 1.0], [-1.0, 1.0, 1.0, 1.0], [float("nan"), 1.0, 1.0, 1.0]):
+        with pytest.raises(ValueError, match=r"finite|positive"):
+            Graph(EDGES, n_nodes=4, weights=bad_w)
+    with pytest.raises(ValueError, match="asymmetric"):
+        Graph.from_edge_index(g.edge_index, n_nodes=4, weights=np.arange(1, 9, dtype=np.float64))
+
+
+def test_v2_json_preserves_unlabelled_weighted_directed_and_seed() -> None:
+    """v2 JSON keeps labels=None, directed arcs, weights, and records seed & plekton_version."""
+    edges = np.array([[0, 1], [1, 0], [2, 0]], dtype=np.int64)
+    weights = np.array([0.25, 0.75, 2.5], dtype=np.float64)
+    g = Graph(edges, n_nodes=3, weights=weights, directed=True)
+    doc_str = plekton.to_json(g)
+    doc = json.loads(doc_str)
+    assert doc["metadata"]["schema"] == "plekton.graph/v2"
+    assert doc["metadata"]["plekton_version"] == plekton.__version__
+    assert doc["metadata"]["directed"] is True
+    assert doc["metadata"]["weighted"] is True
+    assert doc["metadata"]["homophily"] is None
+
+    back = Graph.from_json(doc_str)
+    assert back.labels is None
+    assert back.directed is True
+    assert back.weights is not None
+    np.testing.assert_array_equal(back.edges, edges)
+    np.testing.assert_array_equal(back.weights, weights)
+
+    with pytest.raises(ValueError, match="v1"):
+        plekton.to_json(g, schema="v1")
+
+    # AMEL-18: generate_from_config without seed draws and records metadata["seed"].
+    cfg = json.dumps(
+        {
+            "model_type": "sbm",
+            "parameters": {"n_nodes": 20, "n_communities": 2, "homophily": 0.8, "avg_degree": 4.0},
+        },
+    )
+    out = json.loads(plekton.generate_from_config(cfg))
+    assert isinstance(out["metadata"]["seed"], int)
+
+
+def test_npz_roundtrip_is_deterministic_and_signed(tmp_path: Path) -> None:
+    """save_npz / Graph.from_npz are byte-identical and carry plekton_schema + plekton_version."""
+    g = Graph(
+        EDGES,
+        n_nodes=4,
+        labels=[0, 0, 1, 1],
+        x=np.arange(8, dtype=np.float32).reshape(4, 2),
+        weights=[1.0, 2.0, 3.0, 4.0],
+        edge_attrs={"tag": np.array([10, 20, 30, 40], dtype=np.int32)},
+        metadata={"seed": 42},
+    )
+    p1 = tmp_path / "g1.npz"
+    p2 = tmp_path / "g2.npz"
+    plekton.save_npz(g, p1)
+    plekton.save_npz(g, p2)
+    assert p1.read_bytes() == p2.read_bytes()
+
+    with np.load(p1, allow_pickle=False) as zf:
+        assert str(zf["plekton_schema"].item()) == "plekton.graph/v2"
+        assert str(zf["plekton_version"].item()) == plekton.__version__
+
+    back = Graph.from_npz(p1)
+    np.testing.assert_array_equal(back.edges, g.edges)
+    np.testing.assert_array_equal(back.labels, g.labels)
+    np.testing.assert_array_equal(back.x, g.x)
+    np.testing.assert_array_equal(back.weights, g.weights)
+    np.testing.assert_array_equal(back.edge_attrs["tag"], g.edge_attrs["tag"])
+    assert back.metadata["seed"] == 42
+    assert back.metadata["plekton_version"] == plekton.__version__

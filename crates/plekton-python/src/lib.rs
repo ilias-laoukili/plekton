@@ -27,11 +27,12 @@ use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
 };
 use plekton::{
-    arrays_to_graph_output, collect_node_features, generate_ba_core,
-    generate_csbm as generate_csbm_core, generate_from_config_native, generate_sbm_core,
+    arrays_to_graph_output, arrays_to_graph_output_v2, collect_edge_weights, collect_node_features,
+    collect_node_labels, generate_ba_core, generate_csbm as generate_csbm_core,
+    generate_from_config_native, generate_sbm_core,
     generate_sbm_from_fit as generate_sbm_from_fit_core, BlockAssignment, BlockConnection,
     CsbmConfig, CsbmCoreResult, DegreeCorrection, GraphOutput, SbmCoreResult, SbmFit,
-    SynthGraphError,
+    SynthGraphError, GRAPH_SCHEMA_ID, GRAPH_SCHEMA_V2_ID,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -66,16 +67,25 @@ type CsbmArrays<'py> = (
     Option<f64>,
 );
 
-/// `(edges [E, 2], labels [N], optional x [N, F], metadata as JSON)`.
+/// `(edges [E, 2], optional labels [N], optional x [N, F], optional weights [E], directed, metadata JSON)`.
 type GraphArrays<'py> = (
     Bound<'py, PyArray2<i64>>,
-    Bound<'py, PyArray1<i64>>,
+    Option<Bound<'py, PyArray1<i64>>>,
     Option<Bound<'py, PyArray2<f32>>>,
+    Option<Bound<'py, PyArray1<f64>>>,
+    bool,
     String,
 );
 
 /// The owned arrays [`json_to_graph`] builds without the GIL.
-type ParsedGraph = (Array2<i64>, Array1<i64>, Option<Array2<f32>>, String);
+type ParsedGraph = (
+    Array2<i64>,
+    Option<Array1<i64>>,
+    Option<Array2<f32>>,
+    Option<Array1<f64>>,
+    bool,
+    String,
+);
 
 /// Canonical `(u, v)` pairs as a C-contiguous `(E, 2)` array.
 ///
@@ -304,13 +314,24 @@ fn generate_csbm<'py>(
 
 // ─── JSON output ─────────────────────────────────────────────────────────────
 
-/// Serialises `(edge_index [2, M], n_nodes, optional labels [N], optional x [N, F])`
-/// to canonical `plekton.graph/v1` JSON, optionally writing the document to `path`.
-///
-/// Without labels every node is written in community `0`, and the homophily is
-/// `null` with its reason: there is no labelling to measure.
+/// Serialises a graph into canonical `plekton.graph/v2` (default) or `v1` JSON,
+/// optionally writing the document to `path`.
 #[pyfunction]
-#[pyo3(signature = (edge_index, n_nodes, labels=None, x=None, path=None))]
+#[pyo3(signature = (
+    edge_index,
+    n_nodes,
+    labels=None,
+    x=None,
+    path=None,
+    weights=None,
+    directed=false,
+    schema="v2",
+    seed=None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches the Python to_json surface across the PyO3 boundary"
+)]
 fn graph_to_json<'py>(
     py: Python<'py>,
     edge_index: PyReadonlyArray2<'py, i64>,
@@ -318,7 +339,31 @@ fn graph_to_json<'py>(
     labels: Option<PyReadonlyArray1<'py, i64>>,
     x: Option<PyReadonlyArray2<'py, f32>>,
     path: Option<&str>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    directed: bool,
+    schema: &str,
+    seed: Option<u64>,
 ) -> PyResult<String> {
+    let emit_v1 = match schema {
+        "v2" | GRAPH_SCHEMA_V2_ID => false,
+        "v1" | GRAPH_SCHEMA_ID => true,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported schema '{other}'; expected 'v2' or 'v1'"
+            )));
+        }
+    };
+    if emit_v1 && directed {
+        return Err(PyValueError::new_err(
+            "plekton.graph/v1 does not support directed graphs; use schema='v2'",
+        ));
+    }
+    if emit_v1 && weights.is_some() {
+        return Err(PyValueError::new_err(
+            "plekton.graph/v1 does not support edge weights; use schema='v2'",
+        ));
+    }
+
     let ei_view = edge_index.as_array();
     if ei_view.nrows() != 2 {
         return Err(PyValueError::new_err(format!(
@@ -334,6 +379,9 @@ fn graph_to_json<'py>(
     }
 
     let labels_usize: Option<Vec<usize>> = labels.as_ref().map(read_labels).transpose()?;
+    let weights_vec: Option<Vec<f64>> = weights
+        .as_ref()
+        .map(|arr| arr.as_array().iter().copied().collect());
 
     let x_owned: Option<(Vec<f32>, usize)> = match x {
         Some(ref arr) => {
@@ -353,23 +401,47 @@ fn graph_to_json<'py>(
 
     let path_owned = path.map(str::to_owned);
     py.allow_threads(move || {
-        // Canonicalise in place without allocating a second edge buffer.
-        raw_edges.retain_mut(|edge| {
-            if edge.0 == edge.1 {
-                return false;
-            }
-            if edge.0 > edge.1 {
-                std::mem::swap(&mut edge.0, &mut edge.1);
-            }
-            true
-        });
-        raw_edges.sort_unstable();
-        raw_edges.dedup();
-
         let x_ref = x_owned
             .as_ref()
             .map(|(flat, feat_dim)| (flat.as_slice(), *feat_dim));
-        let graph = arrays_to_graph_output(n_nodes, &raw_edges, labels_usize.as_deref(), x_ref)?;
+        let graph = if emit_v1 {
+            // Canonicalise in place without allocating a second edge buffer.
+            raw_edges.retain_mut(|edge| {
+                if edge.0 == edge.1 {
+                    return false;
+                }
+                if edge.0 > edge.1 {
+                    std::mem::swap(&mut edge.0, &mut edge.1);
+                }
+                true
+            });
+            raw_edges.sort_unstable();
+            raw_edges.dedup();
+            arrays_to_graph_output(n_nodes, &raw_edges, labels_usize.as_deref(), x_ref)?
+        } else {
+            if !directed && weights_vec.is_none() {
+                raw_edges.retain_mut(|edge| {
+                    if edge.0 == edge.1 {
+                        return false;
+                    }
+                    if edge.0 > edge.1 {
+                        std::mem::swap(&mut edge.0, &mut edge.1);
+                    }
+                    true
+                });
+                raw_edges.sort_unstable();
+                raw_edges.dedup();
+            }
+            arrays_to_graph_output_v2(
+                n_nodes,
+                &raw_edges,
+                labels_usize.as_deref(),
+                x_ref,
+                weights_vec.as_deref(),
+                directed,
+                seed,
+            )?
+        };
         let json = serde_json::to_string_pretty(&graph).map_err(SynthGraphError::Serialization)?;
         if let Some(out_path) = path_owned {
             fs::write(out_path, &json).map_err(SynthGraphError::Io)?;
@@ -381,19 +453,21 @@ fn graph_to_json<'py>(
 
 // ─── JSON input ──────────────────────────────────────────────────────────────
 
-/// Parses canonical `plekton.graph/v1` JSON into `(edges [E, 2], labels [N],
-/// optional x [N, F], metadata as JSON)`. The edges come back exactly as the
-/// document lists them; `plekton.Graph.from_json` validates them.
+/// Parses canonical `plekton.graph/v1` or `plekton.graph/v2` JSON into
+/// `(edges [E, 2], optional labels [N], optional x [N, F], optional weights [E],
+/// directed, metadata JSON)`.
 #[pyfunction]
 #[pyo3(signature = (json_str))]
 fn json_to_graph<'py>(py: Python<'py>, json_str: &str) -> PyResult<GraphArrays<'py>> {
-    let (edges, labels, x, metadata) = py
+    let (edges, labels, x, weights, directed, metadata) = py
         .allow_threads(|| parse_graph_json(json_str))
         .map_err(PyValueError::new_err)?;
     Ok((
         edges.into_pyarray(py),
-        labels.into_pyarray(py),
+        labels.map(|arr| arr.into_pyarray(py)),
         x.map(|arr| arr.into_pyarray(py)),
+        weights.map(|arr| arr.into_pyarray(py)),
+        directed,
         metadata,
     ))
 }
@@ -401,13 +475,15 @@ fn json_to_graph<'py>(py: Python<'py>, json_str: &str) -> PyResult<GraphArrays<'
 fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
     let graph: GraphOutput =
         serde_json::from_str(json_str).map_err(|error| format!("JSON parse error: {error}"))?;
-    if graph.metadata.schema != plekton::GRAPH_SCHEMA_ID {
-        return Err(format!(
-            "unsupported schema '{}'; expected '{}'",
-            graph.metadata.schema,
-            plekton::GRAPH_SCHEMA_ID
-        ));
-    }
+    let is_v1 = match graph.metadata.schema.as_str() {
+        GRAPH_SCHEMA_ID => true,
+        GRAPH_SCHEMA_V2_ID => false,
+        other => {
+            return Err(format!(
+                "unsupported schema '{other}'; expected '{GRAPH_SCHEMA_ID}' or '{GRAPH_SCHEMA_V2_ID}'"
+            ));
+        }
+    };
     // Labels and features are indexed by position, so a node listed out of order
     // would silently take another node's row.
     if let Some((position, node)) = graph
@@ -417,9 +493,8 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
         .find(|(position, node)| node.id != *position)
     {
         return Err(format!(
-            "node at position {position} has id {}: plekton.graph/v1 lists nodes as ids \
-             0..n_nodes, in order",
-            node.id
+            "node at position {position} has id {}: {} lists nodes as ids 0..n_nodes, in order",
+            node.id, graph.metadata.schema
         ));
     }
     let x = collect_node_features(&graph.nodes)
@@ -432,15 +507,31 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
                 .map_err(|error| format!("x shape error: {error}"))
         })
         .transpose()?;
+    let weights_vec = collect_edge_weights(&graph.edges, graph.metadata.weighted)
+        .map_err(|error| error.to_string())?;
+    let directed = if is_v1 {
+        false
+    } else {
+        graph.metadata.directed.unwrap_or(false)
+    };
     let metadata =
         serde_json::to_string(&graph.metadata).map_err(|error| format!("metadata: {error}"))?;
 
-    let GraphOutput { nodes, edges, .. } = graph;
-    let labels_vec = nodes
-        .into_iter()
-        .map(|node| try_to_i64(node.community, "community label"))
-        .collect::<Result<Vec<i64>, String>>()?;
-    let labels = Array1::from(labels_vec);
+    let labels_opt = collect_node_labels(&graph.nodes).map_err(|error| error.to_string())?;
+    if is_v1 && !graph.nodes.is_empty() && labels_opt.is_none() {
+        return Err("plekton.graph/v1 requires a community label on every node".to_owned());
+    }
+    let labels = match labels_opt {
+        Some(vec) => Some(Array1::from(
+            vec.into_iter()
+                .map(|c| try_to_i64(c, "community label"))
+                .collect::<Result<Vec<i64>, String>>()?,
+        )),
+        None if is_v1 => Some(Array1::from(Vec::<i64>::new())),
+        None => None,
+    };
+
+    let GraphOutput { edges, .. } = graph;
     let pairs = edges
         .into_iter()
         .map(|edge| {
@@ -451,7 +542,8 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
         })
         .collect::<Result<Vec<[i64; 2]>, String>>()?;
     let edges = pairs_to_array2(pairs)?;
-    Ok((edges, labels, x, metadata))
+    let weights = weights_vec.map(Array1::from);
+    Ok((edges, labels, x, weights, directed, metadata))
 }
 
 // ─── Config-driven dispatch ──────────────────────────────────────────────────

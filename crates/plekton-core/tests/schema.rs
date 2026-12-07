@@ -236,3 +236,61 @@ fn hetero_graph_validates_against_schema() -> TestResult {
     check(&validator, &value, "hetero graph")?;
     Ok(())
 }
+
+/// Real `v2` graphs (labelled, unlabelled, weighted, directed) validate against
+/// `schemas/graph.v2.schema.json`, stamp `plekton_version`, and round-trip
+/// without inventing labels or losing weights/orientation.
+#[test]
+fn graph_v2_variants_validate_and_roundtrip() -> TestResult {
+    let validator = validator_for("schemas/graph.v2.schema.json")?;
+
+    // 1. Generated SBM with seed.
+    let sbm = plekton::generate_sbm_core(20, 4, 0.5, 0.1, None, Some(7))?;
+    let sbm_v2 = plekton::sbm_result_to_graph_output_v2(&sbm, Some(7));
+    let sbm_val = serde_json::to_value(&sbm_v2)?;
+    assert_eq!(
+        sbm_val["metadata"]["schema"],
+        serde_json::json!(plekton::GRAPH_SCHEMA_V2_ID)
+    );
+    assert_eq!(
+        sbm_val["metadata"]["plekton_version"],
+        serde_json::json!(plekton::PLEKTON_VERSION)
+    );
+    assert_eq!(sbm_val["metadata"]["seed"], serde_json::json!(7));
+    assert_eq!(sbm_val["metadata"]["directed"], serde_json::json!(false));
+    assert_eq!(sbm_val["metadata"]["weighted"], serde_json::json!(false));
+    check(&validator, &sbm_val, "v2 generated SBM")?;
+
+    // 2. Unlabelled, weighted, directed graph.
+    let weighted_dir = plekton::arrays_to_graph_output_v2(
+        3,
+        &[(0, 1), (1, 0), (2, 0)],
+        None,
+        None,
+        Some(&[0.5, 1.5, 2.0]),
+        true,
+        None,
+    )?;
+    let wd_val = serde_json::to_value(&weighted_dir)?;
+    check(&validator, &wd_val, "v2 unlabelled weighted directed graph")?;
+    assert!(wd_val["nodes"][0].get("community").is_none());
+    assert_eq!(wd_val["metadata"]["directed"], serde_json::json!(true));
+    assert_eq!(wd_val["metadata"]["weighted"], serde_json::json!(true));
+    assert!(wd_val["metadata"]["homophily"].is_null());
+
+    let parsed: plekton::GraphOutput = serde_json::from_value(wd_val.clone())?;
+    assert_eq!(plekton::collect_node_labels(&parsed.nodes)?, None);
+    assert_eq!(
+        plekton::collect_edge_weights(&parsed.edges, parsed.metadata.weighted)?,
+        Some(vec![0.5, 1.5, 2.0])
+    );
+
+    // Non-positive weight must fail schema validation.
+    let mut bad_weight = wd_val;
+    bad_weight["edges"][0]["weight"] = serde_json::json!(0.0);
+    assert!(
+        !validator.is_valid(&bad_weight),
+        "weight 0.0 must violate graph.v2.schema.json"
+    );
+    Ok(())
+}

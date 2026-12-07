@@ -17,12 +17,14 @@ from __future__ import annotations
 import json
 import operator
 from collections.abc import Mapping
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, final
 
 import numpy as np
 
 from plekton._graph_io import GraphInput, coerce_graph_json
+from plekton._npz import read_npz_schema
 from plekton._plekton import json_to_graph as _json_to_graph
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -208,6 +210,33 @@ def _check_features(x: npt.ArrayLike | None, n_nodes: int) -> np.ndarray | None:
     return np.ascontiguousarray(arr)
 
 
+def _check_weights(
+    weights: npt.ArrayLike | None,
+    n_edges: int,
+) -> NDArray[np.float64] | None:
+    if weights is None:
+        return None
+    arr = np.asarray(weights)
+    if arr.size == 0 and n_edges == 0:
+        return np.zeros(0, dtype=np.float64)
+    if arr.dtype == np.bool_ or not (
+        np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+    ):
+        msg = f"weights must hold numeric values, got dtype {arr.dtype}"
+        raise TypeError(msg)
+    if arr.shape != (n_edges,):
+        msg = f"weights must have shape ({n_edges},), one per edge, got {arr.shape}"
+        raise ValueError(msg)
+    out: NDArray[np.float64] = np.ascontiguousarray(arr, dtype=np.float64)
+    if not np.isfinite(out).all():
+        msg = "weights must contain only finite values (no NaN or Inf)"
+        raise ValueError(msg)
+    if n_edges and float(out.min()) <= 0.0:
+        msg = "weights must be strictly positive (> 0)"
+        raise ValueError(msg)
+    return out
+
+
 def _check_edge_attrs(
     edge_attrs: Mapping[str, npt.ArrayLike] | None,
     n_edges: int,
@@ -230,13 +259,14 @@ def _check_edge_attrs(
     return out
 
 
-def _fill(  # one argument per stored field
+def _fill(  # noqa: PLR0913 - one argument per stored field
     graph: Graph,
     edges: np.ndarray,
     n_nodes: int,
     labels: np.ndarray | None,
     x: np.ndarray | None,
     *,
+    weights: NDArray[np.float64] | None,
     directed: bool,
     metadata: Mapping[str, Any] | None,
     edge_attrs: Mapping[str, np.ndarray],
@@ -247,6 +277,7 @@ def _fill(  # one argument per stored field
         "_n_nodes": n_nodes,
         "_labels": None if labels is None else _readonly(labels),
         "_x": None if x is None else _readonly(x),
+        "_weights": None if weights is None else _readonly(weights),
         "_directed": directed,
         "_metadata": _freeze(metadata or {}),
         "_edge_attrs": MappingProxyType({k: _readonly(v) for k, v in edge_attrs.items()}),
@@ -262,6 +293,7 @@ def trusted_graph(
     *,
     labels: np.ndarray | None = None,
     x: np.ndarray | None = None,
+    weights: NDArray[np.float64] | None = None,
     directed: bool = False,
     metadata: Mapping[str, Any] | None = None,
     edge_attrs: Mapping[str, np.ndarray] | None = None,
@@ -278,12 +310,14 @@ def trusted_graph(
     if labels is not None and labels.shape != (n,):
         msg = f"internal: expected ({n},) labels, got {labels.shape}"
         raise RuntimeError(msg)
+    checked_w = None if weights is None else _check_weights(weights, edges.shape[0])
     return _fill(
         object.__new__(Graph),
         np.ascontiguousarray(edges),
         n,
         labels,
         x,
+        weights=checked_w,
         directed=directed,
         metadata=metadata,
         edge_attrs=dict(edge_attrs or {}),
@@ -297,6 +331,7 @@ def _restore(state: dict[str, Any]) -> Graph:
         state["n_nodes"],
         labels=state["labels"],
         x=state["x"],
+        weights=state.get("weights"),
         directed=state["directed"],
         metadata=state["metadata"],
         edge_attrs=state["edge_attrs"],
@@ -351,12 +386,22 @@ class Graph:
 
     """
 
-    __slots__ = ("_directed", "_edge_attrs", "_edges", "_labels", "_metadata", "_n_nodes", "_x")
+    __slots__ = (
+        "_directed",
+        "_edge_attrs",
+        "_edges",
+        "_labels",
+        "_metadata",
+        "_n_nodes",
+        "_weights",
+        "_x",
+    )
 
     _edges: NDArray[np.int64]
     _n_nodes: int
     _labels: NDArray[np.int64] | None
     _x: np.ndarray | None
+    _weights: NDArray[np.float64] | None
     _directed: bool
     _metadata: Mapping[str, Any]
     _edge_attrs: Mapping[str, np.ndarray]
@@ -368,6 +413,7 @@ class Graph:
         n_nodes: int,
         labels: npt.ArrayLike | None = None,
         x: npt.ArrayLike | None = None,
+        weights: npt.ArrayLike | None = None,
         directed: bool = False,
         metadata: Mapping[str, Any] | None = None,
         edge_attrs: Mapping[str, npt.ArrayLike] | None = None,
@@ -384,6 +430,7 @@ class Graph:
             n,
             _check_labels(labels, n),
             _check_features(x, n),
+            weights=_check_weights(weights, checked.shape[0]),
             directed=directed,
             metadata=metadata,
             edge_attrs=_check_edge_attrs(edge_attrs, checked.shape[0]),
@@ -399,6 +446,7 @@ class Graph:
         n_nodes: int,
         labels: npt.ArrayLike | None = None,
         x: npt.ArrayLike | None = None,
+        weights: npt.ArrayLike | None = None,
         directed: bool = False,
         metadata: Mapping[str, Any] | None = None,
     ) -> Graph:
@@ -417,53 +465,38 @@ class Graph:
         arr = np.asarray(edge_index)
         if arr.size == 0:
             empty = np.zeros((0, _PAIR), dtype=np.int64)
-            return cls(empty, n_nodes=n, labels=labels, x=x, directed=directed, metadata=metadata)
+            empty_w = None if weights is None else _check_weights(weights, 0)
+            return cls(
+                empty,
+                n_nodes=n,
+                labels=labels,
+                x=x,
+                weights=empty_w,
+                directed=directed,
+                metadata=metadata,
+            )
         _check_integer_dtype(arr, "edge_index")
         if arr.ndim != _PAIR or arr.shape[0] != _PAIR:
             msg = f"edge_index must have shape (2, M), got {arr.shape}"
             raise ValueError(msg)
         if directed:
-            return cls(arr.T, n_nodes=n, labels=labels, x=x, directed=True, metadata=metadata)
-        _check_in_range(arr.T, n, "edge_index column")
-        columns = np.ascontiguousarray(arr.T, dtype=np.int64)
-        src, dst = columns[:, 0], columns[:, 1]
-        loops = np.flatnonzero(src == dst)
-        if loops.size:
-            i = int(loops[0])
-            msg = f"edge_index column {i} is a self-loop ({src[i]}, {dst[i]})"
-            raise ValueError(msg)
-        forward = np.ascontiguousarray(columns[src < dst])
-        backward = columns[src > dst][:, ::-1]
-        sorted_dirs: list[np.ndarray] = []
-        for rows, direction in ((forward, "u < v"), (backward, "u > v")):
-            if rows.shape[0] >= _PAIR:
-                ordered = rows[np.lexsort((rows[:, 1], rows[:, 0]))]
-                same = np.flatnonzero((ordered[1:] == ordered[:-1]).all(axis=1))
-                if same.size:
-                    a, b = (int(i) for i in ordered[int(same[0])])
-                    msg = (
-                        f"edge {{{a}, {b}}} appears more than once in the {direction} direction; "
-                        "an undirected edge_index lists every edge exactly once in each direction"
-                    )
-                    raise ValueError(msg)
-                sorted_dirs.append(ordered)
-            else:
-                sorted_dirs.append(rows)
-        f_sorted, b_sorted = sorted_dirs
-        if forward.shape != backward.shape or not np.array_equal(f_sorted, b_sorted):
-            missing = _first_unmatched(f_sorted, b_sorted)
-            msg = (
-                f"edge {{{missing[0]}, {missing[1]}}} is not listed in both directions; an "
-                "undirected edge_index lists every edge exactly once in each direction "
-                "(pass directed=True for a list of arcs)"
+            return cls(
+                arr.T,
+                n_nodes=n,
+                labels=labels,
+                x=x,
+                weights=weights,
+                directed=True,
+                metadata=metadata,
             )
-            raise ValueError(msg)
+        forward, fwd_weights = _extract_undirected_edge_index(arr, n, weights)
         return _fill(
             object.__new__(cls),
             forward,
             n,
             _check_labels(labels, n),
             _check_features(x, n),
+            weights=fwd_weights,
             directed=False,
             metadata=metadata,
             edge_attrs={},
@@ -471,14 +504,59 @@ class Graph:
 
     @classmethod
     def from_json(cls, doc: GraphInput) -> Graph:
-        """Load a ``plekton.graph/v1`` document (JSON string, parsed dict, or path).
+        """Load a ``plekton.graph/v1`` or ``v2`` document (JSON string, dict, or path).
 
         Node ids must be ``0..n_nodes`` in order. The edges are validated like any
         other input, and the document's ``metadata`` becomes ``Graph.metadata``.
         """
-        edges, labels, x, metadata_json = _json_to_graph(coerce_graph_json(doc))
+        edges, labels, x, weights, directed, metadata_json = _json_to_graph(coerce_graph_json(doc))
         metadata: dict[str, Any] = json.loads(metadata_json)
-        return cls(edges, n_nodes=int(labels.shape[0]), labels=labels, x=x, metadata=metadata)
+        n_nodes = int(metadata["n_nodes"])
+        return cls(
+            edges,
+            n_nodes=n_nodes,
+            labels=labels,
+            x=x,
+            weights=weights,
+            directed=directed,
+            metadata=metadata,
+        )
+
+    @classmethod
+    def from_npz(cls, path: str | Path) -> Graph:
+        """Load a ``plekton.graph/v2`` ``.npz`` archive written by :func:`plekton.save_npz`."""
+        with np.load(Path(path), allow_pickle=False) as archive:
+            _, producer_version = read_npz_schema(archive, "plekton.graph/v2")
+            n_nodes = int(archive["n_nodes"].item())
+            directed = bool(archive["directed"].item())
+            edges = np.asarray(archive["edges"], dtype=np.int64)
+            labels = np.asarray(archive["labels"], dtype=np.int64) if "labels" in archive else None
+            x = np.asarray(archive["x"]) if "x" in archive else None
+            weights = (
+                np.asarray(archive["weights"], dtype=np.float64) if "weights" in archive else None
+            )
+            edge_attrs = {
+                key.removeprefix("edge_attr__"): np.asarray(archive[key])
+                for key in archive.files
+                if key.startswith("edge_attr__")
+            }
+            meta: dict[str, Any] = (
+                json.loads(str(archive["metadata_json"].item()))
+                if "metadata_json" in archive
+                else {}
+            )
+            if producer_version is not None and "plekton_version" not in meta:
+                meta["plekton_version"] = producer_version
+        return cls(
+            edges,
+            n_nodes=n_nodes,
+            labels=labels,
+            x=x,
+            weights=weights,
+            directed=directed,
+            metadata=meta,
+            edge_attrs=edge_attrs or None,
+        )
 
     # ── Read-only views ───────────────────────────────────────────────────────
 
@@ -506,6 +584,11 @@ class Graph:
     def x(self) -> np.ndarray | None:
         """Read-only ``(n_nodes, F)`` feature matrix, or ``None``."""
         return self._x
+
+    @property
+    def weights(self) -> NDArray[np.float64] | None:
+        """Read-only positive float64 edge weights aligned with :attr:`edges`, or ``None``."""
+        return self._weights
 
     @property
     def directed(self) -> bool:
@@ -564,6 +647,7 @@ class Graph:
             self._n_nodes,
             labels=self._labels,
             x=self._x,
+            weights=None if self._weights is None else self._weights[keep],
             directed=self._directed,
             edge_attrs={name: values[keep] for name, values in self._edge_attrs.items()},
         )
@@ -587,6 +671,7 @@ class Graph:
             "n_nodes": self._n_nodes,
             "labels": self._labels,
             "x": self._x,
+            "weights": self._weights,
             "directed": self._directed,
             "metadata": _thaw(self._metadata),
             "edge_attrs": dict(self._edge_attrs),
@@ -598,6 +683,8 @@ class Graph:
         parts = [f"n_nodes={self._n_nodes}", f"n_edges={self.n_edges}"]
         if self._directed:
             parts.append("directed=True")
+        if self._weights is not None:
+            parts.append("weighted")
         if self._labels is not None:
             parts.append("labels")
         if self._x is not None:
@@ -605,6 +692,63 @@ class Graph:
         if self._edge_attrs:
             parts.append(f"edge_attrs={sorted(self._edge_attrs)}")
         return f"Graph({', '.join(parts)})"
+
+
+def _extract_undirected_edge_index(
+    arr: np.ndarray,
+    n_nodes: int,
+    weights: npt.ArrayLike | None,
+) -> tuple[NDArray[np.int64], NDArray[np.float64] | None]:
+    """Validate bidirectional PyG ``edge_index`` (and optional symmetric weights)."""
+    _check_in_range(arr.T, n_nodes, "edge_index column")
+    columns = np.ascontiguousarray(arr.T, dtype=np.int64)
+    checked_w = None if weights is None else _check_weights(weights, columns.shape[0])
+    src, dst = columns[:, 0], columns[:, 1]
+    loops = np.flatnonzero(src == dst)
+    if loops.size:
+        i = int(loops[0])
+        msg = f"edge_index column {i} is a self-loop ({src[i]}, {dst[i]})"
+        raise ValueError(msg)
+    fwd_mask = src < dst
+    bwd_mask = src > dst
+    forward = np.ascontiguousarray(columns[fwd_mask])
+    backward = columns[bwd_mask][:, ::-1]
+    sorted_dirs: list[tuple[np.ndarray, np.ndarray | None]] = []
+    for rows, direction, row_w in (
+        (forward, "u < v", None if checked_w is None else checked_w[fwd_mask]),
+        (backward, "u > v", None if checked_w is None else checked_w[bwd_mask]),
+    ):
+        if rows.shape[0] >= _PAIR:
+            order = np.lexsort((rows[:, 1], rows[:, 0]))
+            ordered = rows[order]
+            same = np.flatnonzero((ordered[1:] == ordered[:-1]).all(axis=1))
+            if same.size:
+                a, b = (int(i) for i in ordered[int(same[0])])
+                msg = (
+                    f"edge {{{a}, {b}}} appears more than once in the {direction} direction; "
+                    "an undirected edge_index lists every edge exactly once in each direction"
+                )
+                raise ValueError(msg)
+            sorted_dirs.append((ordered, None if row_w is None else row_w[order]))
+        else:
+            sorted_dirs.append((rows, row_w))
+    (f_sorted, f_w), (b_sorted, b_w) = sorted_dirs
+    if forward.shape != backward.shape or not np.array_equal(f_sorted, b_sorted):
+        missing = _first_unmatched(f_sorted, b_sorted)
+        msg = (
+            f"edge {{{missing[0]}, {missing[1]}}} is not listed in both directions; an "
+            "undirected edge_index lists every edge exactly once in each direction "
+            "(pass directed=True for a list of arcs)"
+        )
+        raise ValueError(msg)
+    if f_w is not None and b_w is not None and not np.array_equal(f_w, b_w):
+        msg = (
+            "undirected edge_index has asymmetric weights across reverse directions; "
+            "pass directed=True to preserve directional weights"
+        )
+        raise ValueError(msg)
+    fwd_weights = None if checked_w is None else np.ascontiguousarray(checked_w[fwd_mask])
+    return forward, fwd_weights
 
 
 def _first_unmatched(a: np.ndarray, b: np.ndarray) -> tuple[int, int]:

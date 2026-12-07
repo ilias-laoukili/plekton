@@ -197,14 +197,18 @@ class TestToJson:
         doc_str = plekton.to_json(graph, path=out)
         assert out.read_text(encoding="utf-8") == doc_str
         doc = json.loads(doc_str)
-        assert doc["metadata"]["schema"] == "plekton.graph/v1"
+        assert doc["metadata"]["schema"] == "plekton.graph/v2"
+        assert doc["metadata"]["plekton_version"] == plekton.__version__
         assert doc["metadata"]["n_nodes"] == 80
         assert doc["metadata"]["n_edges"] == graph.n_edges
         back = plekton.Graph.from_json(doc_str)
         assert back.edge_index.shape == graph.edge_index.shape
         np.testing.assert_array_equal(back.labels, graph.labels)
         assert back.x is None
-        assert back.metadata["schema"] == "plekton.graph/v1"
+        assert back.metadata["schema"] == "plekton.graph/v2"
+        assert json.loads(plekton.to_json(graph, schema="v1"))["metadata"]["schema"] == (
+            "plekton.graph/v1"
+        )
 
     def test_csbm_and_ba_serialize_uniformly(self) -> None:
         """Both cSBM (with features) and BA (without features) serialize cleanly."""
@@ -223,14 +227,18 @@ class TestToJson:
         assert ba_doc["metadata"]["n_edges"] == ba.n_edges
 
     def test_nothing_is_dropped_silently(self) -> None:
-        """v1 is undirected and has no edge attributes: both refuse unless asked."""
+        """v1 refuses directed graphs; v2 preserves arcs while both refuse unacknowledged attrs."""
         arcs = plekton.Graph([[0, 1], [1, 0]], n_nodes=2, directed=True)
         with pytest.raises(ValueError, match="undirected"):
-            plekton.to_json(arcs)
-        weighted = plekton.Graph([[0, 1]], n_nodes=2, edge_attrs={"strength": [0.5]})
+            plekton.to_json(arcs, schema="v1")
+        arcs_v2 = json.loads(plekton.to_json(arcs))
+        assert arcs_v2["metadata"]["directed"] is True
+        assert arcs_v2["edges"] == [{"source": 0, "target": 1}, {"source": 1, "target": 0}]
+
+        with_attrs = plekton.Graph([[0, 1]], n_nodes=2, edge_attrs={"strength": [0.5]})
         with pytest.raises(ValueError, match="drop_edge_attrs=True"):
-            plekton.to_json(weighted)
-        assert json.loads(plekton.to_json(weighted, drop_edge_attrs=True))["edges"] == [
+            plekton.to_json(with_attrs)
+        assert json.loads(plekton.to_json(with_attrs, drop_edge_attrs=True))["edges"] == [
             {"source": 0, "target": 1},
         ]
 

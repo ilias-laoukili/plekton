@@ -51,7 +51,10 @@ def to_scipy_sparse(
     n = graph.n_nodes
     if edge_attr is None:
         val_dtype = np.float64 if dtype is None else np.dtype(dtype)
-        data = np.ones(edges.shape[0], dtype=val_dtype)
+        if graph.weights is not None:
+            data = np.asarray(graph.weights, dtype=val_dtype)
+        else:
+            data = np.ones(edges.shape[0], dtype=val_dtype)
     else:
         if edge_attr not in graph.edge_attrs:
             available = ", ".join(sorted(graph.edge_attrs)) or "none"
@@ -119,6 +122,7 @@ def from_scipy_sparse(
     *,
     directed: bool = False,
     edge_attr: str | None = None,
+    weighted: bool = False,
 ) -> Graph:
     """Build a :class:`plekton.Graph` directly from a square SciPy sparse matrix.
 
@@ -126,12 +130,19 @@ def from_scipy_sparse(
     upper-triangular with no diagonal self-loops; passing an asymmetric matrix
     raises :class:`ValueError`. Returned edges follow the sparse matrix's
     lexicographic ``(u, v)`` row order (the same edge set as a generator, though
-    not necessarily the same row permutation). Pass ``edge_attr`` to store
-    non-zero matrix values under ``graph.edge_attrs[edge_attr]``.
+    not necessarily the same row permutation). Pass ``weighted=True`` to store
+    positive non-zero matrix values in ``graph.weights``, or ``edge_attr`` to
+    store arbitrary non-zero values under ``graph.edge_attrs[edge_attr]``.
     """
     if not isinstance(directed, bool):
         msg = f"directed must be a bool, got {type(directed).__name__}"
         raise TypeError(msg)
+    if not isinstance(weighted, bool):
+        msg = f"weighted must be a bool, got {type(weighted).__name__}"
+        raise TypeError(msg)
+    if weighted and edge_attr is not None:
+        msg = "pass either weighted=True or edge_attr=..., not both"
+        raise ValueError(msg)
     if not sp.issparse(matrix):
         msg = f"from_scipy_sparse expects a scipy.sparse matrix/array, got {type(matrix).__name__}"
         raise TypeError(msg)
@@ -142,18 +153,26 @@ def from_scipy_sparse(
         raise ValueError(msg)
     n_nodes = int(shape[0])
 
+    keep_values = weighted or edge_attr is not None
     coo = matrix.tocoo()
     coo.sum_duplicates()
     if directed:
         edges = np.column_stack((coo.row, coo.col)).astype(np.int64, copy=False)
-        weights = coo.data.copy() if edge_attr is not None else None
+        values = coo.data.copy() if keep_values else None
     else:
-        edges, weights = _extract_undirected(
+        edges, values = _extract_undirected(
             coo.row,
             coo.col,
             coo.data,
-            keep_weights=edge_attr is not None,
+            keep_weights=keep_values,
         )
 
-    edge_attrs = None if edge_attr is None or weights is None else {edge_attr: weights}
-    return Graph(edges, n_nodes=n_nodes, directed=directed, edge_attrs=edge_attrs)
+    weights = values if weighted else None
+    edge_attrs = None if edge_attr is None or values is None else {edge_attr: values}
+    return Graph(
+        edges,
+        n_nodes=n_nodes,
+        weights=weights,
+        directed=directed,
+        edge_attrs=edge_attrs,
+    )

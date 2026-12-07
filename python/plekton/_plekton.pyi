@@ -85,19 +85,27 @@ def graph_to_json(
     labels: NDArray[np.int64] | None = None,
     x: NDArray[np.float32] | None = None,
     path: str | None = None,
+    weights: NDArray[np.float64] | None = None,
+    directed: bool = False,
+    schema: str = "v2",
+    seed: int | None = None,
 ) -> str:
-    """Serialise ``(edge_index [2, M], n_nodes, optional labels, optional x)`` to canonical ``plekton.graph/v1`` JSON.
-
-    Without labels every node is written in community ``0`` and the homophily is ``null``.
-    """
+    """Serialise a graph into canonical ``plekton.graph/v2`` (default) or ``v1`` JSON."""
 
 def json_to_graph(
     json_str: str,
-) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float32] | None, str]:
-    """Parse ``plekton.graph/v1`` JSON into ``(edges [E, 2], labels [N], x?, metadata JSON)``."""
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64] | None,
+    NDArray[np.float32] | None,
+    NDArray[np.float64] | None,
+    bool,
+    str,
+]:
+    """Parse ``plekton.graph/v1`` or ``v2`` JSON into ``(edges, labels?, x?, weights?, directed, metadata)``."""
 
 def generate_from_config(config_json: str) -> str:
-    """Generate a graph from a JSON configuration contract and return ``plekton.graph/v1`` JSON."""
+    """Generate a graph from a JSON configuration contract and return canonical JSON."""
 
 # ─── Multi-attribute mixing graphs ───────────────────────────────────────────
 

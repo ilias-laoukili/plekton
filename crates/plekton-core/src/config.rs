@@ -8,9 +8,13 @@ use serde::Deserialize;
 use crate::{
     ba::generate_ba_core,
     csbm::{generate_csbm, CsbmConfig},
-    output::{csbm_result_to_graph_output, sbm_result_to_graph_output},
+    output::{
+        csbm_result_to_graph_output, csbm_result_to_graph_output_v2, sbm_result_to_graph_output,
+        sbm_result_to_graph_output_v2,
+    },
     sampling::DegreeCorrection,
     sbm::{generate_sbm_from_fit, BlockAssignment, BlockConnection, SbmFit},
+    types::{GRAPH_SCHEMA_ID, GRAPH_SCHEMA_V2_ID},
     SynthGraphError,
 };
 
@@ -28,6 +32,10 @@ pub struct GenerationConfig {
     pub model_type: String,
     /// Optional fixed PRNG seed; omit for entropy seeding.
     pub seed: Option<u64>,
+    /// Output JSON schema version: `"v2"` / `"plekton.graph/v2"` (default) or
+    /// `"v1"` / `"plekton.graph/v1"`.
+    #[serde(default)]
+    pub schema: Option<String>,
     /// Generator-specific parameters; see [`ConfigParameters`].
     pub parameters: ConfigParameters,
 }
@@ -421,6 +429,16 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
     Ok((p_in, p_out))
 }
 
+fn parse_emit_v1(schema: Option<&str>) -> Result<bool, SynthGraphError> {
+    match schema {
+        None | Some("v2" | GRAPH_SCHEMA_V2_ID) => Ok(false),
+        Some("v1" | GRAPH_SCHEMA_ID) => Ok(true),
+        Some(other) => Err(SynthGraphError::InvalidParameter(format!(
+            "unknown schema '{other}' (expected 'v2' or 'v1')"
+        ))),
+    }
+}
+
 /// Parses the canonical config JSON contract,
 /// dispatches to the right backbone generator, computes graph metrics, and
 /// returns the pretty-printed JSON graph as a `String`.
@@ -435,6 +453,8 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
     let config: GenerationConfig = serde_json::from_str(config_json).map_err(|parse_err| {
         SynthGraphError::InvalidParameter(format!("Config parse error: {parse_err}"))
     })?;
+
+    let emit_v1 = parse_emit_v1(config.schema.as_deref())?;
 
     let params = &config.parameters;
     match config.model_type.as_str() {
@@ -470,7 +490,11 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
                 degree_correction,
             };
             let result = generate_sbm_from_fit(params.n_nodes, &fit, config.seed)?;
-            let graph = sbm_result_to_graph_output(&result);
+            let graph = if emit_v1 {
+                sbm_result_to_graph_output(&result)
+            } else {
+                sbm_result_to_graph_output_v2(&result, config.seed)
+            };
             Ok(serde_json::to_string_pretty(&graph)?)
         }
         "csbm" => {
@@ -502,7 +526,11 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
                 seed: config.seed,
                 ..CsbmConfig::default()
             })?;
-            let graph = csbm_result_to_graph_output(&result);
+            let graph = if emit_v1 {
+                csbm_result_to_graph_output(&result)
+            } else {
+                csbm_result_to_graph_output_v2(&result, config.seed)
+            };
             Ok(serde_json::to_string_pretty(&graph)?)
         }
         "ba" => {
@@ -510,7 +538,11 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
             let m0 = params.m0.unwrap_or(m);
             let result =
                 generate_ba_core(params.n_nodes, m, m0, params.n_communities, config.seed)?;
-            let graph = sbm_result_to_graph_output(&result);
+            let graph = if emit_v1 {
+                sbm_result_to_graph_output(&result)
+            } else {
+                sbm_result_to_graph_output_v2(&result, config.seed)
+            };
             Ok(serde_json::to_string_pretty(&graph)?)
         }
         other => Err(SynthGraphError::InvalidParameter(format!(

@@ -48,7 +48,7 @@ fn sbm_dc_equal_communities_and_nodes() -> Result<(), Box<dyn std::error::Error>
 const fn make_node(id: usize, community: usize, features: Option<Vec<f32>>) -> NodeJson {
     NodeJson {
         id,
-        community,
+        community: Some(community),
         features,
     }
 }
