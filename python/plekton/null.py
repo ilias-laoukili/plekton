@@ -42,33 +42,65 @@ _LABEL_METRICS = frozenset(
 )
 
 
-def _check_degrees(degrees: npt.ArrayLike) -> np.ndarray:
+def _check_object_degrees(arr: np.ndarray) -> tuple[np.ndarray, bool]:
+    if arr.ndim != 1:
+        msg = f"degrees must be 1D, got shape {arr.shape}"
+        raise ValueError(msg)
+    vals = arr.tolist()
+    for v in vals:
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+            msg = f"degrees must be a 1D integer array, got element of type {type(v).__name__}"
+            raise TypeError(msg)
+        if int(v) < 0:
+            msg = f"degrees must be non-negative, got {int(v)}"
+            raise ValueError(msg)
+    n = len(vals)
+    if any(int(v) >= n for v in vals):
+        return np.empty(0, dtype=np.int64), True
+    return np.ascontiguousarray(vals, dtype=np.int64), False
+
+
+def _check_degrees(degrees: npt.ArrayLike) -> tuple[np.ndarray, bool]:
+    """Validate 1D non-negative integer degree sequence.
+
+    Returns ``(int64_array, exceeded_n)``. If any non-negative entry is ``>= n``
+    (including values ``>= 2**63`` that would overflow ``int64``), returns an
+    empty placeholder with ``exceeded_n=True`` so callers never wrap ``uint64``
+    to negative values.
+    """
     arr = np.asarray(degrees)
     if arr.ndim == 1 and arr.size == 0 and not isinstance(degrees, np.ndarray):
-        return np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=np.int64), False
+    if arr.dtype == np.object_ and not isinstance(degrees, np.ndarray) and arr.ndim == 1:
+        return _check_object_degrees(arr)
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
         msg = f"degrees must be a 1D integer array, got dtype {arr.dtype}"
         raise TypeError(msg)
     if arr.ndim != 1:
         msg = f"degrees must be 1D, got shape {arr.shape}"
         raise ValueError(msg)
+    if arr.size == 0:
+        return np.empty(0, dtype=np.int64), False
+    if np.issubdtype(arr.dtype, np.unsignedinteger) and int(arr.max()) >= arr.shape[0]:
+        return np.empty(0, dtype=np.int64), True
     out = np.ascontiguousarray(arr, dtype=np.int64)
-    if out.size and int(out.min()) < 0:
+    if int(out.min()) < 0:
         msg = f"degrees must be non-negative, got min {int(out.min())}"
         raise ValueError(msg)
-    return out
+    return out, False
 
 
-def _check_nonneg_int(name: str, value: int | None, *, minimum: int = 0) -> int | None:
+def _check_nonneg_int(name: str, value: int | np.integer | None, *, minimum: int = 0) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
         msg = f"{name} must be an integer, got {type(value).__name__}"
         raise TypeError(msg)
-    if value < minimum:
-        msg = f"{name} must be >= {minimum}, got {value}"
+    val = int(value)
+    if val < minimum:
+        msg = f"{name} must be >= {minimum}, got {val}"
         raise ValueError(msg)
-    return value
+    return val
 
 
 def is_graphical(degrees: npt.ArrayLike) -> bool:
@@ -76,7 +108,10 @@ def is_graphical(degrees: npt.ArrayLike) -> bool:
 
     Uses the exact Erdős-Gallai theorem in ``O(N log N)`` time.
     """
-    return bool(_ext.is_graphical(_check_degrees(degrees)))
+    degs, exceeded = _check_degrees(degrees)
+    if exceeded:
+        return False
+    return bool(_ext.is_graphical(degs))
 
 
 def configuration_model_simple(
@@ -91,9 +126,12 @@ def configuration_model_simple(
     builds a simple realisation via Havel-Hakimi, and mixes uniformly via
     Maslov-Sneppen double-edge swaps (defaulting to ``10 * E`` swap attempts).
     """
-    degs = _check_degrees(degrees)
+    degs, exceeded = _check_degrees(degrees)
     swaps = _check_nonneg_int("n_swaps", n_swaps, minimum=0)
     resolved = resolve_seed(seed)
+    if exceeded:
+        msg = "invalid parameter: degree sequence is not graphical (degree >= n_nodes)"
+        raise ValueError(msg)
     edges = _ext.configuration_model_simple(degs, swaps, resolved)
     return trusted_graph(
         edges,
@@ -172,7 +210,7 @@ def null_distribution(
     if isinstance(metric, str):
         lbls = (
             node_labels(g, labels, caller="null.null_distribution")
-            if metric in _LABEL_METRICS
+            if metric in _LABEL_METRICS or labels is not None
             else None
         )
         return _ext.null_distribution(
@@ -200,7 +238,14 @@ def null_distribution(
     obs_graph = (
         g
         if labels is None
-        else trusted_graph(g.edges, g.n_nodes, labels=lbls_opt, x=g.x, weights=g.weights)
+        else trusted_graph(
+            g.edges,
+            g.n_nodes,
+            labels=lbls_opt,
+            x=g.x,
+            weights=g.weights,
+            edge_attrs=g.edge_attrs,
+        )
     )
     observed = _coerce_scalar(metric(obs_graph))
     batch_edges = _ext.rewire_degree_preserving_batch(

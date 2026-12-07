@@ -84,6 +84,14 @@ def test_null_distribution_builtin_and_custom_callable_agree() -> None:
     assert rigid["std"] == pytest.approx(0.0)
     assert rigid["z_score"] is None
 
+    # Rigid paw graph (transitivity = 0.6 constant): std must be exact 0.0 and z_score None.
+    paw = plekton.Graph([[0, 1], [0, 2], [0, 3], [1, 2]], n_nodes=4)
+    paw_res = null.null_distribution(paw, "transitivity", n_samples=50, seed=42)
+    assert paw_res["std"] == 0.0
+    assert paw_res["z_score"] is None
+    assert null.is_graphical(np.array([2**63, 2**63], dtype=np.uint64)) is False
+    assert null.is_graphical([2**63 + 1, 2**63 + 1]) is False
+
     with pytest.raises(ValueError, match="n_samples"):
         null.null_distribution(tri, "clustering", n_samples=0, seed=1)
     with pytest.raises(ValueError, match="unknown metric"):

@@ -202,7 +202,6 @@ fn validate_simple_undirected(
         }
         out.push(pair);
     }
-    out.sort_unstable();
     Ok(out)
 }
 
@@ -390,24 +389,26 @@ pub fn summarise_null_samples(
         .filter_map(|&v| v.filter(|x| x.is_finite()))
         .collect();
     let n_valid = valid.len();
-    let mean = if n_valid > 0 {
-        Some(valid.iter().sum::<f64>() / count_to_f64(n_valid))
+    let all_equal = valid
+        .first()
+        .is_some_and(|&first| valid.iter().all(|&x| x.to_bits() == first.to_bits()));
+
+    let (mean, std) = if n_valid == 0 {
+        (None, None)
+    } else if all_equal {
+        (Some(valid[0]), (n_valid >= 2).then_some(0.0))
     } else {
-        None
-    };
-    let std = match mean {
-        Some(m) if n_valid >= 2 => {
-            let var = valid
-                .iter()
-                .map(|&x| {
-                    let d = x - m;
-                    d * d
-                })
-                .sum::<f64>()
-                / count_to_f64(n_valid - 1);
-            Some(var.sqrt())
+        // Welford's single-pass algorithm for numerically stable mean and variance.
+        let mut m = 0.0_f64;
+        let mut m2 = 0.0_f64;
+        for (idx, &x) in valid.iter().enumerate() {
+            let delta = x - m;
+            m += delta / count_to_f64(idx + 1);
+            let delta2 = x - m;
+            m2 = delta.mul_add(delta2, m2);
         }
-        _ => None,
+        let s = (n_valid >= 2).then(|| (m2 / count_to_f64(n_valid - 1)).sqrt());
+        (Some(m), s)
     };
     let obs_finite = observed.filter(|x| x.is_finite());
     let z_score = match (obs_finite, mean, std) {
