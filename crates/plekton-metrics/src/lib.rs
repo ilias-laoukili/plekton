@@ -10,7 +10,8 @@
 //! | Module | Metric |
 //! |---|---|
 //! | [`components`]     | Connected-component count (BFS, O(V + E)) |
-//! | [`homophily`]      | Edge homophily — fraction of intra-community edges |
+//! | [`homophily`]      | Edge/node/adjusted homophily and label informativeness |
+//! | [`dirichlet`]      | Unnormalized & normalized Dirichlet energy of node features |
 //! | [`clustering`]     | Mean local clustering coefficient (`O(E · max_degree)`) |
 //! | [`transitivity`]   | Global clustering coefficient / transitivity |
 //! | [`degree_distribution`] | Degree sequence, its summary, and a two-sample KS distance |
@@ -28,6 +29,7 @@ pub mod clustering;
 pub mod components;
 pub mod degree_distribution;
 pub mod density;
+pub mod dirichlet;
 pub mod homophily;
 pub mod mixing;
 pub mod similarity;

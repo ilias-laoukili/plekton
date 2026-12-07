@@ -172,6 +172,38 @@ class metrics:  # noqa: N801 - mirrors PyO3 submodule name
         """Edge homophily (fraction of intra-community edges), or ``None`` if undefined."""
 
     @staticmethod
+    def node_homophily(
+        n_nodes: int,
+        edges: NDArray[np.int64],
+        labels: NDArray[np.int64],
+    ) -> float | None:
+        """Mean per-node fraction of same-label neighbours (excluding isolates), or ``None``."""
+
+    @staticmethod
+    def adjusted_homophily(
+        edges: NDArray[np.int64],
+        labels: NDArray[np.int64],
+    ) -> float | None:
+        """Degree-adjusted homophily (Platonov et al., NeurIPS 2023), or ``None``."""
+
+    @staticmethod
+    def label_informativeness(
+        edges: NDArray[np.int64],
+        labels: NDArray[np.int64],
+    ) -> float | None:
+        """Label informativeness ``I(y_u; y_v) / H(y)`` (Platonov et al., NeurIPS 2023), or ``None``."""
+
+    @staticmethod
+    def dirichlet_energy(
+        n_nodes: int,
+        edges: NDArray[np.int64],
+        weights: NDArray[np.float64] | None,
+        features: NDArray[np.float64],
+        normalized: bool,
+    ) -> float | None:
+        """Unnormalized or degree-normalized Dirichlet energy of node features, or ``None``."""
+
+    @staticmethod
     def clustering(n_nodes: int, edges: NDArray[np.int64]) -> float | None:
         """Mean local clustering coefficient, or ``None`` above threshold / undefined."""
 

@@ -121,6 +121,75 @@ def test_degree_summary_and_ks_distance() -> None:
     assert raw == pytest.approx(ks)
 
 
+def test_modern_gnn_homophily_and_label_informativeness() -> None:
+    """Node homophily, adjusted homophily, and label informativeness match analytic values."""
+    # Complete bipartite K_{2,2}: heterophilous (h_edge=0, h_node=0, h_adj=-1) yet LI=1.
+    bip = plekton.Graph([[0, 2], [0, 3], [1, 2], [1, 3]], n_nodes=4, labels=[0, 0, 1, 1])
+    assert plekton.metrics.node_homophily(bip) == pytest.approx(0.0)
+    assert plekton.metrics.adjusted_homophily(bip) == pytest.approx(-1.0)
+    assert plekton.metrics.label_informativeness(bip) == pytest.approx(1.0)
+
+    # Star with isolate node 3: node homophily averages only degree>0 nodes -> (0.5+1+0)/3 = 0.5.
+    star = plekton.Graph([[0, 1], [0, 2]], n_nodes=4, labels=[0, 0, 1, 0])
+    assert plekton.metrics.node_homophily(star) == pytest.approx(0.5)
+
+    # Single class -> adjusted_homophily & label_informativeness return None (never 0.0).
+    mono = plekton.Graph([[0, 1], [1, 2]], n_nodes=3, labels=[0, 0, 0])
+    assert plekton.metrics.node_homophily(mono) == pytest.approx(1.0)
+    assert plekton.metrics.adjusted_homophily(mono) is None
+    assert plekton.metrics.label_informativeness(mono) is None
+
+    # Edgeless -> all return None.
+    empty = plekton.Graph(np.zeros((0, 2), dtype=np.int64), n_nodes=3, labels=[0, 1, 1])
+    assert plekton.metrics.node_homophily(empty) is None
+    assert plekton.metrics.adjusted_homophily(empty) is None
+    assert plekton.metrics.label_informativeness(empty) is None
+
+
+def test_dirichlet_energy_and_total_effective_resistance() -> None:
+    """Dirichlet energy (raw/normalized/weighted) and total effective resistance match theory."""
+    g = plekton.Graph(
+        [[0, 1], [1, 2]],
+        n_nodes=3,
+        weights=[2.0, 3.0],
+        x=np.array([[1.0], [-1.0], [2.0]], dtype=np.float32),
+    )
+    assert plekton.metrics.dirichlet_energy(g) == pytest.approx(35.0)
+    assert plekton.metrics.dirichlet_energy(g, features=[1.0, -1.0, 2.0]) == pytest.approx(35.0)
+
+    # K_{2,2} alternating unit eigenvector has normalized Dirichlet energy = 2.0.
+    bip = plekton.Graph([[0, 2], [0, 3], [1, 2], [1, 3]], n_nodes=4)
+    e_norm = plekton.metrics.dirichlet_energy(
+        bip,
+        features=[0.5, 0.5, -0.5, -0.5],
+        normalized=True,
+    )
+    assert e_norm == pytest.approx(2.0)
+
+    # Edgeless -> None; NaN features -> ValueError.
+    edgeless = plekton.Graph(np.zeros((0, 2), dtype=np.int64), n_nodes=2, x=np.ones((2, 2)))
+    assert plekton.metrics.dirichlet_energy(edgeless) is None
+    with pytest.raises(ValueError, match="finite"):
+        plekton.metrics.dirichlet_energy(bip, features=[float("nan"), 0.0, 0.0, 0.0])
+
+    # Total effective resistance: K_8 exact R_tot = 7.0; disconnected -> None.
+    k8_edges = [(u, v) for u in range(8) for v in range(u + 1, 8)]
+    k8 = plekton.Graph(k8_edges, n_nodes=8)
+    r_tot, diag = plekton.metrics.total_effective_resistance(
+        k8,
+        epsilon=0.1,
+        max_dim=256,
+        seed=7,
+        return_diagnostics=True,
+    )
+    assert diag["converged"] is True
+    assert r_tot is not None
+    assert r_tot == pytest.approx(7.0, rel=0.15)
+
+    disc = plekton.Graph([[0, 1], [2, 3]], n_nodes=4)
+    assert plekton.metrics.total_effective_resistance(disc, seed=1) is None
+
+
 def test_degree_ks_returns_none_on_empty_graph() -> None:
     """An empty graph has no empirical degree distribution, so degree_ks returns None."""
     empty = plekton.Graph(np.empty((0, 2), dtype=np.int64), n_nodes=0)
