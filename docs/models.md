@@ -68,7 +68,7 @@ ChaCha8 replaced `SmallRng`, which rand does not promise to be reproducible acro
 
 NetworKit's Python API generates block structure only through `ClusteredRandomGraphGenerator(n, k, pin, pout)`: one intra- and one inter-cluster probability with uniformly random membership (sampled in $O(N + E)$), not an arbitrary $K \times K$ block matrix. Its `SpanningEdgeCentrality(G, tol).runApproximation()` approximates spanning-edge centrality, which equals each edge's effective resistance on an unweighted graph. NetworKit also ships a broad family of other edge sparsifiers (`networkit.sparsification`) that `plekton` does not.
 
-See [benchmarks/README.md](../benchmarks/README.md) and [`benchmarks/bench.py`](../benchmarks/bench.py) for reproducible throughput and peak-memory benchmarks.
+See [benchmarks/README.md](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/README.md) and [`benchmarks/bench.py`](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/bench.py) for reproducible throughput and peak-memory benchmarks.
 
 ## References
 
