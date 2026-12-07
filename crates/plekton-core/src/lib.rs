@@ -27,9 +27,12 @@
 mod error;
 pub use error::SynthGraphError;
 
+mod agm;
 mod ba;
+mod bter;
 mod config;
 mod csbm;
+mod hyperbolic;
 mod mixing;
 mod null_models;
 mod output;
@@ -38,11 +41,14 @@ mod sbm;
 mod temporal;
 mod types;
 
+pub use agm::{generate_agm_core, generate_overlapping_sbm_core, AgmResult, MAX_AGM_EDGES};
 pub use ba::generate_ba_core;
+pub use bter::{generate_bter_core, BterResult, MAX_BTER_EDGES};
 pub use config::{
     generate_from_config_native, validate_config_warn, ConfigParameters, GenerationConfig,
 };
 pub use csbm::{generate_csbm, CsbmConfig};
+pub use hyperbolic::{generate_hyperbolic_core, HyperbolicResult, MAX_HYPERBOLIC_EDGES};
 pub use mixing::{
     generate_mixing_graph, generate_mixing_graph_json, AttributeReport, ClusteringReport,
     MixingGraph, MixingRequest, MixingTarget, StrengthSpec,

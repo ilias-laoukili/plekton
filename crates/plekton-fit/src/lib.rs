@@ -29,11 +29,13 @@
 //! `tests/determinism_golden.rs` pins both outputs. [`fit`] is a pure function of
 //! its inputs.
 
+pub mod bter;
 pub mod overlap;
 pub mod partition;
 
 use std::fmt;
 
+pub use bter::{fit_bter, BterFit};
 pub use overlap::{detect_overlapping, Overlapping};
 pub use partition::{compact, detect_label_propagation, Detection, Partition};
 

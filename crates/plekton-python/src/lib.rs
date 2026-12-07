@@ -42,6 +42,7 @@ mod graph_sparsify_py;
 mod metrics_py;
 mod mixing_py;
 mod null_py;
+mod realistic_py;
 mod temporal_py;
 
 use edges_py::{pairs_to_array2, read_labels, to_i64, try_to_i64};
@@ -607,6 +608,7 @@ fn _plekton(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_from_config, m)?)?;
 
     mixing_py::register(m)?;
+    realistic_py::register(m)?;
     graph_sparsify_py::register(py, m)?;
     fit_py::register(py, m)?;
     metrics_py::register(py, m)?;

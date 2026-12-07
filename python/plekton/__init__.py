@@ -42,7 +42,18 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 
 from plekton import fit, metrics, null, sparsify, splits, temporal
-from plekton._generators import generate_ba, generate_csbm, generate_sbm, generate_sbm_from_fit
+from plekton._generators import (
+    generate_agm,
+    generate_agm_from_communities,
+    generate_ba,
+    generate_bter,
+    generate_bter_from_fit,
+    generate_csbm,
+    generate_hyperbolic,
+    generate_overlapping_sbm,
+    generate_sbm,
+    generate_sbm_from_fit,
+)
 from plekton._graph import Graph, require_undirected_plain
 from plekton._plekton import generate_from_config as _generate_from_config
 from plekton._plekton import (
@@ -166,10 +177,16 @@ __all__ = [
     "Graph",
     "__version__",
     "fit",
+    "generate_agm",
+    "generate_agm_from_communities",
     "generate_ba",
+    "generate_bter",
+    "generate_bter_from_fit",
     "generate_csbm",
     "generate_from_config",
+    "generate_hyperbolic",
     "generate_mixing_graph_json",
+    "generate_overlapping_sbm",
     "generate_sbm",
     "generate_sbm_from_fit",
     "metrics",

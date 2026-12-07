@@ -30,6 +30,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 __all__ = [
     "fit_blockmodel",
+    "fit_bter",
     "label_propagation",
     "overlapping_communities",
 ]
@@ -134,3 +135,21 @@ def overlapping_communities(
         threshold,
     )
     return result
+
+
+def fit_bter(
+    graph: Graph | npt.ArrayLike,
+    *,
+    n_nodes: int | None = None,
+) -> dict[str, Any]:
+    """Estimate BTER parameters (degree distribution and mean clustering by degree).
+
+    Measures the exact empirical ``degree_counts`` and per-degree mean local
+    clustering ``clustering_by_degree`` (C. Seshadhri, T. G. Kolda & A. Pinar,
+    *Phys. Rev. E* 85, 056109, 2012, https://doi.org/10.1103/PhysRevE.85.056109).
+    The returned dictionary can be passed directly to
+    :func:`plekton.generate_bter_from_fit`.
+    """
+    g = as_graph(graph, n_nodes, caller="fit.fit_bter")
+    fitted: dict[str, Any] = _ext.fit_bter(g.edges, g.n_nodes)
+    return fitted

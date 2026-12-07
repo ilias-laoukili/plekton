@@ -24,7 +24,7 @@ use crate::SynthGraphError;
 // We binary-search for the largest row s.t. cumul(row) ≤ flat_idx.
 
 /// Maps a flat upper-triangle index to `(row, col)` with `row < col < matrix_size`.
-fn decode_upper_tri(flat_idx: u64, matrix_size: usize) -> Option<(usize, usize)> {
+pub fn decode_upper_tri(flat_idx: u64, matrix_size: usize) -> Option<(usize, usize)> {
     debug_assert!(matrix_size >= 2);
     let size64 = matrix_size as u64;
     let cumul = |row: u64| row * (2 * size64 - 1 - row) / 2;

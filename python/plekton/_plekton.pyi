@@ -77,6 +77,41 @@ def generate_csbm(
     Returns ``(edges [E, 2], x [N, F], labels [N], effective_h)``; ``effective_h`` is ``None`` without edges.
     """
 
+def generate_bter(
+    degree_counts: Sequence[tuple[int, int]],
+    clustering_by_degree: Sequence[tuple[int, float]],
+    seed: int,
+) -> tuple[NDArray[np.int64], int]:
+    """Generate a BTER graph returning ``(edges [E, 2], n_nodes)``."""
+
+def generate_hyperbolic(
+    n_nodes: int,
+    avg_degree: float,
+    gamma: float,
+    temperature: float,
+    include_coords: bool,
+    seed: int,
+) -> tuple[NDArray[np.int64], NDArray[np.float32] | None, float]:
+    """Generate a hyperbolic ``S^1 / H^2`` graph returning ``(edges, optional coords, mu)``."""
+
+def generate_agm(
+    n_nodes: int,
+    community_members: Sequence[Sequence[tuple[int, float]]],
+    background_prob: float,
+    seed: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64] | None, list[list[int]]]:
+    """Generate an AGM / BIGCLAM graph returning ``(edges, optional labels, memberships)``."""
+
+def generate_overlapping_sbm(
+    n_nodes: int,
+    n_communities: int,
+    avg_memberships: float,
+    affiliation_strength: float,
+    background_prob: float,
+    seed: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64] | None, list[list[int]]]:
+    """Generate an overlapping SBM via AGM returning ``(edges, optional labels, memberships)``."""
+
 # ─── JSON serialization & config dispatch ────────────────────────────────────
 
 def graph_to_json(
@@ -144,6 +179,13 @@ class fit:  # noqa: N801 - mirrors PyO3 submodule name
         max_rounds: int,
     ) -> dict[str, Any]:
         """Estimate DC-SBM block sizes, K×K mixing matrix, and per-node degree weights θ."""
+
+    @staticmethod
+    def fit_bter(
+        edges: NDArray[np.int64],
+        n_nodes: int,
+    ) -> dict[str, Any]:
+        """Estimate BTER ``degree_counts`` and ``clustering_by_degree``."""
 
     @staticmethod
     def label_propagation(

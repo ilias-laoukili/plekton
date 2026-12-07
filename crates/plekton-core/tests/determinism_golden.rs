@@ -736,3 +736,78 @@ fn temporal_generators_golden() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+// ── Realistic large-graph generators (BTER, Hyperbolic S^1/H^2, AGM/BIGCLAM) ─
+
+const BTER_PREFIX_EDGES: &[(usize, usize)] = &[
+    (0, 3),
+    (0, 8),
+    (1, 14),
+    (2, 3),
+    (4, 5),
+    (4, 7),
+    (4, 8),
+    (5, 6),
+    (5, 7),
+    (5, 8),
+];
+
+const HYP_PREFIX_EDGES: &[(usize, usize)] = &[
+    (0, 1),
+    (0, 6),
+    (1, 6),
+    (1, 7),
+    (1, 8),
+    (1, 10),
+    (1, 11),
+    (2, 3),
+    (2, 7),
+    (3, 6),
+];
+
+const HYP_MU_GOLDEN: f64 = 0.161_705_624_621_373_67;
+
+const AGM_PREFIX_EDGES: &[(usize, usize)] = &[
+    (0, 1),
+    (0, 2),
+    (0, 5),
+    (0, 6),
+    (0, 7),
+    (0, 8),
+    (0, 9),
+    (0, 12),
+    (0, 15),
+    (1, 4),
+];
+
+#[test]
+fn realistic_generators_golden() -> Result<(), Box<dyn std::error::Error>> {
+    use plekton::{generate_bter_core, generate_hyperbolic_core, generate_overlapping_sbm_core};
+
+    let bter = generate_bter_core(&[(1, 4), (4, 12)], &[(4, 0.7)], Some(42))?;
+    assert_eq!(
+        &bter.edges[..BTER_PREFIX_EDGES.len()],
+        BTER_PREFIX_EDGES,
+        "bter edges drifted"
+    );
+
+    let hyp = generate_hyperbolic_core(16, 4.0, 2.5, 0.3, Some(7))?;
+    assert_eq!(
+        &hyp.edges[..HYP_PREFIX_EDGES.len()],
+        HYP_PREFIX_EDGES,
+        "hyperbolic edges drifted"
+    );
+    assert!(
+        (hyp.mu - HYP_MU_GOLDEN).abs() < 1e-12,
+        "hyperbolic mu drifted: got {}, want {HYP_MU_GOLDEN}",
+        hyp.mu
+    );
+
+    let agm = generate_overlapping_sbm_core(16, 3, 1.8, 0.9, 0.02, Some(13))?;
+    assert_eq!(
+        &agm.edges[..AGM_PREFIX_EDGES.len()],
+        AGM_PREFIX_EDGES,
+        "agm edges drifted"
+    );
+    Ok(())
+}

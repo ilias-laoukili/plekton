@@ -9,7 +9,10 @@
 
 use ndarray::{Array1, Array2};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
-use plekton_fit::{compact, detect_label_propagation, detect_overlapping, fit, FitNote, Partition};
+use plekton_fit::{
+    compact, detect_label_propagation, detect_overlapping, fit, fit_bter as fit_bter_core, FitNote,
+    Partition,
+};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -147,12 +150,32 @@ fn overlapping_communities<'py>(
     }))
 }
 
+#[pyfunction]
+#[pyo3(signature = (edges, n_nodes))]
+fn fit_bter<'py>(
+    py: Python<'py>,
+    edges: PyReadonlyArray2<'py, i64>,
+    n_nodes: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let edge_pairs = read_edges(&edges, n_nodes)?;
+    let fitted = py
+        .allow_threads(|| fit_bter_core(n_nodes, &edge_pairs))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let out = PyDict::new(py);
+    out.set_item("n_nodes", fitted.n_nodes)?;
+    out.set_item("n_edges", fitted.n_edges)?;
+    out.set_item("degree_counts", fitted.degree_counts)?;
+    out.set_item("clustering_by_degree", fitted.clustering_by_degree)?;
+    Ok(out)
+}
+
 pub fn register<'py>(
     py: Python<'py>,
     parent: &Bound<'py, PyModule>,
 ) -> PyResult<Bound<'py, PyModule>> {
     let m = PyModule::new(py, "fit")?;
     m.add_function(wrap_pyfunction!(fit_blockmodel, &m)?)?;
+    m.add_function(wrap_pyfunction!(fit_bter, &m)?)?;
     m.add_function(wrap_pyfunction!(label_propagation, &m)?)?;
     m.add_function(wrap_pyfunction!(overlapping_communities, &m)?)?;
     parent.add_submodule(&m)?;
