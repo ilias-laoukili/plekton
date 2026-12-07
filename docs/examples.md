@@ -27,7 +27,7 @@ marriage = plekton.mixing_graph(
 )
 marriage.edges                      # read-only int64 array of shape (300, 2)
 marriage.metadata["mixing"]["sex"]  # {'target': 0.0, 'within': 0.0, 'random': 0.5, 'r': -1.0}
-marriage.metadata["mixing"]["age"]  # within ≈ 0.80 for a target of 0.8 (random: 0.33)
+marriage.metadata["mixing"]["age"]  # within ≈ 0.81 for a target of 0.8 (random: 0.33)
 ```
 
 ## Attributed, heavy-tailed graphs (cSBM with degree correction)
