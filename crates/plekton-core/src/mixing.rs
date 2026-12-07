@@ -697,6 +697,173 @@ fn fit(stubs: &[f64], labels: &[Vec<usize>], targets: &[Vec<Vec<f64>>]) -> Vec<V
     e
 }
 
+/// Number of O(1) random draws attempted from a free-node pool before falling
+/// back to a linear scan (only reached when a tiny or dense pool is nearly full).
+const FAST_PICK_TRIES: usize = 8;
+
+/// O(1) swap-remove pools of nodes that still have unused wanted degree (`degree[u] < wanted[u]`).
+///
+/// Every pool is built and mutated in deterministic order (never iterating a `HashMap`),
+/// turning the per-tie scans of [`place`] from `O(N²)` into `O(N + E)` expected time.
+struct FreePools {
+    in_block: Vec<Vec<usize>>,
+    pos_in_block: Vec<Option<usize>>,
+    by_group: HashMap<(usize, usize), Vec<usize>>,
+    pos_in_group: Vec<Option<usize>>,
+    blocks_in_group: HashMap<usize, Vec<usize>>,
+}
+
+impl FreePools {
+    fn new(members: &[Vec<usize>], wanted: &[usize], groups: &[Option<usize>]) -> Self {
+        let n_nodes = wanted.len();
+        let n_blocks = members.len();
+        let mut in_block = vec![Vec::new(); n_blocks];
+        let mut pos_in_block = vec![None; n_nodes];
+        let mut by_group: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        let mut pos_in_group = vec![None; n_nodes];
+        let mut blocks_in_group: HashMap<usize, Vec<usize>> = HashMap::new();
+
+        for (block_idx, block) in members.iter().enumerate() {
+            for &u in block {
+                let (Some(g), true) = (groups[u], wanted[u] > 0) else {
+                    continue;
+                };
+                pos_in_block[u] = Some(in_block[block_idx].len());
+                in_block[block_idx].push(u);
+
+                let group_pool = by_group.entry((block_idx, g)).or_insert_with(|| {
+                    blocks_in_group.entry(g).or_default().push(block_idx);
+                    Vec::new()
+                });
+                pos_in_group[u] = Some(group_pool.len());
+                group_pool.push(u);
+            }
+        }
+
+        Self {
+            in_block,
+            pos_in_block,
+            by_group,
+            pos_in_group,
+            blocks_in_group,
+        }
+    }
+
+    /// Remove `u` from its block and `(block, group)` free pools in O(1).
+    fn remove(&mut self, u: usize, block: usize, group: Option<usize>) {
+        if let Some(idx) = self.pos_in_block[u].take() {
+            let pool = &mut self.in_block[block];
+            pool.swap_remove(idx);
+            if let Some(&moved) = pool.get(idx) {
+                self.pos_in_block[moved] = Some(idx);
+            }
+        }
+        if let (Some(g), Some(idx)) = (group, self.pos_in_group[u].take()) {
+            if let Some(pool) = self.by_group.get_mut(&(block, g)) {
+                pool.swap_remove(idx);
+                if let Some(&moved) = pool.get(idx) {
+                    self.pos_in_group[moved] = Some(idx);
+                }
+            }
+        }
+    }
+}
+
+/// Pick a random valid partner `v != u` from `pool` not already tied to `u`.
+/// Tries O(1) rejection draws first, falling back to a scan into `scratch` if dense.
+fn pick_partner(
+    u: usize,
+    pool: &[usize],
+    ties: &HashSet<(usize, usize)>,
+    scratch: &mut Vec<usize>,
+    rng: &mut ChaCha8Rng,
+) -> Option<usize> {
+    if pool.is_empty() {
+        return None;
+    }
+    for _ in 0..FAST_PICK_TRIES {
+        if let Some(&v) = pool.choose(rng) {
+            if v != u && !ties.contains(&pair(u, v)) {
+                return Some(v);
+            }
+        }
+    }
+    scratch.clear();
+    scratch.extend(
+        pool.iter()
+            .copied()
+            .filter(|&v| v != u && !ties.contains(&pair(u, v))),
+    );
+    scratch.choose(rng).copied()
+}
+
+/// Choose a partner for `u` during Phase 2 (filling), weighting blocks in `O(K)`
+/// and only falling back to an exact node scan when a tight pool hits existing ties.
+#[allow(clippy::too_many_arguments)]
+fn pick_fill_partner(
+    u: usize,
+    group: usize,
+    block_of: &[usize],
+    pools: &FreePools,
+    ties: &HashSet<(usize, usize)>,
+    placed: &[Vec<f64>],
+    budget: impl Fn(usize, usize) -> f64,
+    block_weights: &mut Vec<(usize, f64)>,
+    candidates: &mut Vec<(usize, f64)>,
+    rng: &mut ChaCha8Rng,
+) -> Option<usize> {
+    let group_blocks = pools.blocks_in_group.get(&group)?;
+    let bu = block_of[u];
+    block_weights.clear();
+    for &bv in group_blocks {
+        let Some(vs) = pools.by_group.get(&(bv, group)) else {
+            continue;
+        };
+        let avail = vs
+            .len()
+            .saturating_sub(usize::from(bu == bv && pools.pos_in_group[u].is_some()));
+        if avail == 0 {
+            continue;
+        }
+        let (ba, bb) = pair(bu, bv);
+        let target = budget(ba, bb);
+        if target > 0.0 {
+            let short = (target - placed[ba][bb]).max(0.0);
+            block_weights.push((bv, to_f64(avail) * 1e-3f64.mul_add(target, short)));
+        }
+    }
+    if let Ok(pick) = WeightedIndex::new(block_weights.iter().map(|c| c.1)) {
+        let bv = block_weights[pick.sample(rng)].0;
+        if let Some(vs) = pools.by_group.get(&(bv, group)) {
+            for _ in 0..FAST_PICK_TRIES {
+                if let Some(&v) = vs.choose(rng) {
+                    if v != u && !ties.contains(&pair(u, v)) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    // Dense/saturated fallback: scan remaining free nodes across eligible blocks.
+    candidates.clear();
+    for &(bv, _) in block_weights.iter() {
+        let (ba, bb) = pair(bu, bv);
+        let target = budget(ba, bb);
+        let short = (target - placed[ba][bb]).max(0.0);
+        let weight = 1e-3f64.mul_add(target, short);
+        if let Some(vs) = pools.by_group.get(&(bv, group)) {
+            candidates.extend(
+                vs.iter()
+                    .copied()
+                    .filter(|&v| v != u && !ties.contains(&pair(u, v)))
+                    .map(|v| (v, weight)),
+            );
+        }
+    }
+    let pick = WeightedIndex::new(candidates.iter().map(|c| c.1)).ok()?;
+    Some(candidates[pick.sample(rng)].0)
+}
+
 /// Places the ties in two passes, only between nodes of the same group and
 /// never beyond a node's wanted degree.
 ///
@@ -724,49 +891,34 @@ fn place(
     let mut placed = vec![vec![0.0f64; n_blocks]; n_blocks];
     let mut degree = vec![0usize; wanted.len()];
     let mut ties: HashSet<(usize, usize)> = HashSet::new();
-    let mut by_group: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    let mut in_group: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (b, block) in members.iter().enumerate() {
-        for &u in block {
-            if let Some(g) = groups[u] {
-                by_group.entry((b, g)).or_default().push(u);
-                in_group.entry(g).or_default().push(u);
-            }
-        }
-    }
+    let mut pools = FreePools::new(members, wanted, groups);
+
     // 1. Budgets.
-    // shortcut: per-tie scans over block/group members reuse scratch buffers rather than
-    // maintaining indexed free-node pools; adequate for typical mixing graphs (<10k nodes).
     let mut pairs: Vec<(usize, usize)> = (0..n_blocks)
         .flat_map(|i| (i..n_blocks).map(move |j| (i, j)))
         .collect();
     pairs.shuffle(rng);
-    let mut free: Vec<usize> = Vec::new();
     let mut others: Vec<usize> = Vec::new();
     for (i, j) in pairs {
         let target = budget(i, j);
         let count = whole(target.floor()) + usize::from(rng.gen::<f64>() < target - target.floor());
         'ties: for _ in 0..count {
             for _ in 0..PLACE_TRIES {
-                free.clear();
-                free.extend(
-                    members[i]
-                        .iter()
-                        .copied()
-                        .filter(|&u| degree[u] < wanted[u]),
-                );
-                let Some(&u) = free.choose(rng) else {
+                let Some(&u) = pools.in_block[i].choose(rng) else {
                     break 'ties;
                 };
                 let Some(g) = groups[u] else { continue };
-                others.clear();
-                if let Some(vs) = by_group.get(&(j, g)) {
-                    others.extend(vs.iter().copied().filter(|&v| {
-                        v != u && degree[v] < wanted[v] && !ties.contains(&pair(u, v))
-                    }));
-                }
-                if let Some(&v) = others.choose(rng) {
+                let Some(vs) = pools.by_group.get(&(j, g)) else {
+                    continue;
+                };
+                if let Some(v) = pick_partner(u, vs, &ties, &mut others, rng) {
                     add_tie(u, v, block_of, &mut ties, &mut degree, &mut placed);
+                    if degree[u] >= wanted[u] {
+                        pools.remove(u, block_of[u], groups[u]);
+                    }
+                    if degree[v] >= wanted[v] {
+                        pools.remove(v, block_of[v], groups[v]);
+                    }
                     break;
                 }
             }
@@ -775,31 +927,35 @@ fn place(
 
     // 2. Filling.
     let mut order: Vec<usize> = (0..wanted.len())
-        .filter(|&u| degree[u] < wanted[u])
+        .filter(|&u| degree[u] < wanted[u] && groups[u].is_some())
         .collect();
     order.shuffle(rng);
+    let mut block_weights: Vec<(usize, f64)> = Vec::new();
     let mut candidates: Vec<(usize, f64)> = Vec::new();
     for u in order {
         let Some(g) = groups[u] else { continue };
         while degree[u] < wanted[u] {
-            candidates.clear();
-            candidates.extend(
-                in_group[&g]
-                    .iter()
-                    .copied()
-                    .filter(|&v| v != u && degree[v] < wanted[v] && !ties.contains(&pair(u, v)))
-                    .filter_map(|v| {
-                        let (bu, bv) = pair(block_of[u], block_of[v]);
-                        let target = budget(bu, bv);
-                        let short = (target - placed[bu][bv]).max(0.0);
-                        (target > 0.0).then(|| (v, 1e-3f64.mul_add(target, short)))
-                    }),
-            );
-            let Ok(pick) = WeightedIndex::new(candidates.iter().map(|c| c.1)) else {
+            let Some(v) = pick_fill_partner(
+                u,
+                g,
+                block_of,
+                &pools,
+                &ties,
+                &placed,
+                budget,
+                &mut block_weights,
+                &mut candidates,
+                rng,
+            ) else {
                 break;
             };
-            let v = candidates[pick.sample(rng)].0;
             add_tie(u, v, block_of, &mut ties, &mut degree, &mut placed);
+            if degree[u] >= wanted[u] {
+                pools.remove(u, block_of[u], groups[u]);
+            }
+            if degree[v] >= wanted[v] {
+                pools.remove(v, block_of[v], groups[v]);
+            }
         }
     }
 
