@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ilias Laoukili
+"""Degree-preserving null models and Rayon-parallelised Monte Carlo significance tests.
+
+Provides exact simple-graph configuration models (Erdős-Gallai + Havel-Hakimi +
+Maslov-Sneppen mixing), degree-preserving rewiring, and thread-count-independent
+deterministic Monte Carlo null distributions::
+
+    import plekton
+    from plekton import null
+
+    g = plekton.generate_sbm(200, 4, 0.15, 0.01, seed=0)
+    res = null.null_distribution(g, "adjusted_homophily", n_samples=200, seed=42)
+    print(res["observed"], res["z_score"], res["p_greater"])
+"""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from plekton._graph import Graph, as_graph, node_labels, trusted_graph
+from plekton._plekton import null as _ext
+from plekton._seed import resolve_seed
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from collections.abc import Callable
+
+    import numpy.typing as npt
+
+__all__ = [
+    "configuration_model_simple",
+    "is_graphical",
+    "null_distribution",
+    "rewire_degree_preserving",
+]
+
+_LABEL_METRICS = frozenset(
+    {"homophily", "node_homophily", "adjusted_homophily", "label_informativeness"},
+)
+
+
+def _check_degrees(degrees: npt.ArrayLike) -> np.ndarray:
+    arr = np.asarray(degrees)
+    if arr.ndim == 1 and arr.size == 0 and not isinstance(degrees, np.ndarray):
+        return np.empty(0, dtype=np.int64)
+    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+        msg = f"degrees must be a 1D integer array, got dtype {arr.dtype}"
+        raise TypeError(msg)
+    if arr.ndim != 1:
+        msg = f"degrees must be 1D, got shape {arr.shape}"
+        raise ValueError(msg)
+    out = np.ascontiguousarray(arr, dtype=np.int64)
+    if out.size and int(out.min()) < 0:
+        msg = f"degrees must be non-negative, got min {int(out.min())}"
+        raise ValueError(msg)
+    return out
+
+
+def _check_nonneg_int(name: str, value: int | None, *, minimum: int = 0) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"{name} must be an integer, got {type(value).__name__}"
+        raise TypeError(msg)
+    if value < minimum:
+        msg = f"{name} must be >= {minimum}, got {value}"
+        raise ValueError(msg)
+    return value
+
+
+def is_graphical(degrees: npt.ArrayLike) -> bool:
+    """Return whether ``degrees`` is realisable by a simple undirected graph.
+
+    Uses the exact Erdős-Gallai theorem in ``O(N log N)`` time.
+    """
+    return bool(_ext.is_graphical(_check_degrees(degrees)))
+
+
+def configuration_model_simple(
+    degrees: npt.ArrayLike,
+    *,
+    n_swaps: int | None = None,
+    seed: int | None = None,
+) -> Graph:
+    """Sample a simple undirected graph realising ``degrees`` exactly.
+
+    Validates graphicability via :func:`is_graphical` before allocating edges,
+    builds a simple realisation via Havel-Hakimi, and mixes uniformly via
+    Maslov-Sneppen double-edge swaps (defaulting to ``10 * E`` swap attempts).
+    """
+    degs = _check_degrees(degrees)
+    swaps = _check_nonneg_int("n_swaps", n_swaps, minimum=0)
+    resolved = resolve_seed(seed)
+    edges = _ext.configuration_model_simple(degs, swaps, resolved)
+    return trusted_graph(
+        edges,
+        int(degs.shape[0]),
+        metadata={"model": "configuration_model_simple", "seed": resolved},
+    )
+
+
+def rewire_degree_preserving(
+    graph: Graph | npt.ArrayLike,
+    *,
+    n_swaps: int | None = None,
+    seed: int | None = None,
+    n_nodes: int | None = None,
+) -> Graph:
+    """Rewire an undirected graph while preserving every node's exact degree.
+
+    Applies Maslov-Sneppen double-edge swaps (S. Maslov & K. Sneppen, *Science*
+    296(5569), 910-913, 2002, https://doi.org/10.1126/science.1065103), keeping
+    the graph simple (no self-loops or parallel edges). Node labels and features
+    are preserved; edge weights and per-edge attributes are dropped.
+    """
+    g = as_graph(graph, n_nodes, caller="null.rewire_degree_preserving")
+    swaps = _check_nonneg_int("n_swaps", n_swaps, minimum=0)
+    resolved = resolve_seed(seed)
+    edges = _ext.rewire_degree_preserving(g.n_nodes, g.edges, swaps, resolved)
+    return trusted_graph(
+        edges,
+        g.n_nodes,
+        labels=g.labels,
+        x=g.x,
+        metadata={"seed": resolved},
+    )
+
+
+def _coerce_scalar(value: float | None) -> float | None:
+    if value is None:
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def null_distribution(
+    graph: Graph | npt.ArrayLike,
+    metric: str | Callable[[Graph], float | None],
+    *,
+    n_samples: int = 1000,
+    n_swaps: int | None = None,
+    labels: npt.ArrayLike | None = None,
+    seed: int | None = None,
+    n_nodes: int | None = None,
+) -> dict[str, Any]:
+    """Compute a degree-preserving Monte Carlo null distribution for ``metric``.
+
+    ``metric`` may be either a built-in Rust metric name (``"clustering"``,
+    ``"transitivity"``, ``"assortativity"``, ``"homophily"``,
+    ``"node_homophily"``, ``"adjusted_homophily"``, ``"label_informativeness"``)
+    — evaluated 100 % in Rust across Rayon threads — or an arbitrary Python
+    callable ``metric(g: Graph) -> float | None`` (whose null graphs are still
+    rewired in parallel in Rust/Rayon).
+
+    Replica ``r`` draws from stream ``r`` of ``ChaCha8Rng::seed_from_u64(seed)``,
+    so results are bit-identical regardless of ``RAYON_NUM_THREADS``.
+
+    Returns a dictionary containing:
+    ``observed``, ``samples`` (``float64[n_samples]``, ``NaN`` where undefined),
+    ``n_valid``, ``mean``, ``std`` (``ddof=1``), ``z_score`` (``None`` if
+    ``std == 0``), ``p_two_sided``, ``p_greater``, ``p_less``, and ``seed``.
+    """
+    g = as_graph(graph, n_nodes, caller="null.null_distribution")
+    checked_samples = _check_nonneg_int("n_samples", n_samples, minimum=1)
+    assert checked_samples is not None  # noqa: S101 - guaranteed by non-None n_samples
+    swaps = _check_nonneg_int("n_swaps", n_swaps, minimum=0)
+    resolved = resolve_seed(seed)
+
+    if isinstance(metric, str):
+        lbls = (
+            node_labels(g, labels, caller="null.null_distribution")
+            if metric in _LABEL_METRICS
+            else None
+        )
+        return _ext.null_distribution(
+            g.n_nodes,
+            g.edges,
+            lbls,
+            metric,
+            checked_samples,
+            swaps,
+            resolved,
+        )
+
+    if not callable(metric):
+        msg = (
+            "null.null_distribution: metric must be a built-in metric name or callable, "
+            f"got {type(metric).__name__}"
+        )
+        raise TypeError(msg)
+
+    lbls_opt = (
+        g.labels
+        if labels is None
+        else node_labels(g, labels, caller="null.null_distribution")
+    )
+    obs_graph = (
+        g
+        if labels is None
+        else trusted_graph(g.edges, g.n_nodes, labels=lbls_opt, x=g.x, weights=g.weights)
+    )
+    observed = _coerce_scalar(metric(obs_graph))
+    batch_edges = _ext.rewire_degree_preserving_batch(
+        g.n_nodes,
+        g.edges,
+        checked_samples,
+        swaps,
+        resolved,
+    )
+    sample_vals = [
+        _coerce_scalar(metric(trusted_graph(e, g.n_nodes, labels=lbls_opt, x=g.x)))
+        for e in batch_edges
+    ]
+    return _ext.summarise_samples(observed, sample_vals, resolved)

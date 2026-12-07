@@ -31,6 +31,7 @@ mod ba;
 mod config;
 mod csbm;
 mod mixing;
+mod null_models;
 mod output;
 mod sampling;
 mod sbm;
@@ -44,6 +45,11 @@ pub use csbm::{generate_csbm, CsbmConfig};
 pub use mixing::{
     generate_mixing_graph, generate_mixing_graph_json, AttributeReport, ClusteringReport,
     MixingGraph, MixingRequest, MixingTarget, StrengthSpec,
+};
+pub use null_models::{
+    configuration_model_simple, is_graphical, null_distribution, rewire_degree_preserving,
+    rewire_degree_preserving_batch, summarise_null_samples, NullDistributionResult, NullMetric,
+    DEFAULT_SWAP_MULTIPLIER,
 };
 pub use output::{
     arrays_to_graph_output, arrays_to_graph_output_v2, collect_edge_weights, collect_node_features,

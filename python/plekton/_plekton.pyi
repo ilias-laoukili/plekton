@@ -328,3 +328,57 @@ class sparsify:  # noqa: N801 - mirrors PyO3 submodule name
         correction: str,
     ) -> tuple[NDArray[np.bool_], NDArray[np.float64], NDArray[np.float64]]:
         """Serrano–Boguñá–Vespignani disparity filter backbone extraction."""
+
+class null:  # noqa: N801 - mirrors PyO3 submodule name
+    """Degree-preserving null models and Rayon Monte Carlo significance tests."""
+
+    @staticmethod
+    def is_graphical(degrees: NDArray[np.int64]) -> bool:
+        """Exact O(N log N) Erdős–Gallai graphicability test."""
+
+    @staticmethod
+    def configuration_model_simple(
+        degrees: NDArray[np.int64],
+        n_swaps: int | None,
+        seed: int,
+    ) -> NDArray[np.int64]:
+        """Generate canonical simple undirected edges realising ``degrees`` exactly."""
+
+    @staticmethod
+    def rewire_degree_preserving(
+        n_nodes: int,
+        edges: NDArray[np.int64],
+        n_swaps: int | None,
+        seed: int,
+    ) -> NDArray[np.int64]:
+        """Maslov–Sneppen degree-preserving double-edge swap rewiring."""
+
+    @staticmethod
+    def rewire_degree_preserving_batch(
+        n_nodes: int,
+        edges: NDArray[np.int64],
+        n_samples: int,
+        n_swaps: int | None,
+        seed: int,
+    ) -> list[NDArray[np.int64]]:
+        """Generate ``n_samples`` Rayon-parallelised deterministic degree-preserving rewirings."""
+
+    @staticmethod
+    def null_distribution(
+        n_nodes: int,
+        edges: NDArray[np.int64],
+        labels: NDArray[np.int64] | None,
+        metric: str,
+        n_samples: int,
+        n_swaps: int | None,
+        seed: int,
+    ) -> dict[str, Any]:
+        """Rayon-parallelised Monte Carlo null distribution for a built-in metric."""
+
+    @staticmethod
+    def summarise_samples(
+        observed: float | None,
+        samples: list[float | None],
+        seed: int,
+    ) -> dict[str, Any]:
+        """Summarise observed value against externally evaluated Monte Carlo null samples."""

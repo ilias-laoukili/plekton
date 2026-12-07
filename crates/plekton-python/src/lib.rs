@@ -41,6 +41,7 @@ mod fit_py;
 mod graph_sparsify_py;
 mod metrics_py;
 mod mixing_py;
+mod null_py;
 
 use edges_py::{pairs_to_array2, read_labels, to_i64, try_to_i64};
 
@@ -608,6 +609,7 @@ fn _plekton(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     graph_sparsify_py::register(py, m)?;
     fit_py::register(py, m)?;
     metrics_py::register(py, m)?;
+    null_py::register(py, m)?;
 
     Ok(())
 }

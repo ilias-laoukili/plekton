@@ -569,3 +569,42 @@ fn mixing_graph_golden() -> Result<(), Box<dyn std::error::Error>> {
     assert!((sex_within - 6.0 / 24.0).abs() < 1e-12);
     Ok(())
 }
+
+// ── configuration_model_simple & rewire_degree_preserving ────────────────────
+
+const CONFIG_MODEL_EDGES: &[(usize, usize)] = &[
+    (0, 3),
+    (0, 4),
+    (0, 5),
+    (0, 6),
+    (1, 2),
+    (1, 4),
+    (1, 7),
+    (2, 3),
+    (2, 5),
+];
+
+const REWIRE_EDGES: &[(usize, usize)] = &[
+    (0, 1),
+    (0, 2),
+    (0, 4),
+    (0, 6),
+    (1, 2),
+    (1, 5),
+    (2, 5),
+    (3, 4),
+    (3, 7),
+];
+
+#[test]
+fn configuration_model_and_rewire_golden() -> Result<(), Box<dyn std::error::Error>> {
+    use plekton::{configuration_model_simple, rewire_degree_preserving};
+
+    let degrees = [4, 3, 3, 2, 2, 2, 1, 1, 0];
+    let cm = configuration_model_simple(&degrees, None, Some(42))?;
+    assert_eq!(cm, CONFIG_MODEL_EDGES, "configuration_model_simple drifted");
+
+    let rw = rewire_degree_preserving(degrees.len(), &cm, None, Some(7))?;
+    assert_eq!(rw, REWIRE_EDGES, "rewire_degree_preserving drifted");
+    Ok(())
+}
