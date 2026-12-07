@@ -91,19 +91,21 @@ def split_diagnostics(
     """Describe the realised shape of a train/val/test split.
 
     Returns a dict with ``counts``, ``realised_fracs``, ``groups_per_split``,
-    ``positive_priors`` (per split, ``0.0`` when unlabelled or empty),
-    ``global_positive_prior``, and ``n_groups``.
+    ``positive_priors`` (per split, ``None`` for an empty split or when
+    ``labels`` is ``None``), ``global_positive_prior`` (``None`` when unlabelled
+    or empty), and ``n_groups``.
     """
     n = len(group_keys)
     counts = [int(m.sum()) for m in masks]
-    priors: list[float] = []
+    priors: list[float | None] | None
+    global_prior: float | None
     if labels is not None:
         y = np.asarray(labels)
-        priors.extend(float(y[m].mean()) if int(m.sum()) else 0.0 for m in masks)
-        global_prior = float(y.mean()) if n else 0.0
+        priors = [float(y[m].mean()) if int(m.sum()) else None for m in masks]
+        global_prior = float(y.mean()) if n else None
     else:
-        priors = [0.0, 0.0, 0.0]
-        global_prior = 0.0
+        priors = None
+        global_prior = None
 
     return {
         "counts": counts,
@@ -250,9 +252,11 @@ def _degeneracy_problems(
                 f"{diag['groups_per_split'][s]} of {diag['n_groups']} groups)",
             )
     global_prior = diag["global_positive_prior"]
-    if global_prior > 0.0:
+    priors = diag["positive_priors"]
+    if global_prior is not None and global_prior > 0.0 and priors is not None:
         for s in active:
-            prior = diag["positive_priors"][s]
+            raw_prior = priors[s]
+            prior = 0.0 if raw_prior is None else raw_prior
             ratio = prior / global_prior if global_prior else 0.0
             if prior <= 0.0 or ratio > prior_tolerance or ratio < 1.0 / prior_tolerance:
                 problems.append(

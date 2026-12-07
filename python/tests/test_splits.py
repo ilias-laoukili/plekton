@@ -133,6 +133,10 @@ def test_split_diagnostics_reports_realised_fractions_and_priors() -> None:
     assert len(diag["positive_priors"]) == _N_SPLITS
     assert diag["n_groups"] == 10
 
+    unlabelled = split_diagnostics(masks, keys, labels=None)
+    assert unlabelled["positive_priors"] is None
+    assert unlabelled["global_positive_prior"] is None
+
 
 def test_grouped_split_raises_on_degenerate_sizes_and_attaches_diagnostics() -> None:
     """A dominant group collapsing the test split raises DegenerateSplitError."""
