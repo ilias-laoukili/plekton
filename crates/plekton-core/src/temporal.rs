@@ -184,6 +184,12 @@ pub fn generate_coupled_signals_core(
                     eps,
                     coupling.mul_add(nbr_mean, persistence * prev[u * dim + f]),
                 );
+                if !val.is_finite() {
+                    return Err(SynthGraphError::GenerationFailed(format!(
+                        "coupled signal diverged to non-finite value at step {t}; \
+                         reduce persistence or coupling"
+                    )));
+                }
                 next[u * dim + f] = val;
                 signals_flat[(u * n_steps + t) * dim + f] = val;
             }
@@ -586,8 +592,9 @@ fn decode_upper_tri(k: usize, m: usize) -> (usize, usize) {
     (i, j)
 }
 
-/// Compute birth probability `p_birth = (1 - p_stay) * p / (1 - p)` preserving
-/// stationary density `p` under persistence `p_stay`.
+/// Compute birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`
+/// preserving exact stationary edge density `p` when taking the union of
+/// surviving edges (`p_stay`) with freshly sampled edges (`p_birth`).
 fn stationary_birth_prob(p: f64, p_stay: f64) -> f64 {
     if p <= 0.0 || p_stay >= 1.0 {
         return 0.0;
@@ -595,7 +602,11 @@ fn stationary_birth_prob(p: f64, p_stay: f64) -> f64 {
     if p >= 1.0 {
         return 1.0;
     }
-    ((1.0 - p_stay) * p / (1.0 - p)).min(1.0)
+    let denom = p.mul_add(-p_stay, 1.0);
+    if denom <= 0.0 {
+        return 0.0;
+    }
+    (p * (1.0 - p_stay) / denom).clamp(0.0, 1.0)
 }
 
 /// Generate a Markovian formation–dissolution dynamic SBM snapshot sequence.
@@ -604,7 +615,7 @@ fn stationary_birth_prob(p: f64, p_stay: f64) -> f64 {
 /// 1. Optionally switches each node's community with probability `label_switch_prob`.
 /// 2. Retains each existing edge independently with probability `p_stay`.
 /// 3. Samples newly formed edges via geometric skipping at exact stationary
-///    birth probability `p_birth = (1 - p_stay) * p / (1 - p)`.
+///    birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`.
 ///
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] on invalid dimensions or

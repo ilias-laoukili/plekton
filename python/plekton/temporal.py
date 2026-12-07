@@ -96,6 +96,26 @@ def _check_int_param(name: str, value: int, *, minimum: int = 0) -> int:
     return val
 
 
+def _check_float_param(name: str, value: float, *, allow_inf: bool = False) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value,
+        (int, float, np.integer, np.floating),
+    ):
+        msg = f"{name} must be a real number, got {type(value).__name__}"
+        raise TypeError(msg)
+    val = float(value)
+    if math.isnan(val) or (not allow_inf and not math.isfinite(val)):
+        msg = f"{name} must be finite, got {value}"
+        raise ValueError(msg)
+    return val
+
+
+def _check_slice_bound(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    return _check_float_param(name, value, allow_inf=True)
+
+
 def _check_real_array(name: str, values: npt.ArrayLike) -> np.ndarray:
     arr = np.asarray(values)
     if arr.dtype == np.bool_ or not (
@@ -360,16 +380,15 @@ class SignalGraph:
         t_end: float | None = None,
     ) -> SignalGraph:
         """Return a zero-copy time-sliced :class:`SignalGraph` over ``[t_start, t_end]``."""
-        lo = (
-            0
-            if t_start is None
-            else int(np.searchsorted(self._times, float(t_start), side="left"))
-        )
+        start_val = _check_slice_bound("t_start", t_start)
+        end_val = _check_slice_bound("t_end", t_end)
+        lo = 0 if start_val is None else int(np.searchsorted(self._times, start_val, side="left"))
         hi = (
             self.n_steps
-            if t_end is None
-            else int(np.searchsorted(self._times, float(t_end), side="right"))
+            if end_val is None
+            else int(np.searchsorted(self._times, end_val, side="right"))
         )
+        hi = max(hi, lo)
         return _trusted_signal_graph(
             self._graph,
             self._signals[:, lo:hi, :],
@@ -621,16 +640,19 @@ class EventGraph:
         t_end: float | None = None,
     ) -> EventGraph:
         """Return events with timestamps in ``[t_start, t_end]``, preserving ``event_ids``."""
+        start_val = _check_slice_bound("t_start", t_start)
+        end_val = _check_slice_bound("t_end", t_end)
         lo = (
             0
-            if t_start is None
-            else int(np.searchsorted(self._timestamps, float(t_start), side="left"))
+            if start_val is None
+            else int(np.searchsorted(self._timestamps, start_val, side="left"))
         )
         hi = (
             self.n_events
-            if t_end is None
-            else int(np.searchsorted(self._timestamps, float(t_end), side="right"))
+            if end_val is None
+            else int(np.searchsorted(self._timestamps, end_val, side="right"))
         )
+        hi = max(hi, lo)
         return _trusted_event_graph(
             n_nodes=self._n_nodes,
             event_ids=self._event_ids[lo:hi],
@@ -692,12 +714,12 @@ class EventGraph:
         t_end: float | None = None,
     ) -> SnapshotGraph:
         """Aggregate events into sliding/tumbling windows as a :class:`SnapshotGraph`."""
-        win = float(window_size)
-        if not math.isfinite(win) or win <= 0.0:
+        win = _check_float_param("window_size", window_size)
+        if win <= 0.0:
             msg = f"window_size must be finite and > 0, got {window_size}"
             raise ValueError(msg)
-        stride = win if step is None else float(step)
-        if not math.isfinite(stride) or stride <= 0.0:
+        stride = win if step is None else _check_float_param("step", step)
+        if stride <= 0.0:
             msg = f"step must be finite and > 0, got {step}"
             raise ValueError(msg)
         w_ev = self._resolve_event_weights(aggregate, weight_attr)
@@ -713,12 +735,21 @@ class EventGraph:
                 directed=self._directed,
             )
 
-        t0 = float(self._timestamps[0]) if t_start is None else float(t_start)
-        t1 = float(self._timestamps[-1]) if t_end is None else float(t_end)
-        if not math.isfinite(t0) or not math.isfinite(t1) or t1 < t0:
+        t0 = (
+            float(self._timestamps[0])
+            if t_start is None
+            else _check_float_param("t_start", t_start)
+        )
+        t1 = (
+            float(self._timestamps[-1])
+            if t_end is None
+            else _check_float_param("t_end", t_end)
+        )
+        if t1 < t0:
             msg = f"invalid window range [{t0}, {t1}]"
             raise ValueError(msg)
 
+        tumbling = stride == win
         starts_t: list[float] = []
         edge_chunks: list[NDArray[np.int64]] = []
         weight_chunks: list[NDArray[np.float64]] = []
@@ -729,12 +760,22 @@ class EventGraph:
             w_lo = t0 + k * stride
             if k > 0 and w_lo >= t1:
                 break
-            w_hi = w_lo + win
-            is_last = (t0 + (k + 1) * stride) >= t1
+            # For tumbling windows use exact next-window start `t0 + (k + 1) * stride`
+            # so consecutive windows share bit-identical boundaries without float drift.
+            next_lo = t0 + (k + 1) * stride
+            w_hi = next_lo if tumbling else (w_lo + win)
+            is_last = next_lo >= t1
             lo_idx = int(np.searchsorted(self._timestamps, w_lo, side="left"))
-            # Include exact upper boundary on the final window so the last event is not dropped.
-            hi_side: Literal["left", "right"] = "right" if (is_last and w_hi >= t1) else "left"
-            hi_idx = int(np.searchsorted(self._timestamps, w_hi, side=hi_side))
+            if is_last and w_hi >= t1:
+                # Cap at t1 so explicit t_end never leaks later events, while keeping t == t1.
+                hi_idx = int(np.searchsorted(self._timestamps, t1, side="right"))
+            else:
+                hi_bound = min(w_hi, t1) if t_end is not None else w_hi
+                hi_side: Literal["left", "right"] = (
+                    "right" if (t_end is not None and w_hi >= t1) else "left"
+                )
+                hi_idx = int(np.searchsorted(self._timestamps, hi_bound, side=hi_side))
+            hi_idx = max(hi_idx, lo_idx)
             sub_e = self._edges[lo_idx:hi_idx]
             sub_w = None if w_ev is None else w_ev[lo_idx:hi_idx]
             uniq_e, agg_w = _aggregate_edges(sub_e, aggregate=aggregate, weights_per_event=sub_w)
@@ -1333,6 +1374,9 @@ def generate_coupled_signals(
         raise TypeError(msg)
     steps = _check_int_param("n_steps", n_steps, minimum=1)
     d = _check_int_param("dim", dim, minimum=1)
+    c_val = _check_float_param("coupling", coupling)
+    p_val = _check_float_param("persistence", persistence)
+    n_val = _check_float_param("noise_std", noise_std)
     resolved = resolve_seed(seed)
     signals, times = _ext.generate_coupled_signals(
         graph.n_nodes,
@@ -1341,9 +1385,9 @@ def generate_coupled_signals(
         graph.directed,
         steps,
         d,
-        float(coupling),
-        float(persistence),
-        float(noise_std),
+        c_val,
+        p_val,
+        n_val,
         resolved,
     )
     return _trusted_signal_graph(
@@ -1352,9 +1396,9 @@ def generate_coupled_signals(
         times,
         {
             "model": "coupled_signals",
-            "coupling": float(coupling),
-            "persistence": float(persistence),
-            "noise_std": float(noise_std),
+            "coupling": c_val,
+            "persistence": p_val,
+            "noise_std": n_val,
             "seed": resolved,
         },
     )
@@ -1379,6 +1423,10 @@ def generate_temporal_events(
     """
     n = _check_int_param("n_nodes", n_nodes, minimum=2)
     k = _check_int_param("n_communities", n_communities, minimum=1)
+    dur = _check_float_param("duration", duration)
+    r_val = _check_float_param("rate", rate)
+    h_val = _check_float_param("homophily", homophily)
+    b_val = _check_float_param("burstiness", burstiness)
     if not isinstance(directed, bool):
         msg = f"directed must be a bool, got {type(directed).__name__}"
         raise TypeError(msg)
@@ -1386,10 +1434,10 @@ def generate_temporal_events(
     eids, edges, timestamps, node_labels = _ext.generate_temporal_events(
         n,
         k,
-        float(duration),
-        float(rate),
-        float(homophily),
-        float(burstiness),
+        dur,
+        r_val,
+        h_val,
+        b_val,
         directed,
         resolved,
     )
@@ -1404,10 +1452,10 @@ def generate_temporal_events(
         metadata={
             "model": "temporal_events",
             "n_communities": k,
-            "duration": float(duration),
-            "rate": float(rate),
-            "homophily": float(homophily),
-            "burstiness": float(burstiness),
+            "duration": dur,
+            "rate": r_val,
+            "homophily": h_val,
+            "burstiness": b_val,
             "seed": resolved,
         },
     )
@@ -1433,15 +1481,19 @@ def generate_temporal_snapshots(
     n = _check_int_param("n_nodes", n_nodes, minimum=1)
     k = _check_int_param("n_communities", n_communities, minimum=1)
     steps = _check_int_param("n_steps", n_steps, minimum=1)
+    pin = _check_float_param("p_in", p_in)
+    pout = _check_float_param("p_out", p_out)
+    pstay = _check_float_param("p_stay", p_stay)
+    pswitch = _check_float_param("label_switch_prob", label_switch_prob)
     resolved = resolve_seed(seed)
     times, edges, offsets, labels_per_step = _ext.generate_temporal_snapshots(
         n,
         k,
         steps,
-        float(p_in),
-        float(p_out),
-        float(p_stay),
-        float(label_switch_prob),
+        pin,
+        pout,
+        pstay,
+        pswitch,
         resolved,
     )
     return _trusted_snapshot_graph(
@@ -1456,10 +1508,10 @@ def generate_temporal_snapshots(
         metadata={
             "model": "temporal_snapshots",
             "n_communities": k,
-            "p_in": float(p_in),
-            "p_out": float(p_out),
-            "p_stay": float(p_stay),
-            "label_switch_prob": float(label_switch_prob),
+            "p_in": pin,
+            "p_out": pout,
+            "p_stay": pstay,
+            "label_switch_prob": pswitch,
             "seed": resolved,
         },
     )

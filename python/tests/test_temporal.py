@@ -129,3 +129,26 @@ def test_snapshot_graph_lazy_zero_copy_to_event_graph_and_npz(tmp_path: Path) ->
     assert loaded.node_labels is not None
     assert sg.node_labels is not None
     np.testing.assert_array_equal(loaded.node_labels, sg.node_labels)
+
+    # Regression checks for tumbling float boundary drift, t_end capping, NaN bounds, and overflow.
+    ts = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+    eg_dec = temporal.EventGraph([[0, 1]] * len(ts), ts, n_nodes=2)
+    sn_dec = eg_dec.to_snapshots(window_size=0.1, aggregate="count")
+    assert sn_dec.weights is not None
+    assert float(sn_dec.weights.sum()) == pytest.approx(float(len(ts)))
+
+    eg_bound = temporal.EventGraph([[0, 1], [1, 2]], [5.0, 6.0], n_nodes=3)
+    sn_bound = eg_bound.to_snapshots(window_size=1.0, t_start=4.0, t_end=4.5)
+    assert sn_bound.total_edges == 0
+
+    with pytest.raises(ValueError, match="finite"):
+        eg_bound.slice_time(0.0, float("nan"))
+    with pytest.raises(ValueError, match="diverged"):
+        temporal.generate_coupled_signals(
+            plekton.Graph([[0, 1]], n_nodes=2),
+            400,
+            persistence=10.0,
+            coupling=0.0,
+            noise_std=1.0,
+            seed=1,
+        )
