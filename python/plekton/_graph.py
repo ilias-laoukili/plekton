@@ -217,8 +217,6 @@ def _check_weights(
     if weights is None:
         return None
     arr = np.asarray(weights)
-    if arr.size == 0 and n_edges == 0:
-        return np.zeros(0, dtype=np.float64)
     if arr.dtype == np.bool_ or not (
         np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
     ):
@@ -354,6 +352,9 @@ class Graph:
         Optional community id per node, shape ``(n_nodes,)``.
     x
         Optional numeric feature matrix, shape ``(n_nodes, F)``.
+    weights
+        Optional strictly positive finite edge weights, shape ``(E,)``, aligned
+        with ``edges`` and stored as read-only ``float64``.
     directed
         Whether edges are arcs.
     metadata
@@ -540,11 +541,15 @@ class Graph:
                 for key in archive.files
                 if key.startswith("edge_attr__")
             }
-            meta: dict[str, Any] = (
+            raw_meta: Any = (
                 json.loads(str(archive["metadata_json"].item()))
                 if "metadata_json" in archive
                 else {}
             )
+            if not isinstance(raw_meta, dict):
+                msg = f"metadata_json must decode to a dict, got {type(raw_meta).__name__}"
+                raise TypeError(msg)
+            meta: dict[str, Any] = raw_meta
             if producer_version is not None and "plekton_version" not in meta:
                 meta["plekton_version"] = producer_version
         return cls(

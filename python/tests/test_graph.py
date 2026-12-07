@@ -574,6 +574,10 @@ def test_graph_weights_validation_subgraph_pickle_and_edge_index() -> None:
             Graph(EDGES, n_nodes=4, weights=bad_w)
     with pytest.raises(ValueError, match="asymmetric"):
         Graph.from_edge_index(g.edge_index, n_nodes=4, weights=np.arange(1, 9, dtype=np.float64))
+    with pytest.raises(ValueError, match="shape"):
+        Graph(np.empty((0, 2), dtype=np.int64), n_nodes=2, weights=np.empty((2, 0)))
+    with pytest.raises(TypeError, match="numeric"):
+        Graph(np.empty((0, 2), dtype=np.int64), n_nodes=2, weights=np.array([], dtype=bool))
 
 
 def test_v2_json_preserves_unlabelled_weighted_directed_and_seed() -> None:
@@ -598,6 +602,12 @@ def test_v2_json_preserves_unlabelled_weighted_directed_and_seed() -> None:
 
     with pytest.raises(ValueError, match="v1"):
         plekton.to_json(g, schema="v1")
+
+    # Mismatched metadata.n_nodes on an unlabelled v2 JSON must be refused.
+    bad_n = json.loads(plekton.to_json(Graph([[0, 1]], n_nodes=2)))
+    bad_n["metadata"]["n_nodes"] = 5
+    with pytest.raises(ValueError, match="n_nodes"):
+        Graph.from_json(bad_n)
 
     # AMEL-18: generate_from_config without seed draws and records metadata["seed"].
     cfg = json.dumps(

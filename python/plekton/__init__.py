@@ -123,7 +123,9 @@ def to_json(
     raw_seed = graph.metadata.get("seed")
     seed = (
         int(raw_seed)
-        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) and raw_seed >= 0
+        if isinstance(raw_seed, int)
+        and not isinstance(raw_seed, bool)
+        and 0 <= raw_seed < 2**64
         else None
     )
     # `edges.T` is a (2, E) view: the extension reads it without a copy.
@@ -172,7 +174,10 @@ def save_npz(
         arrays[f"edge_attr__{name}"] = values
     meta = thaw_metadata(graph.metadata)
     if meta:
-        arrays["metadata_json"] = np.asarray(json.dumps(meta, sort_keys=True), dtype=str)
+        arrays["metadata_json"] = np.asarray(
+            json.dumps(meta, sort_keys=True, allow_nan=False),
+            dtype=str,
+        )
     return write_npz(
         path,
         arrays,

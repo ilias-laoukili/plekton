@@ -55,8 +55,13 @@ def to_pyg(graph: Graph | GraphInput, *, drop_edge_attrs: bool = False) -> Data:
     else:
         parsed = Graph.from_json(graph)
 
+    ei = parsed.edge_index
+    if not ei.flags.writeable:
+        # 1-edge directed graphs yield a C-contiguous read-only view of Graph.edges;
+        # copy so PyTorch never warns or aliases immutable Graph storage.
+        ei = ei.copy()
     data = Data(
-        edge_index=torch.from_numpy(parsed.edge_index),
+        edge_index=torch.from_numpy(ei),
         num_nodes=parsed.n_nodes,
     )
     if parsed.labels is not None:

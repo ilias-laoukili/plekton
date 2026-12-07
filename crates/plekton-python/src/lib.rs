@@ -484,6 +484,33 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
             ));
         }
     };
+    if graph.nodes.len() != graph.metadata.n_nodes {
+        return Err(format!(
+            "metadata.n_nodes is {}, but nodes list has {} entries",
+            graph.metadata.n_nodes,
+            graph.nodes.len()
+        ));
+    }
+    if graph.edges.len() != graph.metadata.n_edges {
+        return Err(format!(
+            "metadata.n_edges is {}, but edges list has {} entries",
+            graph.metadata.n_edges,
+            graph.edges.len()
+        ));
+    }
+    if is_v1 && graph.metadata.directed == Some(true) {
+        return Err("plekton.graph/v1 does not support directed graphs".to_owned());
+    }
+    if graph.nodes.len() != graph.metadata.n_nodes {
+        return Err(format!(
+            "metadata.n_nodes ({}) does not match nodes array length ({})",
+            graph.metadata.n_nodes,
+            graph.nodes.len()
+        ));
+    }
+    if is_v1 && graph.metadata.directed == Some(true) {
+        return Err("plekton.graph/v1 does not support directed graphs".to_owned());
+    }
     // Labels and features are indexed by position, so a node listed out of order
     // would silently take another node's row.
     if let Some((position, node)) = graph
@@ -509,6 +536,12 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
         .transpose()?;
     let weights_vec = collect_edge_weights(&graph.edges, graph.metadata.weighted)
         .map_err(|error| error.to_string())?;
+    if is_v1 && weights_vec.is_some() {
+        return Err("plekton.graph/v1 does not support edge weights".to_owned());
+    }
+    if is_v1 && weights_vec.is_some() {
+        return Err("plekton.graph/v1 does not support edge weights".to_owned());
+    }
     let directed = if is_v1 {
         false
     } else {

@@ -99,6 +99,37 @@ def _graph_to_networkx(
     return out
 
 
+def _add_json_edges(
+    out: nx.Graph,
+    raw_edges: list[dict[str, Any]],
+    metadata: dict[str, Any],
+    *,
+    directed: bool,
+    doc_directed: bool,
+) -> None:
+    """Validate and insert edges (and optional positive weights) from a JSON document."""
+    expect_weight = metadata.get("weighted") is True or any(
+        "weight" in edge and edge["weight"] is not None for edge in raw_edges
+    )
+    for idx, edge in enumerate(raw_edges):
+        source = int(edge["source"])
+        target = int(edge["target"])
+        edge_attrs: dict[str, Any] = {}
+        if expect_weight:
+            raw_w = edge.get("weight")
+            if raw_w is None or isinstance(raw_w, bool):
+                msg = f"edge {idx} ({source}, {target}) is missing a numeric weight"
+                raise ValueError(msg)
+            w = float(raw_w)
+            if not np.isfinite(w) or w <= 0.0:
+                msg = f"edge {idx} ({source}, {target}) weight must be finite and > 0, got {w}"
+                raise ValueError(msg)
+            edge_attrs["weight"] = w
+        out.add_edge(source, target, **edge_attrs)
+        if directed and not doc_directed:
+            out.add_edge(target, source, **edge_attrs)
+
+
 def to_networkx(
     graph: Graph | GraphInput,
     *,
@@ -107,10 +138,13 @@ def to_networkx(
 ) -> nx.Graph:
     """Convert a ``plekton.Graph`` or a ``plekton`` JSON graph into a NetworkX graph.
 
-    An in-memory ``Graph`` converts directly from its NumPy arrays (so it must be
-    undirected, and ``drop_edge_attrs=True`` is needed to leave its edge attributes
-    behind). ``directed=True`` returns a ``DiGraph`` with every edge in both
-    directions. A node's ``original_id``, written by :func:`networkx_to_json`,
+    An in-memory ``Graph`` converts directly from its NumPy arrays
+    (``drop_edge_attrs=True`` is needed to leave arbitrary ``edge_attrs``
+    behind). Passing ``directed=True`` returns a ``DiGraph`` (doubling
+    undirected edges in both directions, or preserving directed arcs as-is);
+    converting a directed graph with ``directed=False`` raises
+    :class:`ValueError`. Edge ``weights`` become the ``"weight"`` attribute on
+    each edge. A node's ``original_id``, written by :func:`networkx_to_json`,
     becomes a node attribute of the same name.
     """
     if isinstance(graph, Graph):
@@ -122,8 +156,18 @@ def to_networkx(
 
     doc = coerce_graph_dict(graph)
     metadata = doc.get("metadata") or {}
+    schema = metadata.get("schema")
+    if schema is not None and schema not in {"plekton.graph/v1", "plekton.graph/v2"}:
+        msg = f"unsupported schema {schema!r}; expected 'plekton.graph/v1' or 'plekton.graph/v2'"
+        raise ValueError(msg)
     doc_directed = bool(metadata.get("directed", False))
-    out: nx.Graph = nx.DiGraph() if (directed or doc_directed) else nx.Graph()
+    if doc_directed and not directed:
+        msg = (
+            "to_networkx expects directed=True for a directed graph JSON; "
+            "converting it with directed=False would lose arc directions"
+        )
+        raise ValueError(msg)
+    out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
     out.graph.update(metadata)
 
     for node in doc.get("nodes", []):
@@ -139,16 +183,13 @@ def to_networkx(
             attrs["original_id"] = original_id
         out.add_node(int(node["id"]), **attrs)
 
-    for edge in doc.get("edges", []):
-        source = int(edge["source"])
-        target = int(edge["target"])
-        edge_attrs: dict[str, Any] = {}
-        if "weight" in edge and edge["weight"] is not None:
-            edge_attrs["weight"] = float(edge["weight"])
-        out.add_edge(source, target, **edge_attrs)
-        if directed and not doc_directed:
-            out.add_edge(target, source, **edge_attrs)
-
+    _add_json_edges(
+        out,
+        doc.get("edges", []),
+        metadata,
+        directed=directed,
+        doc_directed=doc_directed,
+    )
     return out
 
 

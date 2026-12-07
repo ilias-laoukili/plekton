@@ -37,8 +37,9 @@ def to_scipy_sparse(
 
     Undirected graphs produce a symmetric ``(n_nodes, n_nodes)`` matrix with
     both ``(u, v)`` and ``(v, u)`` populated; directed graphs populate ``(u, v)``
-    only. Pass ``edge_attr`` to fill entries from ``graph.edge_attrs[edge_attr]``
-    instead of ones.
+    only. When ``edge_attr`` is ``None``, entries come from ``graph.weights``
+    when present and default to ones otherwise; pass ``edge_attr`` to fill
+    entries from ``graph.edge_attrs[edge_attr]``.
     """
     if not isinstance(graph, Graph):
         msg = f"to_scipy_sparse expects a plekton.Graph, got {type(graph).__name__}"
