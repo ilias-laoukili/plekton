@@ -245,9 +245,7 @@ def null_distribution(
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
     lbls_opt = (
-        g.labels
-        if labels is None
-        else node_labels(g, labels, caller="null.null_distribution")
+        g.labels if labels is None else node_labels(g, labels, caller="null.null_distribution")
     )
     obs_graph = trusted_graph(g.edges, g.n_nodes, labels=lbls_opt, x=g.x)
     observed = _coerce_scalar(metric(obs_graph))

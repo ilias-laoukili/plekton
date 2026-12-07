@@ -600,10 +600,7 @@ def grouped_temporal_split(
         strict=strict,
         size_tolerance=size_tolerance,
     )
-    per_split = [
-        set(itertools.compress(group_keys, m))
-        for m in (train_mask, val_mask, test_mask)
-    ]
+    per_split = [set(itertools.compress(group_keys, m)) for m in (train_mask, val_mask, test_mask)]
     straddlers = sorted(
         (per_split[0] | per_split[1]) & per_split[2] | (per_split[0] & per_split[1]),
     )

@@ -84,6 +84,7 @@ jobs:
         run: python -c "import plekton; print(plekton.__all__)"
       - name: Lint & typecheck
         run: |
+          ruff format --check python benchmarks
           ruff check python benchmarks
           mypy
       - name: Run pytest

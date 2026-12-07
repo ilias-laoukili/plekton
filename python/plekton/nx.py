@@ -75,9 +75,7 @@ def _graph_to_networkx(
     elif labels_list is None:
         out.add_nodes_from(range(graph.n_nodes))
     else:
-        out.add_nodes_from(
-            (node_id, {"community": lbl}) for node_id, lbl in enumerate(labels_list)
-        )
+        out.add_nodes_from((node_id, {"community": lbl}) for node_id, lbl in enumerate(labels_list))
 
     edge_rows = graph.edges.tolist()
     if graph.weights is None:
@@ -87,8 +85,7 @@ def _graph_to_networkx(
     else:
         weights_list = graph.weights.tolist()
         out.add_edges_from(
-            (src, dst, {"weight": w})
-            for (src, dst), w in zip(edge_rows, weights_list, strict=True)
+            (src, dst, {"weight": w}) for (src, dst), w in zip(edge_rows, weights_list, strict=True)
         )
         if directed and not graph.directed:
             out.add_edges_from(

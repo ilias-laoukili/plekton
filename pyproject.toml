@@ -86,7 +86,7 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["ALL"]
-ignore = ["D203", "D213"]
+ignore = ["COM812", "D203", "D213"]
 
 [tool.ruff.lint.pylint]
 max-args = 8

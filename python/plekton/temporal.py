@@ -740,11 +740,7 @@ class EventGraph:
             if t_start is None
             else _check_float_param("t_start", t_start)
         )
-        t1 = (
-            float(self._timestamps[-1])
-            if t_end is None
-            else _check_float_param("t_end", t_end)
-        )
+        t1 = float(self._timestamps[-1]) if t_end is None else _check_float_param("t_end", t_end)
         if t1 < t0:
             msg = f"invalid window range [{t0}, {t1}]"
             raise ValueError(msg)
@@ -787,9 +783,7 @@ class EventGraph:
             k += 1
 
         all_edges = (
-            np.concatenate(edge_chunks, axis=0)
-            if edge_chunks
-            else np.empty((0, 2), dtype=np.int64)
+            np.concatenate(edge_chunks, axis=0) if edge_chunks else np.empty((0, 2), dtype=np.int64)
         )
         all_weights = (
             None

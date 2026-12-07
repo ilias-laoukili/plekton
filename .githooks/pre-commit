@@ -53,6 +53,8 @@ run_py_tool() {
     fi
 }
 
+run_py_tool ruff format --check python benchmarks \
+    || refuse "Python formatting check failed (run: ruff format python benchmarks)."
 run_py_tool ruff check python benchmarks \
     || refuse "ruff check failed."
 run_py_tool mypy \

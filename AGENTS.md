@@ -48,6 +48,7 @@ cargo check -p plekton-python
 ```bash
 maturin develop --release
 pytest -v
+ruff format --check python benchmarks
 ruff check python benchmarks
 mypy
 ```

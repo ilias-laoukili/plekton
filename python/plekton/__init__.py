@@ -122,9 +122,7 @@ def to_json(
     raw_seed = graph.metadata.get("seed")
     seed = (
         int(raw_seed)
-        if isinstance(raw_seed, int)
-        and not isinstance(raw_seed, bool)
-        and 0 <= raw_seed < 2**64
+        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) and 0 <= raw_seed < 2**64
         else None
     )
     # `edges.T` is a (2, E) view: the extension reads it without a copy.

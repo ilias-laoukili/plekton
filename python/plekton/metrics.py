@@ -139,10 +139,7 @@ def dirichlet_energy(
         raise ValueError(msg)
     raw = np.asarray(source)
     if not (np.issubdtype(raw.dtype, np.floating) or np.issubdtype(raw.dtype, np.integer)):
-        msg = (
-            "metrics.dirichlet_energy: features must be a real numeric array "
-            f"(not {raw.dtype})"
-        )
+        msg = f"metrics.dirichlet_energy: features must be a real numeric array (not {raw.dtype})"
         raise TypeError(msg)
     arr = np.asarray(raw, dtype=np.float64)
     if arr.ndim == 1:
