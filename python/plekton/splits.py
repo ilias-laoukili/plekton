@@ -270,8 +270,8 @@ def _pack_multiclass(
 ) -> list[np.ndarray]:
     """Pack whole groups across splits while balancing every integer class count."""
     n = labels.size
-    _, inv = np.unique(labels, return_inverse=True)
-    n_classes = int(inv.max()) + 1 if n else 0
+    classes, inv = np.unique(labels, return_inverse=True)
+    n_classes = len(classes)
     total_per_class = np.bincount(inv, minlength=n_classes).astype(float)
     active = [s for s, f in enumerate(fracs) if f > 0.0]
 
