@@ -27,12 +27,11 @@ use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
 };
 use plekton::{
-    arrays_to_graph_output, arrays_to_graph_output_v2, collect_edge_weights, collect_node_features,
-    collect_node_labels, generate_ba_core, generate_csbm as generate_csbm_core,
-    generate_from_config_native, generate_sbm_core,
-    generate_sbm_from_fit as generate_sbm_from_fit_core, BlockAssignment, BlockConnection,
-    CsbmConfig, CsbmCoreResult, DegreeCorrection, GraphOutput, SbmCoreResult, SbmFit,
-    SynthGraphError, GRAPH_SCHEMA_ID, GRAPH_SCHEMA_V2_ID,
+    arrays_to_graph_output_v2, collect_edge_weights, collect_node_features, collect_node_labels,
+    generate_ba_core, generate_csbm as generate_csbm_core, generate_from_config_native,
+    generate_sbm_core, generate_sbm_from_fit as generate_sbm_from_fit_core, BlockAssignment,
+    BlockConnection, CsbmConfig, CsbmCoreResult, DegreeCorrection, GraphOutput, SbmCoreResult,
+    SbmFit, SynthGraphError, GRAPH_SCHEMA_ID, GRAPH_SCHEMA_V2_ID,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -317,8 +316,8 @@ fn generate_csbm<'py>(
 
 // ─── JSON output ─────────────────────────────────────────────────────────────
 
-/// Serialises a graph into canonical `plekton.graph/v2` (default) or `v1` JSON,
-/// optionally writing the document to `path`.
+/// Serialises a graph into canonical `plekton.graph/v2` JSON, optionally
+/// writing the document to `path`.
 #[pyfunction]
 #[pyo3(signature = (
     edge_index,
@@ -328,7 +327,6 @@ fn generate_csbm<'py>(
     path=None,
     weights=None,
     directed=false,
-    schema="v2",
     seed=None,
 ))]
 #[allow(
@@ -344,29 +342,8 @@ fn graph_to_json<'py>(
     path: Option<&str>,
     weights: Option<PyReadonlyArray1<'py, f64>>,
     directed: bool,
-    schema: &str,
     seed: Option<u64>,
 ) -> PyResult<String> {
-    let emit_v1 = match schema {
-        "v2" | GRAPH_SCHEMA_V2_ID => false,
-        "v1" | GRAPH_SCHEMA_ID => true,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unsupported schema '{other}'; expected 'v2' or 'v1'"
-            )));
-        }
-    };
-    if emit_v1 && directed {
-        return Err(PyValueError::new_err(
-            "plekton.graph/v1 does not support directed graphs; use schema='v2'",
-        ));
-    }
-    if emit_v1 && weights.is_some() {
-        return Err(PyValueError::new_err(
-            "plekton.graph/v1 does not support edge weights; use schema='v2'",
-        ));
-    }
-
     let ei_view = edge_index.as_array();
     if ei_view.nrows() != 2 {
         return Err(PyValueError::new_err(format!(
@@ -407,7 +384,7 @@ fn graph_to_json<'py>(
         let x_ref = x_owned
             .as_ref()
             .map(|(flat, feat_dim)| (flat.as_slice(), *feat_dim));
-        let graph = if emit_v1 {
+        if !directed && weights_vec.is_none() {
             // Canonicalise in place without allocating a second edge buffer.
             raw_edges.retain_mut(|edge| {
                 if edge.0 == edge.1 {
@@ -420,31 +397,16 @@ fn graph_to_json<'py>(
             });
             raw_edges.sort_unstable();
             raw_edges.dedup();
-            arrays_to_graph_output(n_nodes, &raw_edges, labels_usize.as_deref(), x_ref)?
-        } else {
-            if !directed && weights_vec.is_none() {
-                raw_edges.retain_mut(|edge| {
-                    if edge.0 == edge.1 {
-                        return false;
-                    }
-                    if edge.0 > edge.1 {
-                        std::mem::swap(&mut edge.0, &mut edge.1);
-                    }
-                    true
-                });
-                raw_edges.sort_unstable();
-                raw_edges.dedup();
-            }
-            arrays_to_graph_output_v2(
-                n_nodes,
-                &raw_edges,
-                labels_usize.as_deref(),
-                x_ref,
-                weights_vec.as_deref(),
-                directed,
-                seed,
-            )?
-        };
+        }
+        let graph = arrays_to_graph_output_v2(
+            n_nodes,
+            &raw_edges,
+            labels_usize.as_deref(),
+            x_ref,
+            weights_vec.as_deref(),
+            directed,
+            seed,
+        )?;
         let json = serde_json::to_string_pretty(&graph).map_err(SynthGraphError::Serialization)?;
         if let Some(out_path) = path_owned {
             fs::write(out_path, &json).map_err(SynthGraphError::Io)?;

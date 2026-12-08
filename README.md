@@ -69,7 +69,7 @@ Peak RAM is whole-process `ru_maxrss` (Python interpreter included); NetworkX is
 - **Temporal graphs (`plekton.temporal`)** — three relational views (`SignalGraph` with zero-copy `without_edges()`, `EventGraph` with Perra ADN + exact Ogata-thinned Hawkes events, and `SnapshotGraph` with Markovian dynamic SBM), full `fit_*` → `generate_*_from_fit` bridges for all three views (OLS, Ogata Hawkes MLE, dynamic SBM persistence), inter-view conversions (`slice_time`, `to_snapshot_graph`, `to_static_graph`, `to_event_graph`), and signed `.npz` persistence.
 - **Small-graph discrete diffusion (`plekton.diffusion`, optional `plekton[diffusion]`)** — DiGress-style `DiscreteGraphDiffusion` in pure PyTorch (deferred `torch` import, labelled & unlabelled variable-size graphs, `weights_only=True` checkpoints) plus pure-NumPy `evaluate_generation` over `plekton.metrics`.
 - **Splits (`plekton.splits`)** — leakage-free group-disjoint splits (binary and multi-class stratified) and chronological splits with interval embargo.
-- **Interop & I/O** — PyTorch Geometric (`pyg`, `hetero`), NetworkX (`nx`), SciPy CSR/COO (`scipy`), canonical JSON (`plekton.graph/v2` default + `v1` compatibility via `to_json` / `Graph.from_json`), deterministic signed `.npz` (`Graph.save_npz` / `Graph.from_npz`), benchmark `presets`, and parameter `sweep`.
+- **Interop & I/O** — PyTorch Geometric (`pyg`, `hetero`), NetworkX (`nx`), SciPy CSR/COO (`scipy`), canonical JSON (`plekton.graph/v2` via `to_json` / `Graph.from_json`, which also reads the legacy `v1`), deterministic signed `.npz` (`Graph.save_npz` / `Graph.from_npz`), benchmark `presets`, and parameter `sweep`.
 - **Entity graphs (Rust)** — `plekton-entity` turns CSV/TSV/JSONL records into heterogeneous entity graphs with temporal joins, tumbling windows, DOT, and `plekton.hetero-graph/v1` export.
 
 ## Example: multi-attribute mixing
@@ -112,7 +112,7 @@ More recipes (cSBM + PyG, fit → regenerate → sparsify, SLPA + leakage-free s
 - [Documentation](https://plekton.anamorphlab.com/) — guides, and the Python and Rust API references
 - [Examples](https://github.com/ilias-laoukili/plekton/blob/main/docs/examples.md) — ready-to-run Python recipes
 - [Generative models and scaling](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md) — definitions, complexities, determinism, and references
-- [JSON Schema reference](https://github.com/ilias-laoukili/plekton/blob/main/docs/json-schema.md) — `generate_from_config` input, `plekton.graph/v2` / `v1` JSON, and signed `.npz` archives
+- [JSON Schema reference](https://github.com/ilias-laoukili/plekton/blob/main/docs/json-schema.md) — `generate_from_config` input, `plekton.graph/v2` JSON (and the legacy `v1`), and signed `.npz` archives
 - [Benchmarks](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/README.md) — methodology and reproduction commands
 - [Why I wrote plekton](https://ilias.laoukili.com/en/blog/plekton/) — the blog post behind the project
 - [Workspace & contributing guide (AGENTS.md)](https://github.com/ilias-laoukili/plekton/blob/main/AGENTS.md) — crate layout, build/test commands, and engineering invariants

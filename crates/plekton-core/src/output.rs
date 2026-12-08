@@ -19,9 +19,6 @@ use crate::{
 /// Why `homophily` is `null` for a graph without edges.
 const NO_EDGES: &str = "the graph has no edges";
 
-/// Why `homophily` is `null` for a `v1` graph written without labels.
-const NO_LABELS: &str = "the graph carries no labels; every node is written in community 0";
-
 /// Why `homophily` is `null` for a `v2` graph written without labels.
 const NO_LABELS_V2: &str = "the graph carries no labels";
 
@@ -48,7 +45,7 @@ fn edges_to_usize(canonical_edges: &[(i64, i64)], n_nodes: usize) -> Vec<(usize,
 ///
 /// Returns `(avg_degree_actual, n_components, transitivity_global, density, assortativity)`.
 /// Metrics that are mathematically undefined or exceed the node threshold return
-/// `None` (paired with a [`SkippedMetric`] entry in [`assemble_graph_output`]).
+/// `None` (paired with a [`SkippedMetric`] entry in [`assemble_graph_output_v2`]).
 fn compute_metrics(
     n_nodes: usize,
     edges_usize: &[(usize, usize)],
@@ -74,99 +71,6 @@ fn compute_metrics(
         density,
         assortativity,
     )
-}
-
-/// Assemble a [`GraphOutput`] from the parts all result converters share: the
-/// metadata block (incl. the `compute_metrics` pass) and the edge list.
-///
-/// `homophily` is the measured value, or the reason there is none.
-fn assemble_graph_output(
-    n_nodes: usize,
-    edges_usize: &[(usize, usize)],
-    homophily: Result<f64, &'static str>,
-    nodes: Vec<NodeJson>,
-) -> GraphOutput {
-    let (avg_degree_actual, n_components, transitivity_global, density, assortativity) =
-        compute_metrics(n_nodes, edges_usize);
-
-    // In field order, so the reasons come in the order of the nulls they explain.
-    let mut metrics_skipped = Vec::new();
-    let homophily = match homophily {
-        Ok(value) => Some(value),
-        Err(reason) => {
-            metrics_skipped.push(SkippedMetric::undefined("homophily", reason));
-            None
-        }
-    };
-    if avg_degree_actual.is_none() {
-        metrics_skipped.push(SkippedMetric::undefined(
-            "avg_degree_actual",
-            "the graph has no nodes, so there is no mean to take",
-        ));
-    }
-    if transitivity_global.is_none() {
-        metrics_skipped.push(if n_nodes > TRANSITIVITY_THRESHOLD {
-            SkippedMetric::too_large("transitivity_global", n_nodes, TRANSITIVITY_THRESHOLD)
-        } else {
-            SkippedMetric::undefined(
-                "transitivity_global",
-                "no node has two neighbours, so there is no open triplet to be a fraction of",
-            )
-        });
-    }
-    // Named rather than left as a bare null: this generator computes global
-    // transitivity and nothing else. Before the two statistics had separate
-    // fields, a reader of `clustering_coeff` could not tell which one it held.
-    metrics_skipped.push(SkippedMetric::new(
-        "clustering_mean_local",
-        "this producer computes global transitivity only; mean local clustering is a \
-         different statistic and was never measured here",
-    ));
-    if density.is_none() {
-        metrics_skipped.push(SkippedMetric::undefined(
-            "density",
-            "the graph has fewer than two nodes, so no pair of them can be an edge",
-        ));
-    }
-    if assortativity.is_none() {
-        metrics_skipped.push(SkippedMetric::undefined(
-            "assortativity",
-            "the graph has no edges, or every edge joins the same degree pair",
-        ));
-    }
-
-    GraphOutput {
-        metadata: Metadata {
-            schema: crate::types::GRAPH_SCHEMA_ID.to_string(),
-            plekton_version: None,
-            n_nodes,
-            n_edges: edges_usize.len(),
-            directed: None,
-            weighted: None,
-            seed: None,
-            homophily,
-            avg_degree_actual,
-            n_components: Some(n_components),
-            // Deprecated, and written with exactly the value it has always held
-            // here so no reader breaks in this cycle.
-            clustering_coeff: transitivity_global,
-            transitivity_global,
-            clustering_mean_local: None,
-            metrics_skipped,
-            density,
-            assortativity,
-            feature_schema: None,
-        },
-        nodes,
-        edges: edges_usize
-            .iter()
-            .map(|&(source, target)| EdgeJson {
-                source,
-                target,
-                weight: None,
-            })
-            .collect(),
-    }
 }
 
 /// Assemble a `plekton.graph/v2` [`GraphOutput`], stamping `plekton_version`,
@@ -271,8 +175,6 @@ fn assemble_graph_output_v2(
             homophily,
             avg_degree_actual,
             n_components: Some(n_components),
-            // v1 only: v2 readers take transitivity_global.
-            clustering_coeff: None,
             transitivity_global,
             clustering_mean_local: None,
             metrics_skipped,
@@ -283,110 +185,6 @@ fn assemble_graph_output_v2(
         nodes,
         edges,
     }
-}
-
-/// Converts raw canonical undirected edges, optional per-node community labels,
-/// and optional row-major node features into a canonical [`GraphOutput`].
-///
-/// Works uniformly for SBM, DC-SBM, fitted SBM, cSBM, and BA graphs. Without
-/// labels (`None`), every node is written in community `0`, since the field is
-/// required, and `homophily` is `null` with the reason in `metrics_skipped`:
-/// there is no labelling to measure.
-///
-/// # Errors
-/// Returns [`SynthGraphError::InvalidParameter`] if `labels` does not hold
-/// `n_nodes` entries or an edge endpoint is negative or out of bounds
-/// (`>= n_nodes`), or [`SynthGraphError::Feature`] if `x_flat` does not have
-/// length `n_nodes * feat_dim`.
-pub fn arrays_to_graph_output(
-    n_nodes: usize,
-    canonical_edges: &[(i64, i64)],
-    labels: Option<&[usize]>,
-    x_flat: Option<(&[f32], usize)>,
-) -> Result<GraphOutput, SynthGraphError> {
-    if let Some(labels) = labels.filter(|labels| labels.len() != n_nodes) {
-        return Err(SynthGraphError::InvalidParameter(format!(
-            "labels has {} entries for n_nodes={n_nodes}",
-            labels.len()
-        )));
-    }
-    let mut edges_usize = Vec::with_capacity(canonical_edges.len());
-    let mut seen_edges = std::collections::HashSet::with_capacity(canonical_edges.len());
-    for &(src, dst) in canonical_edges {
-        let Ok(u) = usize::try_from(src) else {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "edge endpoint {src} must be non-negative"
-            )));
-        };
-        let Ok(v) = usize::try_from(dst) else {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "edge endpoint {dst} must be non-negative"
-            )));
-        };
-        if u >= n_nodes || v >= n_nodes {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "edge ({u}, {v}) out of bounds for n_nodes={n_nodes}"
-            )));
-        }
-        if u >= v {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "edge ({u}, {v}) is not canonical (expected u < v without self-loops)"
-            )));
-        }
-        if !seen_edges.insert((u, v)) {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "duplicate canonical edge ({u}, {v})"
-            )));
-        }
-        edges_usize.push((u, v));
-    }
-
-    let community = |node_idx: usize| Some(labels.map_or(0, |labels| labels[node_idx]));
-    let nodes = match x_flat {
-        Some((flat, feat_dim)) => {
-            let expected = n_nodes.checked_mul(feat_dim).ok_or_else(|| {
-                SynthGraphError::Feature(format!(
-                    "n_nodes ({n_nodes}) * feat_dim ({feat_dim}) overflows usize"
-                ))
-            })?;
-            if flat.len() != expected {
-                return Err(SynthGraphError::Feature(format!(
-                    "feature buffer length {} does not match n_nodes ({n_nodes}) * feat_dim ({feat_dim})",
-                    flat.len()
-                )));
-            }
-            if flat.iter().any(|v| !v.is_finite()) {
-                return Err(SynthGraphError::Feature(
-                    "x must contain only finite values".into(),
-                ));
-            }
-            (0..n_nodes)
-                .map(|node_idx| NodeJson {
-                    id: node_idx,
-                    community: community(node_idx),
-                    features: Some(flat[node_idx * feat_dim..(node_idx + 1) * feat_dim].to_vec()),
-                })
-                .collect()
-        }
-        None => (0..n_nodes)
-            .map(|node_idx| NodeJson {
-                id: node_idx,
-                community: community(node_idx),
-                features: None,
-            })
-            .collect(),
-    };
-
-    let homophily = match labels {
-        Some(labels) => edge_homophily(canonical_edges, labels)?.ok_or(NO_EDGES),
-        None => Err(NO_LABELS),
-    };
-    Ok(assemble_graph_output(
-        n_nodes,
-        &edges_usize,
-        homophily,
-        nodes,
-    ))
 }
 
 fn build_nodes_json(
@@ -477,8 +275,7 @@ fn validate_simple_edges(
 /// features, optional positive edge weights, and orientation into a
 /// `plekton.graph/v2` [`GraphOutput`].
 ///
-/// Unlike the `v1` writer ([`arrays_to_graph_output`]), unlabelled graphs omit
-/// `community` on every node instead of writing `0`, directed arcs are
+/// Unlabelled graphs omit `community` on every node, directed arcs are
 /// preserved, positive finite weights are written per edge, and
 /// `metadata.plekton_version` records the producer crate version.
 ///
@@ -536,25 +333,6 @@ pub fn arrays_to_graph_output_v2(
     ))
 }
 
-/// Converts an SBM result into the `v1` JSON output structure.
-#[must_use]
-pub fn sbm_result_to_graph_output(result: &SbmCoreResult) -> GraphOutput {
-    let nodes = (0..result.n_nodes)
-        .map(|node_idx| NodeJson {
-            id: node_idx,
-            community: Some(result.labels[node_idx]),
-            features: None,
-        })
-        .collect();
-    let edges_usize = edges_to_usize(&result.canonical_edges, result.n_nodes);
-    assemble_graph_output(
-        result.n_nodes,
-        &edges_usize,
-        result.effective_h.ok_or(NO_EDGES),
-        nodes,
-    )
-}
-
 /// Converts an SBM result into the `v2` JSON output structure.
 #[must_use]
 pub fn sbm_result_to_graph_output_v2(result: &SbmCoreResult, seed: Option<u64>) -> GraphOutput {
@@ -572,30 +350,6 @@ pub fn sbm_result_to_graph_output_v2(result: &SbmCoreResult, seed: Option<u64>) 
         None,
         false,
         seed,
-        result.effective_h.ok_or(NO_EDGES),
-        nodes,
-    )
-}
-
-/// Converts a cSBM result into the `v1` JSON output structure.
-#[must_use]
-pub fn csbm_result_to_graph_output(result: &CsbmCoreResult) -> GraphOutput {
-    let nodes = (0..result.n_nodes)
-        .map(|node_idx| {
-            let feats: Vec<f32> = result.x_flat
-                [node_idx * result.feat_dim..(node_idx + 1) * result.feat_dim]
-                .to_vec();
-            NodeJson {
-                id: node_idx,
-                community: Some(result.labels[node_idx]),
-                features: Some(feats),
-            }
-        })
-        .collect();
-    let edges_usize = edges_to_usize(&result.canonical_edges, result.n_nodes);
-    assemble_graph_output(
-        result.n_nodes,
-        &edges_usize,
         result.effective_h.ok_or(NO_EDGES),
         nodes,
     )
@@ -804,7 +558,7 @@ mod tests {
     #[test]
     fn every_undefined_metric_is_null_with_a_reason() -> Result<(), Box<dyn std::error::Error>> {
         // No node: no homophily, mean degree or density, each with its reason.
-        let empty = arrays_to_graph_output(0, &[], Some(&[]), None)?;
+        let empty = arrays_to_graph_output_v2(0, &[], Some(&[]), None, None, false, None)?;
         assert_eq!(empty.metadata.homophily, None);
         assert_eq!(empty.metadata.avg_degree_actual, None);
         assert_eq!(empty.metadata.n_components, Some(0));
@@ -817,7 +571,7 @@ mod tests {
         assert!(skipped_reason(&empty, "density").is_some());
 
         // One node: a mean degree of 0, but no density.
-        let single = arrays_to_graph_output(1, &[], Some(&[0]), None)?;
+        let single = arrays_to_graph_output_v2(1, &[], Some(&[0]), None, None, false, None)?;
         assert_eq!(
             single.metadata.avg_degree_actual.map(f64::to_bits),
             Some(0.0_f64.to_bits())
@@ -826,23 +580,26 @@ mod tests {
         assert!(skipped_reason(&single, "avg_degree_actual").is_none());
         assert!(skipped_reason(&single, "density").is_some());
 
-        // No labels: every node in community 0, and no homophily to report.
-        let unlabelled = arrays_to_graph_output(3, &[(0, 1), (1, 2)], None, None)?;
-        assert!(unlabelled
-            .nodes
-            .iter()
-            .all(|node| node.community == Some(0)));
+        // No labels: no node has a community, and there is no homophily to report.
+        let unlabelled =
+            arrays_to_graph_output_v2(3, &[(0, 1), (1, 2)], None, None, None, false, None)?;
+        assert!(unlabelled.nodes.iter().all(|node| node.community.is_none()));
         assert_eq!(unlabelled.metadata.homophily, None);
         assert_eq!(
             skipped_reason(&unlabelled, "homophily"),
-            Some(
-                "undefined here: the graph carries no labels; every node is written in \
-                 community 0"
-            )
+            Some("undefined here: the graph carries no labels")
         );
 
         // One community is a labelling: every edge stays inside it.
-        let one_community = arrays_to_graph_output(3, &[(0, 1), (1, 2)], Some(&[0, 0, 0]), None)?;
+        let one_community = arrays_to_graph_output_v2(
+            3,
+            &[(0, 1), (1, 2)],
+            Some(&[0, 0, 0]),
+            None,
+            None,
+            false,
+            None,
+        )?;
         assert_eq!(
             one_community.metadata.homophily.map(f64::to_bits),
             Some(1.0_f64.to_bits())
@@ -853,7 +610,7 @@ mod tests {
 
     #[test]
     fn labels_must_cover_every_node() {
-        let err = arrays_to_graph_output(3, &[(0, 1)], Some(&[0, 0]), None);
+        let err = arrays_to_graph_output_v2(3, &[(0, 1)], Some(&[0, 0]), None, None, false, None);
         assert!(matches!(err, Err(SynthGraphError::InvalidParameter(_))));
     }
 
@@ -889,7 +646,7 @@ mod tests {
 
     #[test]
     fn compute_metrics_large_no_clustering() {
-        // n_nodes > 20_000 → clustering_coeff must be None
+        // n_nodes > 20_000 → transitivity_global must be None
         let (_, _, clust, _, _) = compute_metrics(20_001, &[]);
         assert!(clust.is_none());
     }

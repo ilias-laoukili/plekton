@@ -2,9 +2,10 @@
 // Copyright 2026 Ilias Laoukili
 //! Contract tests for the JSON Schemas (`schemas/*.schema.json`).
 //!
-//! A real generated graph must validate against `graph.schema.json`, and a real
-//! heterogeneous export from `plekton-entity` must validate against
-//! `hetero_graph.schema.json`.
+//! A real generated graph must validate against `graph.v2.schema.json`, a
+//! legacy `v1` document must still validate against the frozen
+//! `graph.schema.json` and read back, and a real heterogeneous export from
+//! `plekton-entity` must validate against `hetero_graph.schema.json`.
 
 use std::path::{Path, PathBuf};
 
@@ -44,16 +45,16 @@ fn check(
     }
 }
 
-/// A real generated graph validates against `graph.schema.json` and carries `schema`.
+/// A real generated graph validates against `graph.v2.schema.json` and carries `schema`.
 #[test]
 fn generated_graph_validates_against_schema() -> TestResult {
-    let validator = validator_for("schemas/graph.schema.json")?;
+    let validator = validator_for("schemas/graph.v2.schema.json")?;
     let result = plekton::generate_sbm_core(20, 4, 0.5, 0.1, None, Some(7))?;
-    let graph = plekton::sbm_result_to_graph_output(&result);
+    let graph = plekton::sbm_result_to_graph_output_v2(&result, None);
     let value = serde_json::to_value(&graph)?;
     assert_eq!(
         value["metadata"]["schema"],
-        serde_json::json!(plekton::GRAPH_SCHEMA_ID)
+        serde_json::json!(plekton::GRAPH_SCHEMA_V2_ID)
     );
     check(&validator, &value, "generated SBM graph")?;
 
@@ -75,9 +76,9 @@ fn generated_graph_validates_against_schema() -> TestResult {
 /// path) as `None` — the producer `plekton.nx.networkx_to_json` relies on both.
 #[test]
 fn null_homophily_validates_and_reads_back_as_none() -> TestResult {
-    let validator = validator_for("schemas/graph.schema.json")?;
+    let validator = validator_for("schemas/graph.v2.schema.json")?;
     let result = plekton::generate_sbm_core(20, 4, 0.5, 0.1, None, Some(7))?;
-    let mut value = serde_json::to_value(plekton::sbm_result_to_graph_output(&result))?;
+    let mut value = serde_json::to_value(plekton::sbm_result_to_graph_output_v2(&result, None))?;
     assert!(
         value["metadata"]["homophily"].is_number(),
         "a generated graph with edges must carry a measured homophily"
@@ -122,21 +123,32 @@ fn null_homophily_validates_and_reads_back_as_none() -> TestResult {
 /// optional), and none of them is ever written as a `null` the schema refuses.
 #[test]
 fn degenerate_graphs_validate_against_the_unchanged_schema() -> TestResult {
-    let validator = validator_for("schemas/graph.schema.json")?;
+    let validator = validator_for("schemas/graph.v2.schema.json")?;
     let edgeless = plekton::generate_sbm_core(5, 2, 0.0, 0.0, None, Some(1))?;
     let cases = [
         (
             "no node",
-            plekton::arrays_to_graph_output(0, &[], Some(&[]), None)?,
+            plekton::arrays_to_graph_output_v2(0, &[], Some(&[]), None, None, false, None)?,
         ),
         (
             "one node",
-            plekton::arrays_to_graph_output(1, &[], Some(&[0]), None)?,
+            plekton::arrays_to_graph_output_v2(1, &[], Some(&[0]), None, None, false, None)?,
         ),
-        ("no edge", plekton::sbm_result_to_graph_output(&edgeless)),
+        (
+            "no edge",
+            plekton::sbm_result_to_graph_output_v2(&edgeless, None),
+        ),
         (
             "no labels",
-            plekton::arrays_to_graph_output(3, &[(0, 1), (1, 2)], None, None)?,
+            plekton::arrays_to_graph_output_v2(
+                3,
+                &[(0, 1), (1, 2)],
+                None,
+                None,
+                None,
+                false,
+                None,
+            )?,
         ),
     ];
     for (what, graph) in cases {
@@ -171,9 +183,9 @@ fn degenerate_graphs_validate_against_the_unchanged_schema() -> TestResult {
 /// the Rust reader.
 #[test]
 fn original_id_is_optional_and_an_integer_or_a_string() -> TestResult {
-    let validator = validator_for("schemas/graph.schema.json")?;
+    let validator = validator_for("schemas/graph.v2.schema.json")?;
     let result = plekton::generate_sbm_core(20, 4, 0.5, 0.1, None, Some(7))?;
-    let plain = serde_json::to_value(plekton::sbm_result_to_graph_output(&result))?;
+    let plain = serde_json::to_value(plekton::sbm_result_to_graph_output_v2(&result, None))?;
     check(&validator, &plain, "graph without original_id")?;
 
     // Integers and strings mixed, as for a NetworkX graph with both kinds of id.
@@ -206,6 +218,46 @@ fn original_id_is_optional_and_an_integer_or_a_string() -> TestResult {
         bad["nodes"][0]["original_id"] = wrong.clone();
         assert!(!validator.is_valid(&bad), "original_id {wrong} must fail");
     }
+    Ok(())
+}
+
+/// A `v1` document as 0.1.1 wrote it, deprecated `clustering_coeff` included,
+/// still validates against the frozen `graph.schema.json` and reads back:
+/// plekton no longer writes `v1`, but it still reads it.
+#[test]
+fn legacy_v1_document_validates_and_reads_back() -> TestResult {
+    let validator = validator_for("schemas/graph.schema.json")?;
+    let value = serde_json::json!({
+        "metadata": {
+            "schema": plekton::GRAPH_SCHEMA_ID,
+            "n_nodes": 3,
+            "n_edges": 3,
+            "homophily": 1.0,
+            "avg_degree_actual": 2.0,
+            "n_components": 1,
+            "clustering_coeff": 1.0,
+            "transitivity_global": 1.0,
+            "density": 1.0
+        },
+        "nodes": [
+            {"id": 0, "community": 0},
+            {"id": 1, "community": 0},
+            {"id": 2, "community": 0}
+        ],
+        "edges": [
+            {"source": 0, "target": 1},
+            {"source": 0, "target": 2},
+            {"source": 1, "target": 2}
+        ]
+    });
+    check(&validator, &value, "legacy v1 document")?;
+
+    let read: plekton::GraphOutput = serde_json::from_value(value)?;
+    assert_eq!(read.metadata.schema, plekton::GRAPH_SCHEMA_ID);
+    assert_eq!(
+        read.metadata.transitivity_global.map(f64::to_bits),
+        Some(1.0_f64.to_bits())
+    );
     Ok(())
 }
 

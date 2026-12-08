@@ -365,24 +365,15 @@ def test_a_single_community_has_homophily_one_everywhere() -> None:
 
 
 def test_to_json_without_labels_writes_no_homophily() -> None:
-    """v2 omits community on unlabelled graphs; v1 writes stand-in 0 with null homophily."""
+    """An unlabelled graph is written without community, and its homophily is null with why."""
     g = Graph(EDGES, n_nodes=4)
     v2 = json.loads(plekton.to_json(g))
     assert all("community" not in node for node in v2["nodes"])
     assert v2["metadata"]["homophily"] is None
-    assert Graph.from_json(json.dumps(v2)).labels is None
-
-    v1 = json.loads(plekton.to_json(g, schema="v1"))
-    assert {node["community"] for node in v1["nodes"]} == {0}
-    assert v1["metadata"]["homophily"] is None
-    assert _skipped(v1["metadata"], "homophily") == [
-        {
-            "metric": "homophily",
-            "reason": (
-                "undefined here: the graph carries no labels; every node is written in community 0"
-            ),
-        },
+    assert _skipped(v2["metadata"], "homophily") == [
+        {"metric": "homophily", "reason": "undefined here: the graph carries no labels"},
     ]
+    assert Graph.from_json(json.dumps(v2)).labels is None
 
 
 def test_from_json_does_not_invent_missing_metrics() -> None:
@@ -599,9 +590,6 @@ def test_v2_json_preserves_unlabelled_weighted_directed_and_seed() -> None:
     assert back.weights is not None
     np.testing.assert_array_equal(back.edges, edges)
     np.testing.assert_array_equal(back.weights, weights)
-
-    with pytest.raises(ValueError, match="v1"):
-        plekton.to_json(g, schema="v1")
 
     # Mismatched metadata.n_nodes on an unlabelled v2 JSON must be refused.
     bad_n = json.loads(plekton.to_json(Graph([[0, 1]], n_nodes=2)))

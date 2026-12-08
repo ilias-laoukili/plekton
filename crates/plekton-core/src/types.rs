@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 // JSON output structs — canonical graph-JSON contract: metadata / nodes / edges
 
-/// Format id stamped into every `v1` graph JSON's `metadata.schema`.
+/// Format id of the legacy `v1` graph JSON, which is still read but no longer
+/// written.
 ///
 /// The external contract is `schemas/graph.schema.json`.
 pub const GRAPH_SCHEMA_ID: &str = "plekton.graph/v1";
@@ -72,12 +73,6 @@ pub struct Metadata {
     /// `None` rather than a made-up `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_components: Option<usize>,
-    /// **Deprecated — read [`Self::transitivity_global`] instead.**
-    ///
-    /// Legacy alias kept for compatibility with earlier graph-JSON readers;
-    /// holds the same value as [`Self::transitivity_global`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clustering_coeff: Option<f64>,
     /// Global transitivity: `3·triangles / open_triplets`.
     ///
     /// Named for the statistic it is. `None` above the 20 000-node threshold,

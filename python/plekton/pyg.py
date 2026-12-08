@@ -3,7 +3,7 @@
 """PyTorch Geometric converter for ``plekton``.
 
 :func:`to_pyg` turns a :class:`plekton.Graph`, or any canonical
-``plekton.graph/v1`` JSON document, into a ``torch_geometric.data.Data``.
+``plekton.graph/v1`` or ``v2`` JSON document, into a ``torch_geometric.data.Data``.
 
 Requires::
 

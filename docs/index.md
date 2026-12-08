@@ -46,5 +46,5 @@ Edge counts, peak memory and the reproduction commands are in [benchmarks/README
 
 - [Examples](examples.md) — ready-to-run recipes.
 - [Generative models](models.md) — definitions, complexities, determinism and references.
-- [JSON Schema](json-schema.md) — the `generate_from_config` input and the `plekton.graph/v1` output.
+- [JSON Schema](json-schema.md) — the `generate_from_config` input and the `plekton.graph/v2` output.
 - [API reference](api/core.md) — every public module, generated from its docstrings.

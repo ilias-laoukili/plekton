@@ -74,7 +74,8 @@ mypy
    - Undefined or threshold-skipped metrics return `Option::None` (paired with `SkippedMetric`), never a fabricated `0.0`.
    - Quadratic structures (`plekton-fit`'s `K×K` matrix, `plekton-entity`'s windowed joins) must project memory before allocation and refuse above budget.
 7. **Schema stability**:
-   - `schemas/graph.schema.json` (`plekton.graph/v1`) and `schemas/hetero_graph.schema.json` (`plekton.hetero-graph/v1`) are enforced by `crates/plekton-core/tests/schema.rs`. Any schema change must update both the schema file and its producer/tests in the same commit.
+   - `schemas/graph.v2.schema.json` (`plekton.graph/v2`) and `schemas/hetero_graph.schema.json` (`plekton.hetero-graph/v1`) are enforced by `crates/plekton-core/tests/schema.rs`. Any schema change must update both the schema file and its producer/tests in the same commit.
+   - `schemas/graph.schema.json` (`plekton.graph/v1`) is frozen: plekton still reads `v1` but no longer writes it, and `schema.rs` checks that a legacy `v1` document still validates and reads back.
 8. **Python bindings for `plekton-python`**:
    - Never link `plekton-python` with plain `cargo test` on macOS (cdylib expects Python symbols at runtime via `maturin`). Use `cargo check -p plekton-python` for Rust compilation checks and `maturin develop && pytest` for runtime testing.
 

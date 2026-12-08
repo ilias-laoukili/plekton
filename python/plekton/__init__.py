@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import json
 from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -54,7 +54,7 @@ from plekton._generators import (
     generate_sbm,
     generate_sbm_from_fit,
 )
-from plekton._graph import Graph, require_undirected_plain
+from plekton._graph import Graph
 from plekton._plekton import generate_from_config as _generate_from_config
 from plekton._plekton import (
     graph_to_json as _graph_to_json,
@@ -88,14 +88,13 @@ def to_json(
     *,
     path: str | Path | None = None,
     drop_edge_attrs: bool = False,
-    schema: Literal["v2", "v1", "plekton.graph/v2", "plekton.graph/v1"] = "v2",
 ) -> str:
-    """Serialise a :class:`Graph` into canonical ``plekton.graph/v2`` (default) or ``v1`` JSON.
+    """Serialise a :class:`Graph` into canonical ``plekton.graph/v2`` JSON.
 
-    ``v2`` preserves ``directed`` arcs, positive ``weights``, optional node
+    The document preserves ``directed`` arcs, positive ``weights``, optional node
     ``labels`` (omitting ``community`` on unlabelled graphs), and stamps
-    ``metadata.plekton_version`` for provenance. ``v1`` is kept for backward
-    compatibility with undirected, unweighted readers.
+    ``metadata.plekton_version`` for provenance. :meth:`Graph.from_json` still
+    reads ``plekton.graph/v1`` documents, but plekton no longer writes them.
     """
     if not isinstance(graph, Graph):
         msg = (
@@ -103,29 +102,12 @@ def to_json(
             "plekton.Graph(edges, n_nodes=...) or plekton.Graph.from_edge_index(...)"
         )
         raise TypeError(msg)
-    if schema in {"v1", "plekton.graph/v1"}:
-        require_undirected_plain(
-            graph,
-            target="plekton.graph/v1",
-            verb="written",
-            drop_edge_attrs=drop_edge_attrs,
+    if graph.edge_attrs and not drop_edge_attrs:
+        names = ", ".join(sorted(graph.edge_attrs))
+        msg = (
+            f"plekton.graph/v2 does not carry arbitrary edge_attrs ({names}); pass "
+            "drop_edge_attrs=True to write without them (or use plekton.save_npz)"
         )
-        if graph.weights is not None:
-            msg = (
-                "plekton.graph/v1 does not support edge weights; pass schema='v2' "
-                "(the default) to serialise weighted graphs"
-            )
-            raise ValueError(msg)
-    elif schema in {"v2", "plekton.graph/v2"}:
-        if graph.edge_attrs and not drop_edge_attrs:
-            names = ", ".join(sorted(graph.edge_attrs))
-            msg = (
-                f"plekton.graph/v2 does not carry arbitrary edge_attrs ({names}); pass "
-                "drop_edge_attrs=True to write without them (or use plekton.save_npz)"
-            )
-            raise ValueError(msg)
-    else:
-        msg = f"unsupported schema {schema!r}; expected 'v2' or 'v1'"
         raise ValueError(msg)
 
     x = None if graph.x is None else np.ascontiguousarray(graph.x, dtype=np.float32)
@@ -146,7 +128,6 @@ def to_json(
             out_path,
             graph.weights,
             graph.directed,
-            schema,
             seed,
         ),
     )

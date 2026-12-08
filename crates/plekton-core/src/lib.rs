@@ -59,9 +59,8 @@ pub use null_models::{
     DEFAULT_SWAP_MULTIPLIER,
 };
 pub use output::{
-    arrays_to_graph_output, arrays_to_graph_output_v2, collect_edge_weights, collect_node_features,
-    collect_node_labels, csbm_result_to_graph_output, csbm_result_to_graph_output_v2,
-    sbm_result_to_graph_output, sbm_result_to_graph_output_v2,
+    arrays_to_graph_output_v2, collect_edge_weights, collect_node_features, collect_node_labels,
+    csbm_result_to_graph_output_v2, sbm_result_to_graph_output_v2,
 };
 pub use sampling::DegreeCorrection;
 pub use sbm::{generate_sbm_core, generate_sbm_from_fit, BlockAssignment, BlockConnection, SbmFit};

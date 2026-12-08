@@ -1,6 +1,6 @@
 # JSON Schema Reference
 
-Machine-readable schemas live in [`schemas/graph.v2.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.v2.schema.json) (`plekton.graph/v2`, default), [`schemas/graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.schema.json) (`plekton.graph/v1`, legacy backward-compatible format), and [`schemas/hetero_graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
+Machine-readable schemas live in [`schemas/graph.v2.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.v2.schema.json) (`plekton.graph/v2`, the format plekton writes), [`schemas/graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.schema.json) (`plekton.graph/v1`, a legacy format plekton still reads but no longer writes), and [`schemas/hetero_graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
 
 ## Config input (`generate_from_config`)
 
@@ -55,9 +55,9 @@ Machine-readable schemas live in [`schemas/graph.v2.schema.json`](https://github
 
 ---
 
-## Graph output (`plekton.graph/v2`, default)
+## Graph output (`plekton.graph/v2`)
 
-`plekton.to_json(graph)` and `plekton.generate_from_config(config_json)` emit `plekton.graph/v2` by default. `Graph.from_json` reads both `plekton.graph/v2` and `plekton.graph/v1`; pass `schema="v1"` to `plekton.to_json` when an undirected, unweighted `v1` consumer is required.
+`plekton.to_json(graph)`, `plekton.generate_from_config(config_json)` and `plekton.nx.networkx_to_json(graph)` emit `plekton.graph/v2`. `Graph.from_json` reads both `plekton.graph/v2` and the legacy `plekton.graph/v1`.
 
 ```json
 {
@@ -102,12 +102,13 @@ Machine-readable schemas live in [`schemas/graph.v2.schema.json`](https://github
 
 ---
 
-## Legacy graph output (`plekton.graph/v1`)
+## Legacy graph input (`plekton.graph/v1`)
 
-Retained in [`schemas/graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.schema.json) for backward compatibility with undirected, unweighted readers:
+plekton 0.1.x wrote `plekton.graph/v1`. plekton no longer writes it, but `Graph.from_json` (and so `to_networkx` and `to_pyg`) still reads it, and [`schemas/graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.schema.json) describes it, frozen:
 
 - Requires `"schema": "plekton.graph/v1"`, `"community"` on every node, and forbids `"directed": true` and edge `"weight"`.
-- On an unlabelled graph serialized with `schema="v1"`, `community` is written as `0` as a schema placeholder while `homophily` remains `null` with `metrics_skipped`.
+- An unlabelled graph was written with every node in community `0`, a placeholder the required field forced, and a `null` homophily; such a file reads back with labels of `0`.
+- `clustering_coeff`, a deprecated alias of `transitivity_global`, is ignored on read.
 
 ---
 

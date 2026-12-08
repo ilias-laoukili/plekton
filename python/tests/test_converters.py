@@ -206,9 +206,6 @@ class TestToJson:
         np.testing.assert_array_equal(back.labels, graph.labels)
         assert back.x is None
         assert back.metadata["schema"] == "plekton.graph/v2"
-        assert json.loads(plekton.to_json(graph, schema="v1"))["metadata"]["schema"] == (
-            "plekton.graph/v1"
-        )
 
     def test_csbm_and_ba_serialize_uniformly(self) -> None:
         """Both cSBM (with features) and BA (without features) serialize cleanly."""
@@ -227,10 +224,8 @@ class TestToJson:
         assert ba_doc["metadata"]["n_edges"] == ba.n_edges
 
     def test_nothing_is_dropped_silently(self) -> None:
-        """v1 refuses directed graphs; v2 preserves arcs while both refuse unacknowledged attrs."""
+        """Directed arcs are kept, and edge attributes are refused unless dropped on purpose."""
         arcs = plekton.Graph([[0, 1], [1, 0]], n_nodes=2, directed=True)
-        with pytest.raises(ValueError, match="undirected"):
-            plekton.to_json(arcs, schema="v1")
         arcs_v2 = json.loads(plekton.to_json(arcs))
         assert arcs_v2["metadata"]["directed"] is True
         assert arcs_v2["edges"] == [{"source": 0, "target": 1}, {"source": 1, "target": 0}]
@@ -545,12 +540,16 @@ class TestNetworkxRoundTrip:
         graph.add_node(3)  # isolated
         nx.set_node_attributes(graph, {0: 1, 1: 1, 2: 0, 3: 0}, "community")
         nx.set_node_attributes(graph, {node: [float(node), 0.5] for node in graph}, "features")
-        # What networkx_to_json wrote for this graph before original_id existed (0c619a5).
+        # What networkx_to_json wrote for this graph before original_id existed (0c619a5),
+        # with the metadata of the v2 format it writes now.
         before = {
             "metadata": {
-                "schema": "plekton.graph/v1",
+                "schema": "plekton.graph/v2",
+                "plekton_version": plekton.__version__,
                 "n_nodes": 4,
                 "n_edges": 2,
+                "directed": False,
+                "weighted": False,
                 "homophily": 0.5,
                 "avg_degree_actual": 1.0,
                 "n_components": 2,
@@ -615,9 +614,11 @@ class TestNetworkxToJsonMetadata:
 
     def test_unlabelled_homophily_is_null_with_a_reason(self) -> None:
         """Unlabelled homophily is null, with a reason."""
-        # No node carries a community attribute: each is written in community 0 only
-        # because the field is required, so there is no label for an edge to share.
-        metadata = _metadata_of(nx.path_graph(3))
+        # No node carries a community attribute, so none is written with one, and
+        # there is no label for an edge to share.
+        document = json.loads(networkx_to_json(nx.path_graph(3)))
+        assert all("community" not in node for node in document["nodes"])
+        metadata = document["metadata"]
         assert metadata["homophily"] is None
         assert metadata["metrics_skipped"] == [
             {
@@ -638,6 +639,9 @@ class TestNetworkxToJsonMetadata:
         """Nodes without a community would be measured in a stand-in community 0: refused."""
         graph = nx.path_graph(3)
         nx.set_node_attributes(graph, {0: 1}, "community")
+        # Labels go on every node or none, so the other two are written in community 0.
+        nodes = json.loads(networkx_to_json(graph))["nodes"]
+        assert [node["community"] for node in nodes] == [1, 0, 0]
         metadata = _metadata_of(graph)
         assert metadata["homophily"] is None
         assert metadata["metrics_skipped"] == [
@@ -677,8 +681,7 @@ class TestNetworkxToJsonMetadata:
         # Graph.from_json (and so to_pyg) parses the metadata; a null must not break it.
         graph = plekton.Graph.from_json(networkx_to_json(nx.path_graph(3)))
         assert graph.edge_index.shape == (_EDGE_INDEX_ROWS, 4)
-        assert graph.labels is not None
-        assert graph.labels.shape == (3,)
+        assert graph.labels is None
         assert graph.x is None
         assert graph.metadata["homophily"] is None
 

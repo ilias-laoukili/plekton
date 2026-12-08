@@ -3,7 +3,7 @@
 """NetworkX converters for ``plekton``.
 
 :func:`to_networkx` turns a :class:`plekton.Graph`, or any canonical
-``plekton.graph/v1`` JSON document, into a NetworkX graph (without requiring
+``plekton.graph/v1`` or ``v2`` JSON document, into a NetworkX graph (without requiring
 PyTorch), and :func:`networkx_to_json` is the inverse: nodes whose ids are not
 already ``0 .. n-1`` are numbered so, each keeping its NetworkX id in
 ``original_id``.
@@ -30,7 +30,7 @@ import networkx as nx
 import numpy as np
 
 from plekton._generators import HOMOPHILY_WITHOUT_EDGES
-from plekton._graph import Graph, require_undirected_plain, thaw_metadata
+from plekton._graph import _PKG_VERSION, Graph, require_undirected_plain, thaw_metadata
 from plekton._graph_io import GraphInput, coerce_graph_dict
 
 # The reason the Rust JSON writer records for a graph without nodes, word for word.
@@ -199,9 +199,10 @@ def _edge_homophily(
 
     Same rule as :func:`plekton.metrics.homophily` — defined as soon as there are
     edges and labels, a single community included — with the labels read from the
-    ``community`` attribute. A node without one has no label: the converter writes
-    it in community ``0`` only because the field is required, so measuring that
-    stand-in would invent a value. ``n_unlabelled`` counts such nodes.
+    ``community`` attribute. A node without one has no label: when another node
+    has one, the converter writes it in community ``0`` only because labels go on
+    every node or on none, so measuring that stand-in would invent a value.
+    ``n_unlabelled`` counts such nodes.
     """
     n_nodes = len(communities)
     if n_unlabelled > 0:
@@ -243,7 +244,7 @@ def _id_order(original_id: int | str) -> tuple[bool, int | str]:
 def _parse_community(attrs: dict[str, Any]) -> tuple[int, bool]:
     """Return ``(community, is_labelled)`` for one NetworkX node attribute dict."""
     if "community" not in attrs:
-        # The field is required, so the node is written in community 0, unlabelled.
+        # Unlabelled: written in community 0 only if another node carries a label.
         return 0, False
     raw = attrs["community"]
     if isinstance(raw, bool):
@@ -279,7 +280,7 @@ def _check_no_self_loops(graph: nx.Graph) -> None:
         if u == v:
             msg = (
                 f"networkx_to_json: self-loop on node {u!r} is not supported in "
-                "plekton.graph/v1; pass drop_self_loops=True to discard self-loops"
+                "plekton.graph/v2; pass drop_self_loops=True to discard self-loops"
             )
             raise ValueError(msg)
 
@@ -302,7 +303,7 @@ def _order_nodes(graph: nx.Graph) -> tuple[list[tuple[int | str, Any]], bool]:
 
 
 def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
-    """Serialise a NetworkX graph into canonical ``plekton.graph/v1`` JSON.
+    """Serialise a NetworkX graph into canonical ``plekton.graph/v2`` JSON.
 
     A graph whose ids are already exactly ``0 .. n-1`` keeps them, and no node
     carries ``original_id`` — unless every node already carries a unique
@@ -317,15 +318,19 @@ def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     string raises :class:`TypeError`.
 
     Self-loops ``(u, u)`` are refused with :class:`ValueError` because
-    ``plekton.graph/v1`` represents simple graphs; pass
-    ``drop_self_loops=True`` to discard them explicitly.
+    ``plekton.graph/v2`` represents simple graphs; pass
+    ``drop_self_loops=True`` to discard them explicitly. The document is
+    undirected and unweighted (``directed`` and ``weighted`` are ``false``): an
+    arc of a directed graph becomes an edge, and edge attributes are not written.
 
     ``n_components`` counts connected components (weakly connected ones for a
     directed graph). ``homophily`` is the fraction of edges whose endpoints share a
     ``community``, a single community included (``1.0``). It is ``None`` (JSON
     ``null``), with a ``metrics_skipped`` entry giving the reason, when the graph
-    has no edges or when a node carries no ``community`` attribute: such a node is
-    written in community ``0`` because the field is required, but it has no label.
+    has no edges or when a node carries no ``community`` attribute. When no node
+    carries one, no node is written with a ``community``; when only some do, the
+    others are written in community ``0``, because labels go on every node or on
+    none, but they have no label.
     ``avg_degree_actual`` is omitted, with its reason, for a graph without nodes.
     """
     if not drop_self_loops:
@@ -335,20 +340,17 @@ def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     position = {node: index for index, (_, node) in enumerate(ordered)}
     n_nodes = len(ordered)
 
+    labels = [_parse_community(graph.nodes[node]) for _, node in ordered]
+    n_unlabelled = sum(not labelled for _, labelled in labels)
+    communities = {index: community for index, (community, _) in enumerate(labels)}
     nodes = []
-    communities: dict[int, int] = {}
-    n_unlabelled = 0
     for index, (original_id, node) in enumerate(ordered):
-        attrs = graph.nodes[node]
-        community, labelled = _parse_community(attrs)
-        if not labelled:
-            n_unlabelled += 1
-        communities[index] = community
         record: dict[str, object] = {"id": index}
         if renumbered:
             record["original_id"] = original_id
-        record["community"] = community
-        features = attrs.get("features")
+        if n_unlabelled < n_nodes:
+            record["community"] = communities[index]
+        features = graph.nodes[node].get("features")
         if features is not None:
             record["features"] = [float(v) for v in features]
         nodes.append(record)
@@ -370,9 +372,12 @@ def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     )
 
     metadata: dict[str, Any] = {
-        "schema": "plekton.graph/v1",
+        "schema": "plekton.graph/v2",
+        "plekton_version": _PKG_VERSION,
         "n_nodes": n_nodes,
         "n_edges": n_edges,
+        "directed": False,
+        "weighted": False,
         "homophily": homophily,
     }
     skipped: list[dict[str, str]] = []

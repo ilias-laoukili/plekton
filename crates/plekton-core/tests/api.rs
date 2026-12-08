@@ -143,7 +143,7 @@ fn an_edgeless_graph_has_no_homophily() -> Result<(), Box<dyn std::error::Error>
     assert_eq!(result.canonical_edges, [] as [(i64, i64); 0]);
     assert_eq!(result.effective_h, None);
 
-    let graph = sbm_result_to_graph_output(&result);
+    let graph = sbm_result_to_graph_output_v2(&result, None);
     assert_eq!(graph.metadata.homophily, None);
     let reasons: Vec<(&str, &str)> = graph
         .metadata
@@ -170,7 +170,7 @@ fn a_single_community_has_homophily_one_everywhere() -> Result<(), Box<dyn std::
         Some(1.0_f64.to_bits())
     );
 
-    let graph = sbm_result_to_graph_output(&result);
+    let graph = sbm_result_to_graph_output_v2(&result, None);
     assert_eq!(
         graph.metadata.homophily.map(f64::to_bits),
         Some(1.0_f64.to_bits())
@@ -340,7 +340,7 @@ fn laplacian_features_shape_and_finite() -> Result<(), Box<dyn std::error::Error
 #[test]
 fn sbm_json_round_trip_preserves_structure() -> Result<(), Box<dyn std::error::Error>> {
     let result = generate_sbm_core(20, 3, 0.5, 0.1, None, Some(77))?;
-    let graph_out = sbm_result_to_graph_output(&result);
+    let graph_out = sbm_result_to_graph_output_v2(&result, None);
     let json = serde_json::to_string(&graph_out)?;
     let parsed: GraphOutput = serde_json::from_str(&json)?;
     assert_eq!(parsed.nodes.len(), result.n_nodes);
@@ -376,7 +376,7 @@ fn csbm_json_round_trip_preserves_features() -> Result<(), Box<dyn std::error::E
         seed: Some(5),
         ..CsbmConfig::default()
     })?;
-    let graph_out = csbm_result_to_graph_output(&result);
+    let graph_out = csbm_result_to_graph_output_v2(&result, None);
     let json = serde_json::to_string(&graph_out)?;
     let parsed: GraphOutput = serde_json::from_str(&json)?;
     for (node_idx, node) in parsed.nodes.iter().enumerate() {
@@ -562,7 +562,7 @@ fn ba_m1_grows_a_spanning_tree() -> Result<(), Box<dyn std::error::Error>> {
             degree.iter().all(|&d| d >= 1),
             "seed {seed}: isolated node, degrees {degree:?}"
         );
-        let graph = plekton::sbm_result_to_graph_output(&result);
+        let graph = plekton::sbm_result_to_graph_output_v2(&result, None);
         assert_eq!(graph.metadata.n_components, Some(1), "seed {seed}");
     }
     Ok(())
@@ -942,16 +942,13 @@ fn mixing_rejects_nan_strength_and_unmatched_directed_matrix() {
 
 #[test]
 fn arrays_to_graph_output_refuses_non_canonical_edges_and_nan_features() {
-    assert!(plekton::arrays_to_graph_output(2, &[(0, 0)], Some(&[0, 1]), None).is_err());
-    assert!(plekton::arrays_to_graph_output(2, &[(1, 0)], Some(&[0, 1]), None).is_err());
-    assert!(plekton::arrays_to_graph_output(2, &[(0, 1), (0, 1)], Some(&[0, 1]), None).is_err());
-    assert!(plekton::arrays_to_graph_output(
-        2,
-        &[(0, 1)],
-        Some(&[0, 1]),
-        Some((&[f32::NAN, 1.0], 1))
-    )
-    .is_err());
+    let undirected = |edges: &[(i64, i64)], x: Option<(&[f32], usize)>| {
+        plekton::arrays_to_graph_output_v2(2, edges, Some(&[0, 1]), x, None, false, None)
+    };
+    assert!(undirected(&[(0, 0)], None).is_err());
+    assert!(undirected(&[(1, 0)], None).is_err());
+    assert!(undirected(&[(0, 1), (0, 1)], None).is_err());
+    assert!(undirected(&[(0, 1)], Some((&[f32::NAN, 1.0], 1))).is_err());
 }
 
 #[test]

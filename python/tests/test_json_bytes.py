@@ -7,14 +7,17 @@ that are undefined became ``None``, and re-frozen after ``degree_assortativity``
 switched from the one-pass ``m * sum_jk - sum_half^2`` formula to the two-pass
 mean-centered Newman formula (to avoid catastrophic cancellation on large
 near-regular graphs), which shifts ``metadata.assortativity`` by at most ~1e-16
-while leaving every other field and byte identical. A digest that moves means
-the JSON contract moved; re-freeze it only deliberately, saying why.
+while leaving every other field and byte identical. They were re-frozen on
+``plekton.graph/v2`` when plekton stopped writing ``v1``; ``plekton_version`` is
+masked before hashing, so a version bump alone moves no digest. A digest that
+moves means the JSON contract moved; re-freeze it only deliberately, saying why.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 import pytest
 
@@ -43,55 +46,55 @@ def _ba(seed: int) -> dict[str, object]:
 
 
 def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    masked = re.sub(r'"plekton_version": "[^"]*"', '"plekton_version": ""', text, count=1)
+    return hashlib.sha256(masked.encode("utf-8")).hexdigest()
 
 
 _FROM_CONFIG = {
     "sbm-seed3": (
         _sbm(3),
-        "59a8a33d2f6bd139030326139a16f05c12bbffa4a3d9c0a75daf5569173240b4",
+        "c4eff88fbd22b7259f7d7f9a0b4f0f33e2d7ffb6de28a4d2dd93908c4903d4ad",
     ),
     "sbm-seed11": (
         _sbm(11),
-        "4a203810b7a26ff67b9608ee1ca6e700ea027871473598eeda51f1c2f6f2a73f",
+        "24b3f3f70b01102c2b2d964e2a949fb407d36da764e4e716fe7f6ceb698d211c",
     ),
     "dcsbm-seed3": (
         _sbm(3, theta_exponent=2.5),
-        "4a88344b33c558e44762c1d500f9496ef65fd2311a78337cf39a41b0ab4a81ed",
+        "6688cc5177fd946a9a9db14d6c101e68393e3148e683a531ddb9cc35d133a2ec",
     ),
     "dcsbm-seed11": (
         _sbm(11, theta_exponent=2.5),
-        "ad178aab0f9877851784067fe1927c1cd30d4e3ae10ec6c6b5b507229bedfa9b",
+        "325298f9a0a4f6e4cf3a93ea5e52f76e460a4ae707c3e076874423110b729a91",
     ),
     "ba-seed3": (
         _ba(3),
-        "882717a360c65d32144c1dd86e6e4241c5a9cf07243af9915f6b266fa9f8f521",
+        "f4f004b34c9f1912c30711a1f6d182cf6c8f2b2be6eebf11f1268468274f0f66",
     ),
     "ba-seed11": (
         _ba(11),
-        "236527a66ced750b8cd40e101d5130e8fd115c254e9cc003de2e7da3d5387352",
+        "a04020f906ad42f524fa8469bd6d9a2799e72e1ecf699ba03a22f090eb218ecf",
     ),
 }
 
 _TO_JSON = {
-    3: "002871478d865358d0c8342fe534d75dcbebc43f81559c1addf6995cff1891f7",
-    11: "eb778cf3a2ac69e9efc350982a9d5e700f8bb6f505e37da0619486e34aeaff0e",
+    3: "3f56e2bfd53e0c7f00fe01d880b2d31d8fcbc243e879b2a812ac786654a73832",
+    11: "8db3a151a1d3b415a2ae842112239cbe0ec7002614f9e93b145b1a9bec60769f",
 }
 
 
 @pytest.mark.parametrize("name", sorted(_FROM_CONFIG))
-def test_generate_from_config_v1_writes_the_same_bytes(name: str) -> None:
-    """``generate_from_config`` with ``schema='v1'`` writes the exact frozen v1 bytes."""
+def test_generate_from_config_writes_the_same_bytes(name: str) -> None:
+    """``generate_from_config`` writes the exact frozen bytes."""
     config, digest = _FROM_CONFIG[name]
-    v1_cfg = {**config, "schema": "v1"}
-    assert _sha256(plekton.generate_from_config(json.dumps(v1_cfg))) == digest
+    assert _sha256(plekton.generate_from_config(json.dumps(config))) == digest
 
 
 @pytest.mark.parametrize("seed", sorted(_TO_JSON))
-def test_to_json_v1_writes_the_same_bytes(seed: int) -> None:
-    """``to_json(..., schema='v1')`` writes the exact frozen v1 bytes."""
+def test_to_json_writes_the_same_bytes(seed: int) -> None:
+    """``to_json`` writes the exact frozen bytes."""
     graph = plekton.generate_sbm(60, 3, p_in=0.2, p_out=0.02, seed=seed)
-    assert _sha256(plekton.to_json(graph, schema="v1")) == _TO_JSON[seed]
+    assert _sha256(plekton.to_json(graph)) == _TO_JSON[seed]
 
 
 def test_v2_json_is_deterministic_and_stamps_producer_version() -> None:

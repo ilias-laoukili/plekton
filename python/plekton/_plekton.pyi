@@ -122,10 +122,9 @@ def graph_to_json(
     path: str | None = None,
     weights: NDArray[np.float64] | None = None,
     directed: bool = False,
-    schema: str = "v2",
     seed: int | None = None,
 ) -> str:
-    """Serialise a graph into canonical ``plekton.graph/v2`` (default) or ``v1`` JSON."""
+    """Serialise a graph into canonical ``plekton.graph/v2`` JSON."""
 
 def json_to_graph(
     json_str: str,
