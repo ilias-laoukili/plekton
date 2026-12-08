@@ -9,7 +9,8 @@ browser renders with its own math font: no JavaScript, no CDN.
 mkdocstrings reads (the source files stay as they are): ``:class:`~plekton.Graph```
 becomes `` `plekton.Graph` ``, and a paragraph ending in ``::`` ends in ``:``, since the
 indented block after it is already a Markdown code block. Double backticks need nothing:
-Markdown reads them as code spans.
+Markdown reads them as code spans. Unindented ``>>>`` lines outside an Examples section,
+which Markdown would read as nested quotes, are fenced as code.
 """
 
 from __future__ import annotations
@@ -24,6 +25,31 @@ from latex2mathml.converter import convert
 _MATH = re.compile(r"\$([^$\n]+)\$")
 _ROLE = re.compile(r":[a-z]+:`~?([^`]+)`")
 _LITERAL_MARKER = re.compile(r"::$", re.MULTILINE)
+_DOCTEST = re.compile(r">>>(?: |$)")
+_SECTION_RULE = re.compile(r"-{3,}")
+
+
+def _fence_doctests(text: str) -> str:
+    """Fence each unindented doctest run, up to its blank line, outside an Examples section.
+
+    Griffe already renders the doctests of a numpydoc Examples section as code.
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    section, fenced = "", False
+    for i, line in enumerate(lines):
+        if fenced and not line.strip():
+            out.append("```")
+            fenced = False
+        if line.strip() and i + 1 < len(lines) and _SECTION_RULE.fullmatch(lines[i + 1].strip()):
+            section = line.strip().lower()
+        if not fenced and section not in {"example", "examples"} and _DOCTEST.match(line):
+            out.append("```pycon")
+            fenced = True
+        out.append(line)
+    if fenced:
+        out.append("```")
+    return "\n".join(out)
 
 
 def on_page_markdown(markdown: str, **_kwargs: object) -> str:
@@ -44,4 +70,10 @@ class RestToMarkdown(griffe.Extension):
         """Rewrite the docstring of ``obj`` before mkdocstrings parses it."""
         if obj.docstring is not None:
             text = _ROLE.sub(r"`\1`", obj.docstring.value)
-            obj.docstring.value = _LITERAL_MARKER.sub(":", text)
+            obj.docstring.value = _fence_doctests(_LITERAL_MARKER.sub(":", text))
+
+
+if __name__ == "__main__":  # self-check: python docs/hooks.py
+    sample = "Quick start\n-----------\n>>> f()\n1\n\nExamples\n--------\n>>> g()\n"
+    fenced = "Quick start\n-----------\n```pycon\n>>> f()\n1\n```\n\nExamples\n--------\n>>> g()\n"
+    assert _fence_doctests(sample) == fenced, _fence_doctests(sample)  # noqa: S101
