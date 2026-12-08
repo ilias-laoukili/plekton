@@ -21,7 +21,7 @@ SITE = ROOT / "site"
 CHROME = ROOT / "docs" / "overrides"
 # rustdoc pages load the site's stylesheets, then rustdoc's adapter; plekton's icon replaces Rust's.
 RUSTDOC_HEAD = (
-    '<link rel="icon" href="/plekton/assets/logo.svg">'
+    '<link rel="icon" href="/plekton/assets/favicon.svg">'
     '<link rel="stylesheet" href="/plekton/stylesheets/branding.css">'
     '<link rel="stylesheet" href="/plekton/stylesheets/rustdoc.css">'
 )
