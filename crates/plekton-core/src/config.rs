@@ -128,27 +128,6 @@ pub struct ConfigParameters {
     pub theta: Option<Vec<f64>>,
 }
 
-/// Pure-Rust config-driven entry point.
-///
-/// Accepts a JSON configuration (schema documented below) and returns the
-/// graph JSON string on success, or a [`SynthGraphError`] on failure.
-///
-/// No `PyO3` types are involved — this function is safe to call from any Rust
-/// binary without a Python runtime.
-///
-/// # JSON input format
-/// ```json
-/// {
-///   "model_type": "sbm" | "csbm" | "ba",
-///   "seed": 42,
-///   "parameters": {
-///     "n_nodes": 500, "n_communities": 5,
-///     "homophily": 0.8, "avg_degree": 10.0,
-///     "features_dim": 16, "mu": 1.0,
-///     "theta_exponent": null, "feat_noise_ratio": 0.0
-///   }
-/// }
-/// ```
 /// Warns about the shape of a supplied fit — a mixing matrix, block sizes, a
 /// per-node θ — without deciding anything.
 ///
@@ -450,6 +429,20 @@ fn parse_emit_v1(schema: Option<&str>) -> Result<bool, SynthGraphError> {
 ///
 /// The output JSON conforms to [`crate::GraphOutput`]; the input JSON must match
 /// [`GenerationConfig`].
+///
+/// # JSON input format
+/// ```json
+/// {
+///   "model_type": "sbm" | "csbm" | "ba",
+///   "seed": 42,
+///   "parameters": {
+///     "n_nodes": 500, "n_communities": 5,
+///     "homophily": 0.8, "avg_degree": 10.0,
+///     "features_dim": 16, "mu": 1.0,
+///     "theta_exponent": null, "feat_noise_ratio": 0.0
+///   }
+/// }
+/// ```
 ///
 /// # Errors
 /// Propagates [`SynthGraphError::InvalidParameter`] for malformed JSON or an
