@@ -609,7 +609,7 @@ def test_v2_json_preserves_unlabelled_weighted_directed_and_seed() -> None:
 
 
 def test_npz_roundtrip_is_deterministic_and_signed(tmp_path: Path) -> None:
-    """save_npz / Graph.from_npz are byte-identical and carry plekton_schema + plekton_version."""
+    """Graph.save_npz / Graph.from_npz are byte-identical and carry the schema and version."""
     g = Graph(
         EDGES,
         n_nodes=4,
@@ -621,11 +621,9 @@ def test_npz_roundtrip_is_deterministic_and_signed(tmp_path: Path) -> None:
     )
     p1 = tmp_path / "g1.npz"
     p2 = tmp_path / "g2.npz"
-    p3 = tmp_path / "g3.npz"
-    plekton.save_npz(g, p1)
-    plekton.save_npz(g, p2)
-    g.save_npz(p3)
-    assert p1.read_bytes() == p2.read_bytes() == p3.read_bytes()
+    g.save_npz(p1)
+    g.save_npz(p2)
+    assert p1.read_bytes() == p2.read_bytes()
 
     with np.load(p1, allow_pickle=False) as zf:
         assert str(zf["plekton_schema"].item()) == "plekton.graph/v2"

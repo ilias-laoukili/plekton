@@ -118,7 +118,7 @@ For large graphs, temporal views, and arbitrary `edge_attrs`, `plekton` provides
 
 | Container | Schema identifier | Writer / Reader |
 |---|---|---|
-| `plekton.Graph` | `plekton.graph/v2` | `g.save_npz(path)` (or `plekton.save_npz(g, path)`) / `Graph.from_npz(path)` |
+| `plekton.Graph` | `plekton.graph/v2` | `g.save_npz(path)` / `Graph.from_npz(path)` |
 | `plekton.temporal.SignalGraph` | `plekton.signal-graph/v1` | `sg.save_npz(path)` / `SignalGraph.from_npz(path)` |
 | `plekton.temporal.EventGraph` | `plekton.event-graph/v1` | `eg.save_npz(path)` / `EventGraph.from_npz(path)` |
 | `plekton.temporal.SnapshotGraph` | `plekton.snapshot-graph/v1` | `sn.save_npz(path)` / `SnapshotGraph.from_npz(path)` |

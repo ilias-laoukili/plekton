@@ -106,7 +106,7 @@ def to_json(
         names = ", ".join(sorted(graph.edge_attrs))
         msg = (
             f"plekton.graph/v2 does not carry arbitrary edge_attrs ({names}); pass "
-            "drop_edge_attrs=True to write without them (or use plekton.save_npz)"
+            "drop_edge_attrs=True to write without them (or use Graph.save_npz)"
         )
         raise ValueError(msg)
 
@@ -133,22 +133,6 @@ def to_json(
     )
 
 
-def save_npz(
-    graph: Graph,
-    path: str | Path,
-    *,
-    compressed: bool = True,
-) -> Path:
-    """Save a :class:`Graph` to a deterministic ``.npz`` archive (``plekton.graph/v2``).
-
-    Equivalent to :meth:`Graph.save_npz`.
-    """
-    if not isinstance(graph, Graph):
-        msg = f"save_npz expects a plekton.Graph, got {type(graph).__name__}"
-        raise TypeError(msg)
-    return graph.save_npz(path, compressed=compressed)
-
-
 try:
     __version__: str = version("plekton")
 except PackageNotFoundError:  # pragma: no cover - editable source tree without dist-info
@@ -173,7 +157,6 @@ __all__ = [
     "metrics",
     "mixing_graph",
     "null",
-    "save_npz",
     "sparsify",
     "splits",
     "temporal",
