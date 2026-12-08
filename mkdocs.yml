@@ -64,7 +64,10 @@ nav:
       - Core: api/core.md
       - Estimation: api/fit.md
       - Metrics: api/metrics.md
+      - Null models: api/null.md
       - Sparsification: api/sparsify.md
+      - Temporal graphs: api/temporal.md
+      - Diffusion: api/diffusion.md
       - Workflows: api/workflows.md
       - Converters: api/converters.md
   # The Rust crates' rustdoc, built next to these pages by docs/build.py.
