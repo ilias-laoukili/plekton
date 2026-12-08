@@ -15,7 +15,10 @@
 //!   `set_stream(r as u64)`) guarantees bit-identical results regardless of
 //!   thread count.
 
-use std::collections::HashSet;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
+};
 
 use plekton_metrics::{
     assortativity::degree_assortativity,
@@ -209,36 +212,30 @@ fn validate_simple_undirected(
 ///
 /// Caller must have already verified `is_graphical(degrees)`.
 fn havel_hakimi(degrees: &[usize]) -> Result<Vec<(usize, usize)>, SynthGraphError> {
-    let mut stubs: Vec<(usize, usize)> = degrees
+    // Highest residual degree first, lowest id on ties: a heap keeps this in O(E log N).
+    let mut heap: BinaryHeap<(usize, Reverse<usize>)> = degrees
         .iter()
         .enumerate()
-        .filter_map(|(node, &d)| (d > 0).then_some((d, node)))
+        .filter_map(|(node, &d)| (d > 0).then_some((d, Reverse(node))))
         .collect();
-    let total_stubs: usize = stubs.iter().map(|&(d, _)| d).sum();
-    let mut edges = Vec::with_capacity(total_stubs / 2);
+    let mut edges = Vec::with_capacity(degrees.iter().sum::<usize>() / 2);
+    let mut targets = Vec::new();
 
-    while !stubs.is_empty() {
-        // Descending residual degree, deterministic ascending node-id tie-break.
-        stubs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let (deg_u, u) = stubs.remove(0);
-        if deg_u == 0 {
-            break;
-        }
-        if deg_u > stubs.len() {
+    while let Some((deg_u, Reverse(u))) = heap.pop() {
+        if deg_u > heap.len() {
             return Err(SynthGraphError::InvalidParameter(
                 "degree sequence is not graphical".to_owned(),
             ));
         }
-        for target in stubs.iter_mut().take(deg_u) {
-            if target.0 == 0 {
-                return Err(SynthGraphError::InvalidParameter(
-                    "degree sequence is not graphical".to_owned(),
-                ));
+        // Pop every target before pushing any back, so none is picked twice.
+        targets.clear();
+        targets.extend((0..deg_u).filter_map(|_| heap.pop()));
+        for &(d, Reverse(v)) in &targets {
+            edges.push(canon(u, v));
+            if d > 1 {
+                heap.push((d - 1, Reverse(v)));
             }
-            edges.push(canon(u, target.1));
-            target.0 -= 1;
         }
-        stubs.retain(|&(d, _)| d > 0);
     }
     edges.sort_unstable();
     Ok(edges)
@@ -553,6 +550,26 @@ mod tests {
 
         // Non-graphical refused.
         assert!(configuration_model_simple(&[3, 3, 1, 1], None, Some(1)).is_err());
+    }
+
+    #[test]
+    fn havel_hakimi_picks_highest_degree_then_lowest_id() {
+        // Ties everywhere: any other pick order changes these edges.
+        let edges = havel_hakimi(&[3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 0]).unwrap();
+        let expected = [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 2),
+            (1, 3),
+            (2, 7),
+            (3, 7),
+            (4, 5),
+            (4, 6),
+            (5, 6),
+            (8, 9),
+        ];
+        assert_eq!(edges, expected);
     }
 
     #[test]
