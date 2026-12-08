@@ -68,13 +68,6 @@
           "type": "integer",
           "minimum": 0
         },
-        "clustering_coeff": {
-          "description": "DEPRECATED alias of transitivity_global kept for backward compatibility.",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
         "density": {
           "type": [
             "number",

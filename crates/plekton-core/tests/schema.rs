@@ -259,6 +259,10 @@ fn graph_v2_variants_validate_and_roundtrip() -> TestResult {
     assert_eq!(sbm_val["metadata"]["seed"], serde_json::json!(7));
     assert_eq!(sbm_val["metadata"]["directed"], serde_json::json!(false));
     assert_eq!(sbm_val["metadata"]["weighted"], serde_json::json!(false));
+    assert!(
+        sbm_val["metadata"].get("clustering_coeff").is_none(),
+        "v2 leaves out the deprecated clustering_coeff alias"
+    );
     check(&validator, &sbm_val, "v2 generated SBM")?;
 
     // 2. Unlabelled, weighted, directed graph.

@@ -271,7 +271,8 @@ fn assemble_graph_output_v2(
             homophily,
             avg_degree_actual,
             n_components: Some(n_components),
-            clustering_coeff: transitivity_global,
+            // v1 only: v2 readers take transitivity_global.
+            clustering_coeff: None,
             transitivity_global,
             clustering_mean_local: None,
             metrics_skipped,
