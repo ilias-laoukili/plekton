@@ -13,6 +13,9 @@ size threshold return ``None`` rather than fabricating ``0.0``::
     graph = plekton.generate_sbm(500, 4, 0.1, 0.01, seed=0)
     plekton.metrics.homophily(graph)       # uses graph.labels
     plekton.metrics.degree_summary(graph)  # {"mean", "max", "p50", "p90", "p99", "gini"}
+
+The exception is ``evaluate_generation``: it takes two lists of graphs, reference
+and generated (by any generator), and compares them metric by metric.
 """
 
 from __future__ import annotations
@@ -28,6 +31,8 @@ from plekton._plekton import metrics as _ext
 from plekton.sparsify import approx_effective_resistance as _approx_er
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from collections.abc import Sequence
+
     import numpy.typing as npt
 
 __all__ = [
@@ -40,6 +45,7 @@ __all__ = [
     "degree_summary",
     "density",
     "dirichlet_energy",
+    "evaluate_generation",
     "homophily",
     "label_informativeness",
     "node_homophily",
@@ -334,3 +340,115 @@ def degree_ks(
     b = as_graph(graph_b, n_nodes_b, caller="metrics.degree_ks")
     val: float | None = _ext.degree_ks(a.n_nodes, a.edges, b.n_nodes, b.edges)
     return val
+
+
+_MIN_GRID_POINTS = 2
+
+
+def _ks_and_w1(a: list[float], b: list[float]) -> tuple[float | None, float | None]:
+    """Exact 1D two-sample KS statistic and Wasserstein-1 distance in pure NumPy."""
+    if not a or not b:
+        return None, None
+    xa = np.sort(np.asarray(a, dtype=np.float64))
+    xb = np.sort(np.asarray(b, dtype=np.float64))
+    grid = np.sort(np.concatenate([xa, xb]))
+    cdf_a = np.searchsorted(xa, grid, side="right") / float(xa.size)
+    cdf_b = np.searchsorted(xb, grid, side="right") / float(xb.size)
+    ks = float(np.max(np.abs(cdf_a - cdf_b)))
+    if grid.size < _MIN_GRID_POINTS:
+        return ks, 0.0
+    w1 = float(np.sum(np.abs(cdf_a[:-1] - cdf_b[:-1]) * np.diff(grid)))
+    return ks, w1
+
+
+def _graph_fingerprint(g: Graph) -> tuple[Any, ...]:
+    """Permutation-invariant structural fingerprint (size, degrees, 2-hop degrees, labels)."""
+    degs = (
+        np.bincount(g.edges.ravel(), minlength=g.n_nodes)
+        if g.n_edges > 0
+        else np.zeros(g.n_nodes, dtype=np.int64)
+    )
+    two_hop = np.zeros(g.n_nodes, dtype=np.int64)
+    if g.n_edges > 0:
+        u = g.edges[:, 0]
+        v = g.edges[:, 1]
+        np.add.at(two_hop, u, degs[v])
+        np.add.at(two_hop, v, degs[u])
+    node_sig = sorted(
+        (
+            int(degs[i]),
+            int(two_hop[i]),
+            None if g.labels is None else int(g.labels[i]),
+        )
+        for i in range(g.n_nodes)
+    )
+    return (g.n_nodes, g.n_edges, tuple(node_sig))
+
+
+def _collect_corpus_metrics(corpus: Sequence[Graph]) -> dict[str, list[float]]:
+    out: dict[str, list[float]] = {
+        "density": [],
+        "mean_degree": [],
+        "clustering": [],
+        "transitivity": [],
+        "assortativity": [],
+        "homophily": [],
+    }
+    for g in corpus:
+        if g.n_nodes > 0:
+            out["mean_degree"].append(2.0 * g.n_edges / g.n_nodes)
+        for name, val in (
+            ("density", density(g)),
+            ("clustering", clustering(g)),
+            ("transitivity", transitivity(g)),
+            ("assortativity", assortativity(g)),
+            ("homophily", homophily(g) if g.labels is not None else None),
+        ):
+            if val is not None:
+                out[name].append(val)
+    return out
+
+
+def evaluate_generation(
+    real_graphs: Sequence[Graph],
+    generated_graphs: Sequence[Graph],
+) -> dict[str, Any]:
+    """Evaluate generated graphs against reference graphs, metric by metric.
+
+    Works with any generator, in pure NumPy. Compares distributions of
+    ``density``, ``mean_degree``, ``clustering``, ``transitivity``,
+    ``assortativity``, and (when labelled) ``homophily`` via exact 1D two-sample
+    KS and Wasserstein-1 distances, plus ``uniqueness`` and ``novelty`` based on
+    a permutation-invariant degree + 2-hop + label multiset fingerprint.
+    """
+    real = list(real_graphs)
+    gen = list(generated_graphs)
+    if not real or not gen:
+        msg = "evaluate_generation requires non-empty real_graphs and generated_graphs"
+        raise ValueError(msg)
+
+    real_m = _collect_corpus_metrics(real)
+    gen_m = _collect_corpus_metrics(gen)
+
+    summary: dict[str, Any] = {}
+    for key in real_m:
+        ks, w1 = _ks_and_w1(real_m[key], gen_m[key])
+        summary[key] = {
+            "real_mean": float(np.mean(real_m[key])) if real_m[key] else None,
+            "generated_mean": float(np.mean(gen_m[key])) if gen_m[key] else None,
+            "ks": ks,
+            "wasserstein1": w1,
+        }
+
+    real_fps = {_graph_fingerprint(g) for g in real}
+    gen_fps = [_graph_fingerprint(g) for g in gen]
+    uniqueness = len(set(gen_fps)) / float(len(gen_fps))
+    novelty = sum(fp not in real_fps for fp in gen_fps) / float(len(gen_fps))
+
+    return {
+        "n_real": len(real),
+        "n_generated": len(gen),
+        "uniqueness": uniqueness,
+        "novelty": novelty,
+        "metrics": summary,
+    }

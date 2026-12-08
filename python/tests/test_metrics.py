@@ -205,3 +205,19 @@ def test_degree_ks_returns_none_on_empty_graph() -> None:
     other = plekton.Graph([[0, 1]], n_nodes=2)
     assert plekton.metrics.degree_ks(empty, other) is None
     assert plekton.metrics.degree_ks(other, empty) is None
+
+
+def test_evaluate_generation_compares_two_corpora() -> None:
+    """evaluate_generation compares two lists of graphs, metric by metric."""
+    real = [plekton.generate_sbm(16, 2, 0.5, 0.05, seed=s) for s in range(10)]
+    gen = [plekton.generate_sbm(16, 2, 0.5, 0.05, seed=100 + s) for s in range(10)]
+    report = plekton.metrics.evaluate_generation(real, gen)
+    assert report["n_real"] == 10
+    assert report["n_generated"] == 10
+    assert 0.0 <= report["uniqueness"] <= 1.0
+    assert 0.0 <= report["novelty"] <= 1.0
+    assert report["metrics"]["density"]["ks"] is not None
+    assert report["metrics"]["homophily"]["real_mean"] is not None
+
+    with pytest.raises(ValueError, match="non-empty"):
+        plekton.metrics.evaluate_generation([], gen)

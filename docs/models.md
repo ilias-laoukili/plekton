@@ -69,7 +69,7 @@ Covers three canonical relational views, each with deterministic signed `.npz` p
 
 ## 11. Small-Graph Discrete Diffusion (`plekton.diffusion`, optional extra)
 
-Behind the optional `plekton[diffusion]` (`torch>=2.0`) extra (leaving `import plekton` strictly `numpy`-only), `DiscreteGraphDiffusion` implements a DiGress-style marginal discrete denoising diffusion model (Vignac et al., 2023 [20]) with a cosine schedule, a lightweight Graph Transformer denoiser in pure PyTorch, variable-size padding up to `max_nodes`, and `weights_only=True` checkpoints (`plekton.diffusion/v1`). `evaluate_generation(real, generated)` runs in pure NumPy over `plekton.metrics` (KS, Wasserstein-1, uniqueness, novelty).
+Behind the optional `plekton[diffusion]` (`torch>=2.0`) extra (leaving `import plekton` strictly `numpy`-only), `DiscreteGraphDiffusion` implements a DiGress-style marginal discrete denoising diffusion model (Vignac et al., 2023 [20]) with a cosine schedule, a lightweight Graph Transformer denoiser in pure PyTorch, variable-size padding up to `max_nodes`, and `weights_only=True` checkpoints (`plekton.diffusion/v1`). `plekton.metrics.evaluate_generation(real, generated)` scores its samples as it would any generator's (KS, Wasserstein-1, uniqueness, novelty).
 
 ## Companion Analysis Primitives
 

@@ -15,12 +15,12 @@ Requires::
 Quick start
 -----------
 >>> import plekton
->>> from plekton.diffusion import DiscreteGraphDiffusion, evaluate_generation
+>>> from plekton.diffusion import DiscreteGraphDiffusion
 >>> train = [plekton.generate_sbm(20, 2, 0.5, 0.05, seed=s) for s in range(64)]
 >>> model = DiscreteGraphDiffusion(n_steps=30, hidden_dim=48, n_layers=2, seed=0)
 >>> _ = model.fit(train, epochs=40, batch_size=16)
 >>> generated = model.sample(16, seed=1)
->>> report = evaluate_generation(train, generated)
+>>> report = plekton.metrics.evaluate_generation(train, generated)
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from plekton import metrics
 from plekton._graph import Graph, trusted_graph
 from plekton._seed import resolve_seed
 
@@ -49,7 +48,6 @@ else:
 __all__ = [
     "DIFFUSION_SCHEMA",
     "DiscreteGraphDiffusion",
-    "evaluate_generation",
 ]
 
 DIFFUSION_SCHEMA = "plekton.diffusion/v1"
@@ -61,7 +59,6 @@ except PackageNotFoundError:  # pragma: no cover - editable source tree
 
 _EPS = 1e-12
 _PROB_CLAMP = 1e-4
-_MIN_GRID_POINTS = 2
 
 
 def _require_torch() -> _torch:
@@ -905,112 +902,3 @@ class DiscreteGraphDiffusion:
         model.eval()
         obj._model = model
         return obj
-
-
-def _ks_and_w1(a: list[float], b: list[float]) -> tuple[float | None, float | None]:
-    """Exact 1D two-sample KS statistic and Wasserstein-1 distance in pure NumPy."""
-    if not a or not b:
-        return None, None
-    xa = np.sort(np.asarray(a, dtype=np.float64))
-    xb = np.sort(np.asarray(b, dtype=np.float64))
-    grid = np.sort(np.concatenate([xa, xb]))
-    cdf_a = np.searchsorted(xa, grid, side="right") / float(xa.size)
-    cdf_b = np.searchsorted(xb, grid, side="right") / float(xb.size)
-    ks = float(np.max(np.abs(cdf_a - cdf_b)))
-    if grid.size < _MIN_GRID_POINTS:
-        return ks, 0.0
-    w1 = float(np.sum(np.abs(cdf_a[:-1] - cdf_b[:-1]) * np.diff(grid)))
-    return ks, w1
-
-
-def _graph_fingerprint(g: Graph) -> tuple[Any, ...]:
-    """Permutation-invariant structural fingerprint (size, degrees, 2-hop degrees, labels)."""
-    degs = (
-        np.bincount(g.edges.ravel(), minlength=g.n_nodes)
-        if g.n_edges > 0
-        else np.zeros(g.n_nodes, dtype=np.int64)
-    )
-    two_hop = np.zeros(g.n_nodes, dtype=np.int64)
-    if g.n_edges > 0:
-        u = g.edges[:, 0]
-        v = g.edges[:, 1]
-        np.add.at(two_hop, u, degs[v])
-        np.add.at(two_hop, v, degs[u])
-    node_sig = sorted(
-        (
-            int(degs[i]),
-            int(two_hop[i]),
-            None if g.labels is None else int(g.labels[i]),
-        )
-        for i in range(g.n_nodes)
-    )
-    return (g.n_nodes, g.n_edges, tuple(node_sig))
-
-
-def _collect_corpus_metrics(corpus: Sequence[Graph]) -> dict[str, list[float]]:
-    out: dict[str, list[float]] = {
-        "density": [],
-        "mean_degree": [],
-        "clustering": [],
-        "transitivity": [],
-        "assortativity": [],
-        "homophily": [],
-    }
-    for g in corpus:
-        if g.n_nodes > 0:
-            out["mean_degree"].append(2.0 * g.n_edges / g.n_nodes)
-        for name, val in (
-            ("density", metrics.density(g)),
-            ("clustering", metrics.clustering(g)),
-            ("transitivity", metrics.transitivity(g)),
-            ("assortativity", metrics.assortativity(g)),
-            ("homophily", metrics.homophily(g) if g.labels is not None else None),
-        ):
-            if val is not None:
-                out[name].append(val)
-    return out
-
-
-def evaluate_generation(
-    real_graphs: Sequence[Graph],
-    generated_graphs: Sequence[Graph],
-) -> dict[str, Any]:
-    """Evaluate generated graphs against reference graphs using ``plekton.metrics``.
-
-    Works in pure NumPy (does not require PyTorch). Compares distributions of
-    ``density``, ``mean_degree``, ``clustering``, ``transitivity``,
-    ``assortativity``, and (when labelled) ``homophily`` via exact 1D two-sample
-    KS and Wasserstein-1 distances, plus ``uniqueness`` and ``novelty`` based on
-    a permutation-invariant degree + 2-hop + label multiset fingerprint.
-    """
-    real = list(real_graphs)
-    gen = list(generated_graphs)
-    if not real or not gen:
-        msg = "evaluate_generation requires non-empty real_graphs and generated_graphs"
-        raise ValueError(msg)
-
-    real_m = _collect_corpus_metrics(real)
-    gen_m = _collect_corpus_metrics(gen)
-
-    summary: dict[str, Any] = {}
-    for key in real_m:
-        ks, w1 = _ks_and_w1(real_m[key], gen_m[key])
-        summary[key] = {
-            "real_mean": float(np.mean(real_m[key])) if real_m[key] else None,
-            "generated_mean": float(np.mean(gen_m[key])) if gen_m[key] else None,
-            "ks": ks,
-            "wasserstein1": w1,
-        }
-
-    real_fps = {_graph_fingerprint(g) for g in real}
-    gen_fps = [_graph_fingerprint(g) for g in gen]
-    uniqueness = len(set(gen_fps)) / float(len(gen_fps))
-    novelty = sum(fp not in real_fps for fp in gen_fps) / float(len(gen_fps))
-
-    return {
-        "n_real": len(real),
-        "n_generated": len(gen),
-        "uniqueness": uniqueness,
-        "novelty": novelty,
-        "metrics": summary,
-    }

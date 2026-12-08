@@ -10,28 +10,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import plekton
 import pytest
-from plekton.diffusion import DIFFUSION_SCHEMA, DiscreteGraphDiffusion, evaluate_generation
+from plekton.diffusion import DIFFUSION_SCHEMA, DiscreteGraphDiffusion
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
-
-
-def test_evaluate_generation_works_without_torch() -> None:
-    """evaluate_generation runs in pure NumPy using plekton.metrics."""
-    real = [plekton.generate_sbm(16, 2, 0.5, 0.05, seed=s) for s in range(10)]
-    gen = [plekton.generate_sbm(16, 2, 0.5, 0.05, seed=100 + s) for s in range(10)]
-    report = evaluate_generation(real, gen)
-    assert report["n_real"] == 10
-    assert report["n_generated"] == 10
-    assert 0.0 <= report["uniqueness"] <= 1.0
-    assert 0.0 <= report["novelty"] <= 1.0
-    assert report["metrics"]["density"]["ks"] is not None
-    assert report["metrics"]["homophily"]["real_mean"] is not None
-
-    with pytest.raises(ValueError, match="non-empty"):
-        evaluate_generation([], gen)
 
 
 def test_hyperparameter_validation_and_unfitted_guards() -> None:
