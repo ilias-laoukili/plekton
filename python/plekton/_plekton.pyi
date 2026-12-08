@@ -470,3 +470,12 @@ class temporal:  # noqa: N801 - mirrors PyO3 submodule name
         seed: int,
     ) -> tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
         """Generate dynamic SBM snapshots ``(times, edges, offsets, labels_per_step)``."""
+
+    @staticmethod
+    def fit_hawkes_params(
+        n_nodes: int,
+        sources: NDArray[np.int64],
+        timestamps: NDArray[np.float64],
+        duration: float,
+    ) -> tuple[float, float | None]:
+        """Estimate exponential Hawkes ``(burstiness, hawkes_decay)`` via exact Ogata MLE."""

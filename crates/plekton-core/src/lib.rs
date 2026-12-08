@@ -66,8 +66,9 @@ pub use output::{
 pub use sampling::DegreeCorrection;
 pub use sbm::{generate_sbm_core, generate_sbm_from_fit, BlockAssignment, BlockConnection, SbmFit};
 pub use temporal::{
-    generate_coupled_signals_core, generate_temporal_events_core, generate_temporal_snapshots_core,
-    CoupledSignalsResult, TemporalEventsResult, TemporalSnapshotsResult, MAX_TEMPORAL_EVENTS,
+    fit_hawkes_params_core, generate_coupled_signals_core, generate_temporal_events_core,
+    generate_temporal_snapshots_core, CoupledSignalsResult, TemporalEventsResult,
+    TemporalSnapshotsResult, MAX_TEMPORAL_EVENTS,
 };
 pub use types::{
     CsbmCoreResult, EdgeJson, GraphOutput, Metadata, NodeJson, SbmCoreResult, GRAPH_SCHEMA_ID,

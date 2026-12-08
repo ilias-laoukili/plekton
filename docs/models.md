@@ -1,6 +1,6 @@
 # Generative Graph Models
 
-`plekton` (`crates/plekton-core`) implements five families of synthetic graph models in pure Rust, paired with structural estimation (`plekton-fit`), metrics (`plekton-metrics`), and sparsification (`plekton-sparsify`). From Python, every generator returns a `plekton.Graph`: the canonical edges as an `(E, 2)` int64 array (each undirected edge once, `u < v`), the labels, the features for the cSBM, and metadata holding the measured homophily and the seed.
+`plekton` (`crates/plekton-core`) implements static, realistic large-graph, null-model, and temporal graph generators in pure Rust, paired with structural estimation (`plekton-fit`), metrics (`plekton-metrics`), sparsification (`plekton-sparsify`), and an optional small-graph discrete diffusion extra (`plekton.diffusion`). From Python, every static generator returns a `plekton.Graph`: the canonical edges as an `(E, 2)` int64 array (each undirected edge once, `u < v`), plus optional `labels`, `x`, positive `weights`, `edge_attrs`, and `metadata` recording the seed.
 
 ## 1. Stochastic Block Model (SBM)
 
@@ -30,22 +30,67 @@ Generates graphs that satisfy simultaneous homophily, heterophily, or full categ
 - **Directed**: draws outgoing edges weighted by log-normal node popularity (`popularity_spread`) multiplied by IPF-fitted attribute factors.
 - **Tie strengths**: optional `(0, 1)` weights drawn on the logit scale with per-attribute homophily bonuses (`strength`).
 
+## 6. BTER — Block Two-Level Erdős–Rényi
+
+Reproduces an arbitrary empirical degree distribution **and** its per-degree mean local clustering profile simultaneously (Seshadhri, Kolda & Pinar, 2012 [17]):
+
+- **Estimation (`plekton.fit.fit_bter`)**: measures exact `degree_counts` and exact per-degree mean local clustering `clustering_by_degree` via degree-oriented Chiba–Nishizeki triangle counting in $O(E^{3/2})$.
+- **Generation (`generate_bter`, `generate_bter_from_fit`)**: Phase 1 partitions nodes of degree $d \ge 2$ into homogeneous affinity blocks of size $d_{\min} + 1$ with intra-block ER probability $\rho_k = c_k^{1/3}$ sampled via geometric skips; Phase 2 allocates residual degrees $w_u = \max(0, d_u - \mathbb{E}[d_u^{(1)}])$ (with degree-1 nodes keeping $w_u = 1$) into Chung–Lu inter-block draws. Runs in $O(E \log N)$ expected time.
+
+## 7. Hyperbolic Geometric Graphs ($S^1 / \mathbb{H}^2$)
+
+Implements the exact $S^1$ model isomorphic to random geometric graphs in the hyperbolic plane $\mathbb{H}^2$ (Krioukov et al., 2010 [18]) via `generate_hyperbolic(n_nodes, avg_degree, *, gamma=2.5, temperature=0.3, include_coords=False)`:
+
+- Each node draws an angle $\theta_u \sim \mathcal{U}[0, 2\pi)$ and hidden degree $\kappa_u \sim \text{Pareto}(1, \gamma - 1)$ normalized to mean `avg_degree`.
+- Every pair $(u, v)$ connects independently with exact probability $p_{uv} = \bigl(1 + (R\,\Delta\theta_{uv} / (\mu\,\kappa_u\,\kappa_v))^{1/T}\bigr)^{-1}$ where $R = N / (2\pi)$ and $\mu$ is calibrated by deterministic bisection to preserve `avg_degree` at finite $N$.
+- Sampling uses an exact `(angular sector × log2-kappa layer)` upper-bound grid with geometric skip rejection sampling (zero truncation approximation). When `include_coords=True`, `graph.x` stores `(radius, angle)` in float32.
+
+## 8. Overlapping Communities — AGM / BIGCLAM
+
+Implements the exact non-negative Affiliation Graph Model (Yang & Leskovec, 2013 [19]) via `generate_agm`, `generate_agm_from_communities` (consuming the exact output of `plekton.fit.overlapping_communities`), and `generate_overlapping_sbm`:
+
+- Each pair connects independently with exact probability $P((u, v) \in E) = 1 - (1 - \varepsilon)\exp(-F_u \cdot F_v)$, sampled sparsely per community via the exact union identity $1 - (1 - \varepsilon)\prod_c \exp(-F_{uc} F_{vc})$ (with geometric skip rejection sampling for large sparse communities) plus an $O(E_{\text{bg}} \log N)$ background pass.
+- Dominant community labels `argmax_c F[u, c]` are attached only when every node has at least one positive affiliation; otherwise `labels=None`.
+
+## 9. Degree-Preserving Null Models (`plekton.null`)
+
+- `is_graphical` verifies exact simple-graph graphicability via the Erdős–Gallai theorem in $O(N \log N)$.
+- `configuration_model_simple` builds a simple Havel–Hakimi realization and mixes via Maslov–Sneppen double-edge swaps (Maslov & Sneppen, 2002 [13]).
+- `rewire_degree_preserving` applies seeded simple-graph Maslov–Sneppen swaps.
+- `null_distribution` runs Monte Carlo significance tests across Rayon threads (with replica `r` reading stream `r` of `ChaCha8Rng::seed_from_u64(seed)`, so results are bit-identical regardless of `RAYON_NUM_THREADS`), supporting built-in Rust metrics or custom Python callables (stripping edge weights/attributes from both observed and null graphs with a `RuntimeWarning` for apples-to-apples unweighted comparisons).
+
+## 10. Temporal Graph Views (`plekton.temporal`)
+
+Covers three canonical relational views, each with deterministic signed `.npz` persistence, inter-view conversions, and closed-form / MLE `fit_*` → `generate_*_from_fit` bridges (`fit_coupled_signals`, `fit_temporal_events`, `fit_temporal_snapshots`) to synthesise matching temporal graphs from real dynamic inputs:
+
+1. **`SignalGraph` (`generate_coupled_signals`)**: static `Graph` paired with an `(N, T, n_dims)` autoregressive node signal tensor $X(t+1) = \text{persistence}\cdot X(t) + \text{coupling}\cdot (D^{-1} W) X(t) + \sigma \varepsilon(t)$, plus zero-copy `without_edges()` control view.
+2. **`EventGraph` (`generate_temporal_events`)**: continuous-time timestamped interactions with persistent unique `event_ids`, combining optional power-law node activity heterogeneity (`activity_exponent > 2`, Perra et al., 2012 [14]) with an exact univariate exponential-kernel Hawkes self-exciting process (Hawkes, 1971 [15]) simulated via Ogata's modified thinning (Ogata, 1981 [16]) in $O(1)$ per candidate step (`burstiness` = branching ratio $\eta = \alpha / \beta \in [0, 1)$, `hawkes_decay` = $\beta > 0$). Supports `slice_time`, `to_snapshot_graph`, and `to_static_graph`.
+3. **`SnapshotGraph` (`generate_temporal_snapshots`)**: zero-copy CSR sequence of discrete snapshots from a Markovian edge formation–dissolution dynamic SBM with exact stationary edge probabilities `(p_in, p_out)`, persistence `p_stay`, and optional community drift `label_switch_prob`. Supports `to_event_graph`.
+
+## 11. Small-Graph Discrete Diffusion (`plekton.diffusion`, optional extra)
+
+Behind the optional `plekton[diffusion]` (`torch>=2.0`) extra (leaving `import plekton` strictly `numpy`-only), `DiscreteGraphDiffusion` implements a DiGress-style marginal discrete denoising diffusion model (Vignac et al., 2023 [20]) with a cosine schedule, a lightweight Graph Transformer denoiser in pure PyTorch, variable-size padding up to `max_nodes`, and `weights_only=True` checkpoints (`plekton.diffusion/v1`). `evaluate_generation(real, generated)` runs in pure NumPy over `plekton.metrics` (KS, Wasserstein-1, uniqueness, novelty).
+
 ## Companion Analysis Primitives
 
-`plekton` pairs these generators with structural evaluation and reduction primitives: degree assortativity and honest structural metrics (`plekton-metrics`) [5], Spielman–Srivastava approximate effective resistance used as edge scores for selection, without the reweighting that gives their sparsifiers a spectral guarantee (`plekton-sparsify`) [6], the shortest-path-preserving metric backbone (`plekton-sparsify`) [7], and Speaker–Listener Label Propagation (SLPA) for overlapping community detection (`plekton-fit`) [8].
+`plekton` pairs these generators with structural evaluation and reduction primitives:
+
+- **GNN & structural metrics (`plekton-metrics`)**: degree assortativity [5], edge/node/degree-adjusted homophily and label informativeness (Platonov et al., 2023 [11]), overflow-safe unnormalized and degree-normalized Dirichlet energy, and approximate total effective resistance / Kirchhoff index (Black et al., 2023 [12]).
+- **Sparsification (`plekton-sparsify`)**: nullspace-projected Jacobi-PCG weighted approximate effective resistance with convergence diagnostics, true unbiased reweighted Spielman–Srivastava spectral sparsification (`spectral_sparsify`, independent and with-replacement modes) [6], the Serrano–Boguñá–Vespignani disparity filter (`disparity_filter_mask`, with none / Bonferroni / Benjamini–Hochberg corrections) [10], the shortest-path-preserving metric backbone [7], and score-based selection with `guard="none" | "isolates" | "forest"`.
+- **Community detection (`plekton-fit`)**: seeded label propagation, Speaker–Listener Label Propagation (SLPA) for overlapping communities [8], DC-SBM blockmodel fitting, and BTER fitting.
 
 ## Guarantees and Trade-offs
 
-- **Zero-copy memory layout** — generators hand canonical edges `(E, 2)`, labels, and features over from Rust without copying, holding 16 bytes per edge; the doubled PyG `edge_index` `(2, 2E)` (32 extra bytes per edge) is materialised only on demand. JSON export (`plekton.to_json`) is opt-in.
-- **Honest metrics** — mathematically undefined or threshold-skipped metrics return `None`, never a fabricated `0.0`, with a `metrics_skipped` entry recording the reason (for example, global transitivity is skipped above 20,000 nodes and local clustering above 10,000 nodes).
-- **Simple graphs** — SBM, DC-SBM, cSBM, and BA produce simple undirected graphs (no self-loops, no parallel edges); directed graphs come from `mixing_graph(..., directed=True)` and `plekton-entity`. `plekton.Graph` refuses self-loops, duplicate edges, undirected edges listed in both directions, out-of-range node ids, non-integer edge dtypes, and non-finite (`NaN`/`Inf`) node features.
-- **Sparsification guards** — `guard="isolates"` (the default in `select_mask`) restores every non-isolated node's highest-scoring incident edge so no node is left stranded, but it does **not** keep the graph connected and may slightly exceed `retention_ratio`. Pass `guard="none"` for strict edge-budget comparisons.
+- **Zero-copy memory layout** — generators hand canonical edges `(E, 2)`, labels, weights, and features over from Rust without copying, holding 16 bytes per edge; the doubled PyG `edge_index` `(2, 2E)` (32 extra bytes per edge) is materialised only on demand. JSON (`plekton.to_json`) and deterministic binary `.npz` (`Graph.save_npz` / `Graph.from_npz`) exports are opt-in.
+- **Honest metrics** — mathematically undefined or threshold-skipped metrics return `None`, never a fabricated `0.0`, with a `metrics_skipped` entry recording the reason (for example, global transitivity is skipped above 20,000 nodes, local clustering above 10,000 nodes, and `total_effective_resistance` short-circuits to `None` on disconnected graphs).
+- **Simple graphs** — SBM, DC-SBM, cSBM, BA, BTER, Hyperbolic, AGM, and configuration-model generators produce simple undirected graphs (no self-loops, no parallel edges); directed graphs come from `mixing_graph(..., directed=True)`, `EventGraph` / `SignalGraph`, and `plekton-entity`. `plekton.Graph` refuses self-loops, duplicate edges, undirected edges listed in both directions, out-of-range node ids, non-integer edge dtypes, non-positive or non-finite weights, and non-finite (`NaN`/`Inf`) node features.
+- **Sparsification guards** — `guard="isolates"` (the default in `select_mask`) restores every non-isolated node's highest-scoring incident edge so no node is left stranded, without preserving connectedness; `guard="forest"` restores a deterministic maximum-score Kruskal spanning forest preserving the exact number of connected components (and may exceed `retention_ratio` when the budget is below `n_nodes - n_components`). Pass `guard="none"` for strict edge-budget comparisons.
 
 ## Determinism
 
-Every generator (`sbm`, `csbm`, `ba`, `mixing`) and both `plekton-fit` detectors (label propagation, SLPA) draw from a single `rand_chacha::ChaCha8Rng` stream seeded with `seed_from_u64(seed)` and consumed in a fixed order. The same seed therefore gives the same output. The Python API always passes the seed explicitly: `seed=None` draws one in Python, and the generators record it in `graph.metadata["seed"]`, so an unseeded graph can still be regenerated (in Rust, `seed: None` draws OS entropy and is not reproducible). Golden tests pin it exactly — edges, labels, and features of SBM, DC-SBM, BA, cSBM, and `mixing_graph` in `crates/plekton-core/tests/determinism_golden.rs`, label propagation and SLPA in `crates/plekton-fit/tests/determinism_golden.rs` — and CI runs them on Linux, macOS, and Windows.
+Every Rust generator (`sbm`, `csbm`, `ba`, `mixing`, `bter`, `hyperbolic`, `agm`, `overlapping_sbm`, `null`, `temporal`) and both `plekton-fit` detectors (label propagation, SLPA) draw from `rand_chacha::ChaCha8Rng` seeded with `seed_from_u64(seed)` and consumed in a fixed order. The same seed therefore gives the same output. The Python API always passes the seed explicitly: `seed=None` draws one in Python, and generators record it in `metadata["seed"]`, so an unseeded graph can still be regenerated (in Rust, `seed: None` draws OS entropy and is not reproducible). Golden tests pin outputs in `crates/plekton-core/tests/determinism_golden.rs` and `crates/plekton-fit/tests/determinism_golden.rs`, and CI runs them on Linux, macOS, and Windows.
 
-`plekton-sparsify` seeds the same way but splits the work over two streams of `ChaCha8Rng::seed_from_u64(seed)`: the effective-resistance projection reads stream 0 and weighted sampling (`"sampled"`) reads stream 1, so one seed given to both does not make the sampling re-read the draws that produced its scores.
+`plekton-sparsify` splits work over two streams of `ChaCha8Rng::seed_from_u64(seed)`: the effective-resistance projection reads stream 0 and edge sampling (`"sampled"` and `spectral_sparsify`) reads stream 1, so one seed given to both never shares draws. `plekton.null.null_distribution` assigns stream `r` to replica `r`, making Rayon-parallel runs bit-identical across thread counts.
 
 `plekton.sweep` derives the seed of each graph from its base seed (`base_seed`, or else the `seed` of the base configuration), the graph's own configuration without its seed, and its replica number: the first 8 bytes of the SHA-256 of their canonical JSON. Adding a value to the grid therefore changes no other entry's seed or graph, and the same entry gets the same seed in every process.
 
@@ -89,3 +134,25 @@ See [benchmarks/README.md](../benchmarks/README.md) and [`benchmarks/bench.py`](
 [8] J. Xie, B. K. Szymanski, and X. Liu. “SLPA: Uncovering Overlapping Communities in Social Networks via a Speaker-Listener Interaction Dynamic Process.” *Proceedings of the 11th IEEE International Conference on Data Mining Workshops (ICDMW)*, 344–349, 2011. [DOI](https://doi.org/10.1109/ICDMW.2011.154).
 
 [9] V. Batagelj and U. Brandes. “Efficient generation of large random networks.” *Physical Review E*, 71(3), 036113, 2005. [DOI](https://doi.org/10.1103/PhysRevE.71.036113).
+
+[10] M. Á. Serrano, M. Boguñá, and A. Vespignani. “Extracting the multiscale backbone of complex weighted networks.” *Proceedings of the National Academy of Sciences*, 106(16), 6483–6488, 2009. [DOI](https://doi.org/10.1073/pnas.0808904106).
+
+[11] O. Platonov, D. Kuznedelev, A. Babenko, and L. Prokhorenkova. “Characterizing Graph Datasets for Node Classification: Homophily-Heterophily Dichotomy and Beyond.” *Advances in Neural Information Processing Systems*, volume 36, 2023. [DOI](https://doi.org/10.52202/075280-0025).
+
+[12] M. Black, Z. Wan, A. Nayyeri, and Y. Wang. “Understanding Oversquashing in GNNs through the Lens of Effective Resistance.” *Proceedings of the 40th International Conference on Machine Learning (ICML)*, PMLR 202, 2528–2554, 2023. [URL](https://proceedings.mlr.press/v202/black23a.html).
+
+[13] S. Maslov and K. Sneppen. “Specificity and Stability in Topology of Protein Networks.” *Science*, 296(5569), 910–913, 2002. [DOI](https://doi.org/10.1126/science.1065103).
+
+[14] N. Perra, B. Gonçalves, R. Pastor-Satorras, and A. Vespignani. “Activity driven modeling of time varying networks.” *Scientific Reports*, 2, 469, 2012. [DOI](https://doi.org/10.1038/srep00469).
+
+[15] A. G. Hawkes. “Spectra of some self-exciting and mutually exciting point processes.” *Biometrika*, 58(1), 83–90, 1971. [DOI](https://doi.org/10.1093/biomet/58.1.83).
+
+[16] Y. Ogata. “On Lewis' simulation method for point processes.” *IEEE Transactions on Information Theory*, 27(1), 23–31, 1981. [DOI](https://doi.org/10.1109/TIT.1981.1056305).
+
+[17] C. Seshadhri, T. G. Kolda, and A. Pinar. “Community structure and scale-free collections of Erdős-Rényi graphs.” *Physical Review E*, 85(5), 056109, 2012. [DOI](https://doi.org/10.1103/PhysRevE.85.056109).
+
+[18] D. Krioukov, F. Papadopoulos, M. Kitsak, A. Vahdat, and M. Boguñá. “Hyperbolic geometry of complex networks.” *Physical Review E*, 82(3), 036106, 2010. [DOI](https://doi.org/10.1103/PhysRevE.82.036106).
+
+[19] J. Yang and J. Leskovec. “Overlapping community detection at scale: a nonnegative matrix factorization approach.” *Proceedings of the Sixth ACM International Conference on Web Search and Data Mining (WSDM)*, 587–596, 2013. [DOI](https://doi.org/10.1145/2433396.2433471).
+
+[20] C. Vignac, I. Krawczuk, A. Siraudin, B. Wang, V. Cevher, and P. Frossard. “DiGress: Discrete Denoising diffusion for graph generation.” *International Conference on Learning Representations (ICLR)*, 2023. [URL](https://openreview.net/forum?id=UaAD-Nu86WX).

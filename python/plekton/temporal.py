@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
+from plekton import fit as _fit
 from plekton._graph import (
     Graph,
     check_weights,
@@ -53,9 +54,15 @@ __all__ = [
     "EventGraph",
     "SignalGraph",
     "SnapshotGraph",
+    "fit_coupled_signals",
+    "fit_temporal_events",
+    "fit_temporal_snapshots",
     "generate_coupled_signals",
+    "generate_coupled_signals_from_fit",
     "generate_temporal_events",
+    "generate_temporal_events_from_fit",
     "generate_temporal_snapshots",
+    "generate_temporal_snapshots_from_fit",
 ]
 
 SIGNAL_GRAPH_SCHEMA = "plekton.signal-graph/v1"
@@ -1531,4 +1538,442 @@ def generate_temporal_snapshots(
             "label_switch_prob": pswitch,
             "seed": resolved,
         },
+    )
+
+
+# ─── Temporal Estimation & Fit-to-Generate Bridges ────────────────────────────
+
+_MIN_STEPS_FOR_DYNAMICS = 2
+_MIN_NODES_TEMPORAL = 2
+_MIN_EVENTS_FOR_ADN = 20
+_OLS_DET_EPS = 1e-12
+_LOG_TAIL_EPS = 1e-6
+_ADN_MAX_GAMMA = 8.0
+
+
+def _weighted_neighbor_means(graph: Graph, x_prev: np.ndarray) -> np.ndarray:
+    """Compute weighted incoming neighbour averages ``M(t)`` matching the Rust AR core."""
+    n_nodes = graph.n_nodes
+    means = np.zeros_like(x_prev, dtype=np.float64)
+    if graph.n_edges == 0:
+        return means
+    u = graph.edges[:, 0]
+    v = graph.edges[:, 1]
+    w = (
+        np.ones(graph.n_edges, dtype=np.float64)
+        if graph.weights is None
+        else np.asarray(graph.weights, dtype=np.float64)
+    )
+    deg = np.zeros(n_nodes, dtype=np.float64)
+    w_exp = w[:, None, None]
+    np.add.at(means, v, w_exp * x_prev[u])
+    np.add.at(deg, v, w)
+    if not graph.directed:
+        np.add.at(means, u, w_exp * x_prev[v])
+        np.add.at(deg, u, w)
+    pos = deg > 0.0
+    means[pos] /= deg[pos, None, None]
+    return means
+
+
+def fit_coupled_signals(signal_graph: SignalGraph) -> dict[str, Any]:
+    """Estimate graph-coupled AR parameters ``(persistence, coupling, noise_std)`` via OLS.
+
+    Fits ``X(t+1) = persistence * X(t) + coupling * M(t) + noise_std * eps`` in
+    closed form on ``signal_graph``. Pass the returned dictionary to
+    :func:`generate_coupled_signals_from_fit` (with either the original graph or
+    a synthetic BTER/DC-SBM clone) to synthesise a matching :class:`SignalGraph`.
+    """
+    if not isinstance(signal_graph, SignalGraph):
+        msg = f"fit_coupled_signals expects a SignalGraph, got {type(signal_graph).__name__}"
+        raise TypeError(msg)
+    if signal_graph.n_steps < _MIN_STEPS_FOR_DYNAMICS:
+        msg = f"fit_coupled_signals requires n_steps >= 2, got {signal_graph.n_steps}"
+        raise ValueError(msg)
+
+    x_prev = np.asarray(signal_graph.signals[:, :-1, :], dtype=np.float64)
+    y_next = np.asarray(signal_graph.signals[:, 1:, :], dtype=np.float64)
+    m_prev = _weighted_neighbor_means(signal_graph.graph, x_prev)
+
+    a1 = x_prev.ravel()
+    a2 = m_prev.ravel()
+    y = y_next.ravel()
+
+    s11 = float(np.dot(a1, a1))
+    s12 = float(np.dot(a1, a2))
+    s22 = float(np.dot(a2, a2))
+    r1 = float(np.dot(a1, y))
+    r2 = float(np.dot(a2, y))
+    det = s11 * s22 - s12 * s12
+
+    if det > _OLS_DET_EPS:
+        persistence = (s22 * r1 - s12 * r2) / det
+        coupling = (-s12 * r1 + s11 * r2) / det
+    elif s11 > _OLS_DET_EPS:
+        persistence = r1 / s11
+        coupling = 0.0
+    else:
+        persistence = 0.0
+        coupling = 0.0
+
+    pred = persistence * a1 + coupling * a2
+    resid = y - pred
+    noise_std = float(np.sqrt(max(0.0, float(np.mean(resid * resid)))))
+    ss_tot = float(np.sum((y - float(np.mean(y))) ** 2))
+    r2_score: float | None = (
+        float(1.0 - float(np.sum(resid * resid)) / ss_tot) if ss_tot > _OLS_DET_EPS else None
+    )
+
+    return {
+        "n_nodes": signal_graph.n_nodes,
+        "n_steps": signal_graph.n_steps,
+        "n_dims": signal_graph.n_dims,
+        "persistence": float(persistence),
+        "coupling": float(coupling),
+        "noise_std": noise_std,
+        "r2": r2_score,
+    }
+
+
+def generate_coupled_signals_from_fit(
+    fitted: Mapping[str, Any],
+    graph: Graph,
+    *,
+    n_steps: int | None = None,
+    seed: int | None = None,
+) -> SignalGraph:
+    """Generate a synthetic :class:`SignalGraph` from :func:`fit_coupled_signals` output.
+
+    ``graph`` may be the original static graph or a synthetic structural clone
+    (for example from :func:`plekton.generate_bter_from_fit` or
+    :func:`plekton.generate_sbm_from_fit`).
+    """
+    if not isinstance(fitted, Mapping):
+        msg = (
+            "generate_coupled_signals_from_fit expects a mapping from fit_coupled_signals, "
+            f"got {type(fitted).__name__}"
+        )
+        raise TypeError(msg)
+    for key in ("n_steps", "n_dims", "persistence", "coupling", "noise_std"):
+        if key not in fitted:
+            msg = f"fitted coupled-signals dict missing required key {key!r}"
+            raise ValueError(msg)
+    steps = fitted["n_steps"] if n_steps is None else n_steps
+    return generate_coupled_signals(
+        graph,
+        steps,
+        n_dims=fitted["n_dims"],
+        coupling=fitted["coupling"],
+        persistence=fitted["persistence"],
+        noise_std=fitted["noise_std"],
+        seed=seed,
+    )
+
+
+def _estimate_adn_exponent(counts: np.ndarray, *, burstiness: float) -> float | None:
+    """Estimate Perra ADN Pareto exponent ``gamma > 2`` when node rates are overdispersed."""
+    result: float | None = None
+    if counts.size >= _MIN_NODES_TEMPORAL and float(counts.sum()) >= _MIN_EVENTS_FOR_ADN:
+        mean_c = float(np.mean(counts))
+        hawkes_fano = 1.0 / max(1e-4, (1.0 - burstiness) ** 2)
+        if mean_c > 0.0 and float(np.var(counts, ddof=1)) > 2.2 * mean_c * hawkes_fano:
+            pos = counts[counts > 0.0]
+            if pos.size >= _MIN_NODES_TEMPORAL:
+                xmin = max(1.0, float(np.median(pos)))
+                tail = pos[pos >= xmin]
+                mean_log = (
+                    float(np.mean(np.log(tail / xmin))) if tail.size >= _MIN_NODES_TEMPORAL else 0.0
+                )
+                if mean_log > _LOG_TAIL_EPS:
+                    gamma_hat = 1.0 + 1.0 / mean_log
+                    if math.isfinite(gamma_hat) and gamma_hat <= _ADN_MAX_GAMMA:
+                        result = float(np.clip(gamma_hat, 2.05, _ADN_MAX_GAMMA))
+    return result
+
+
+def _resolve_event_labels(
+    event_graph: EventGraph,
+    seed: int,
+) -> tuple[np.ndarray, str, int | None]:
+    """Return ``(node_labels, provenance, used_seed_or_none)`` for ``fit_temporal_events``."""
+    if event_graph.node_labels is not None:
+        return np.asarray(event_graph.node_labels, dtype=np.int64), "declared", None
+    if event_graph.n_events == 0:
+        return np.zeros(event_graph.n_nodes, dtype=np.int64), "detected", seed
+    u = event_graph.edges[:, 0]
+    v = event_graph.edges[:, 1]
+    undir_pairs = np.column_stack([np.minimum(u, v), np.maximum(u, v)])
+    undir_unique = np.unique(undir_pairs, axis=0)
+    detected, _ = _fit.label_propagation(undir_unique, n_nodes=event_graph.n_nodes, seed=seed)
+    return np.asarray(detected, dtype=np.int64), "detected", seed
+
+
+def fit_temporal_events(
+    event_graph: EventGraph,
+    *,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Estimate ADN + Hawkes event-stream parameters from an observed :class:`EventGraph`.
+
+    Estimates ``duration``, global ``rate``, community ``homophily`` (using
+    ``node_labels`` if present, else seeded label propagation on the aggregated
+    graph), Hawkes ``(burstiness, hawkes_decay)`` via exact ``O(M)`` Ogata
+    maximum likelihood with BIC selection against Poisson, and Perra ADN
+    ``activity_exponent`` when per-node activity is overdispersed.
+    """
+    if not isinstance(event_graph, EventGraph):
+        msg = f"fit_temporal_events expects an EventGraph, got {type(event_graph).__name__}"
+        raise TypeError(msg)
+    if event_graph.n_nodes < _MIN_NODES_TEMPORAL:
+        msg = f"fit_temporal_events requires n_nodes >= 2, got {event_graph.n_nodes}"
+        raise ValueError(msg)
+
+    resolved_seed = resolve_seed(seed)
+    labels, provenance, used_seed = _resolve_event_labels(event_graph, resolved_seed)
+    n_comms = max(1, min(event_graph.n_nodes, int(np.unique(labels).size)))
+
+    if event_graph.n_events == 0:
+        return {
+            "n_nodes": event_graph.n_nodes,
+            "n_communities": n_comms,
+            "duration": 1.0,
+            "rate": 0.0,
+            "homophily": 0.5,
+            "burstiness": 0.0,
+            "activity_exponent": None,
+            "hawkes_decay": None,
+            "directed": event_graph.directed,
+            "labels_provenance": provenance,
+            "seed": used_seed,
+        }
+
+    ts = np.asarray(event_graph.timestamps, dtype=np.float64)
+    span = float(ts[-1] - ts[0])
+    duration = span if span > 0.0 else max(float(ts[-1]), 1.0)
+    rate = float(event_graph.n_events) / (float(event_graph.n_nodes) * duration)
+
+    u = event_graph.edges[:, 0]
+    v = event_graph.edges[:, 1]
+    homophily = float(np.mean(labels[u] == labels[v]))
+
+    if event_graph.directed:
+        sources = np.ascontiguousarray(u, dtype=np.int64)
+        burstiness, hawkes_decay = _ext.fit_hawkes_params(
+            event_graph.n_nodes,
+            sources,
+            np.ascontiguousarray(ts, dtype=np.float64),
+            duration,
+        )
+        node_counts = np.bincount(sources, minlength=event_graph.n_nodes).astype(np.float64)
+    else:
+        # Undirected canonical edges (u < v) hide the initiator; double into incident
+        # streams and correct the 1/2 superposition attenuation of branching ratio.
+        both_nodes = np.empty(2 * event_graph.n_events, dtype=np.int64)
+        both_nodes[0::2] = u
+        both_nodes[1::2] = v
+        both_ts = np.repeat(ts, 2)
+        eta_sup, hawkes_decay = _ext.fit_hawkes_params(
+            event_graph.n_nodes,
+            both_nodes,
+            np.ascontiguousarray(both_ts, dtype=np.float64),
+            duration,
+        )
+        burstiness = min(0.95, 2.0 * eta_sup) if eta_sup > 0.0 else 0.0
+        inc_counts = np.bincount(both_nodes, minlength=event_graph.n_nodes).astype(np.float64)
+        node_counts = np.maximum(
+            0.0, inc_counts - float(event_graph.n_events) / event_graph.n_nodes
+        )
+
+    activity_exponent = _estimate_adn_exponent(node_counts, burstiness=burstiness)
+
+    return {
+        "n_nodes": event_graph.n_nodes,
+        "n_communities": n_comms,
+        "duration": duration,
+        "rate": rate,
+        "homophily": homophily,
+        "burstiness": float(burstiness),
+        "activity_exponent": activity_exponent,
+        "hawkes_decay": None if hawkes_decay is None else float(hawkes_decay),
+        "directed": event_graph.directed,
+        "labels_provenance": provenance,
+        "seed": used_seed,
+    }
+
+
+def generate_temporal_events_from_fit(
+    fitted: Mapping[str, Any],
+    *,
+    duration: float | None = None,
+    seed: int | None = None,
+) -> EventGraph:
+    """Generate a synthetic :class:`EventGraph` from :func:`fit_temporal_events` output."""
+    if not isinstance(fitted, Mapping):
+        msg = (
+            "generate_temporal_events_from_fit expects a mapping from fit_temporal_events, "
+            f"got {type(fitted).__name__}"
+        )
+        raise TypeError(msg)
+    for key in ("n_nodes", "n_communities", "duration", "rate", "homophily", "burstiness"):
+        if key not in fitted:
+            msg = f"fitted temporal-events dict missing required key {key!r}"
+            raise ValueError(msg)
+    dur = fitted["duration"] if duration is None else duration
+    return generate_temporal_events(
+        fitted["n_nodes"],
+        fitted["n_communities"],
+        dur,
+        rate=fitted["rate"],
+        homophily=fitted["homophily"],
+        burstiness=fitted["burstiness"],
+        activity_exponent=fitted.get("activity_exponent"),
+        hawkes_decay=fitted.get("hawkes_decay"),
+        directed=bool(fitted.get("directed", False)),
+        seed=seed,
+    )
+
+
+def _snapshot_edge_set(snapshot_graph: SnapshotGraph, step: int) -> set[tuple[int, int]]:
+    s = int(snapshot_graph.offsets[step])
+    e = int(snapshot_graph.offsets[step + 1])
+    rows = snapshot_graph.edges[s:e]
+    return {(int(u), int(v)) for u, v in rows.tolist()}
+
+
+def _resolve_snapshot_labels(
+    snapshot_graph: SnapshotGraph,
+    seed: int | None,
+) -> tuple[np.ndarray, str, int | None]:
+    n = snapshot_graph.n_nodes
+    t_steps = snapshot_graph.n_steps
+    if snapshot_graph.node_labels is not None:
+        return np.asarray(snapshot_graph.node_labels, dtype=np.int64), "declared", None
+    used_seed = resolve_seed(seed)
+    if snapshot_graph.total_edges > 0:
+        union_edges = np.unique(snapshot_graph.edges, axis=0)
+        detected, _ = _fit.label_propagation(union_edges, n_nodes=n, seed=used_seed)
+        base_labels = np.asarray(detected, dtype=np.int64)
+    else:
+        base_labels = np.zeros(n, dtype=np.int64)
+    return np.broadcast_to(base_labels[None, :], (t_steps, n)).copy(), "detected", used_seed
+
+
+def _snapshot_block_densities(
+    snapshot_graph: SnapshotGraph,
+    labels_per_step: np.ndarray,
+) -> tuple[float, float]:
+    n = snapshot_graph.n_nodes
+    total_pairs_per_step = n * (n - 1) // 2
+    intra_edges = 0
+    inter_edges = 0
+    intra_pairs = 0
+    inter_pairs = 0
+    for t in range(snapshot_graph.n_steps):
+        lbl = labels_per_step[t]
+        _, counts = np.unique(lbl, return_counts=True)
+        step_intra_pairs = int(np.sum(counts * (counts - 1) // 2))
+        intra_pairs += step_intra_pairs
+        inter_pairs += total_pairs_per_step - step_intra_pairs
+
+        s = int(snapshot_graph.offsets[t])
+        e = int(snapshot_graph.offsets[t + 1])
+        if e > s:
+            rows = snapshot_graph.edges[s:e]
+            same = int(np.sum(lbl[rows[:, 0]] == lbl[rows[:, 1]]))
+            intra_edges += same
+            inter_edges += (e - s) - same
+
+    p_in = float(intra_edges / intra_pairs) if intra_pairs > 0 else 0.0
+    p_out = float(inter_edges / inter_pairs) if inter_pairs > 0 else 0.0
+    return float(np.clip(p_in, 0.0, 1.0)), float(np.clip(p_out, 0.0, 1.0))
+
+
+def fit_temporal_snapshots(
+    snapshot_graph: SnapshotGraph,
+    *,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Estimate dynamic SBM parameters from an observed undirected :class:`SnapshotGraph`.
+
+    Measures stationary block densities ``(p_in, p_out)``, exact empirical edge
+    persistence ``p_stay = |E_t ∩ E_{t+1}| / |E_t|``, and community drift
+    ``label_switch_prob``. When ``node_labels`` is absent, detects a partition
+    on the aggregated union graph via seeded label propagation.
+    """
+    if not isinstance(snapshot_graph, SnapshotGraph):
+        msg = f"fit_temporal_snapshots expects a SnapshotGraph, got {type(snapshot_graph).__name__}"
+        raise TypeError(msg)
+    if snapshot_graph.directed:
+        msg = "fit_temporal_snapshots only supports undirected SnapshotGraph instances"
+        raise ValueError(msg)
+    if snapshot_graph.n_nodes < _MIN_NODES_TEMPORAL:
+        msg = f"fit_temporal_snapshots requires n_nodes >= 2, got {snapshot_graph.n_nodes}"
+        raise ValueError(msg)
+    if snapshot_graph.n_steps < 1:
+        msg = "fit_temporal_snapshots requires at least one snapshot (n_steps >= 1)"
+        raise ValueError(msg)
+
+    n = snapshot_graph.n_nodes
+    t_steps = snapshot_graph.n_steps
+    labels_per_step, provenance, used_seed = _resolve_snapshot_labels(snapshot_graph, seed)
+    n_comms = max(1, min(n, int(np.unique(labels_per_step).size)))
+    p_in, p_out = _snapshot_block_densities(snapshot_graph, labels_per_step)
+
+    kept_total = 0
+    prev_total = 0
+    if t_steps >= _MIN_STEPS_FOR_DYNAMICS:
+        prev_set = _snapshot_edge_set(snapshot_graph, 0)
+        for t in range(1, t_steps):
+            curr_set = _snapshot_edge_set(snapshot_graph, t)
+            kept_total += len(prev_set & curr_set)
+            prev_total += len(prev_set)
+            prev_set = curr_set
+    p_stay = float(np.clip(kept_total / prev_total, 0.0, 1.0)) if prev_total > 0 else 0.0
+
+    if t_steps >= _MIN_STEPS_FOR_DYNAMICS and snapshot_graph.node_labels is not None:
+        switches = int(np.sum(labels_per_step[1:] != labels_per_step[:-1]))
+        label_switch_prob = float(np.clip(switches / ((t_steps - 1) * n), 0.0, 1.0))
+    else:
+        label_switch_prob = 0.0
+
+    return {
+        "n_nodes": n,
+        "n_communities": n_comms,
+        "n_steps": t_steps,
+        "p_in": p_in,
+        "p_out": p_out,
+        "p_stay": p_stay,
+        "label_switch_prob": label_switch_prob,
+        "labels_provenance": provenance,
+        "seed": used_seed,
+    }
+
+
+def generate_temporal_snapshots_from_fit(
+    fitted: Mapping[str, Any],
+    *,
+    n_steps: int | None = None,
+    seed: int | None = None,
+) -> SnapshotGraph:
+    """Generate a synthetic :class:`SnapshotGraph` from :func:`fit_temporal_snapshots` output."""
+    if not isinstance(fitted, Mapping):
+        msg = (
+            "generate_temporal_snapshots_from_fit expects a mapping from fit_temporal_snapshots, "
+            f"got {type(fitted).__name__}"
+        )
+        raise TypeError(msg)
+    for key in ("n_nodes", "n_communities", "n_steps", "p_in", "p_out", "p_stay"):
+        if key not in fitted:
+            msg = f"fitted temporal-snapshots dict missing required key {key!r}"
+            raise ValueError(msg)
+    steps = fitted["n_steps"] if n_steps is None else n_steps
+    return generate_temporal_snapshots(
+        fitted["n_nodes"],
+        fitted["n_communities"],
+        steps,
+        p_in=fitted["p_in"],
+        p_out=fitted["p_out"],
+        p_stay=fitted["p_stay"],
+        label_switch_prob=float(fitted.get("label_switch_prob", 0.0)),
+        seed=seed,
     )

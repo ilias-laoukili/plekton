@@ -1,6 +1,6 @@
 # JSON Schema Reference
 
-Machine-readable schemas live in [`schemas/graph.schema.json`](../schemas/graph.schema.json) (`plekton.graph/v1`) and [`schemas/hetero_graph.schema.json`](../schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
+Machine-readable schemas live in [`schemas/graph.v2.schema.json`](../schemas/graph.v2.schema.json) (`plekton.graph/v2`, default), [`schemas/graph.schema.json`](../schemas/graph.schema.json) (`plekton.graph/v1`, legacy backward-compatible format), and [`schemas/hetero_graph.schema.json`](../schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
 
 ## Config input (`generate_from_config`)
 
@@ -55,14 +55,20 @@ Machine-readable schemas live in [`schemas/graph.schema.json`](../schemas/graph.
 
 ---
 
-## Graph output (`plekton.graph/v1`)
+## Graph output (`plekton.graph/v2`, default)
+
+`plekton.to_json(graph)` and `plekton.generate_from_config(config_json)` emit `plekton.graph/v2` by default. `Graph.from_json` reads both `plekton.graph/v2` and `plekton.graph/v1`; pass `schema="v1"` to `plekton.to_json` when an undirected, unweighted `v1` consumer is required.
 
 ```json
 {
   "metadata": {
-    "schema": "plekton.graph/v1",
+    "schema": "plekton.graph/v2",
+    "plekton_version": "0.2.0",
     "n_nodes": 1000,
     "n_edges": 4985,
+    "directed": false,
+    "weighted": true,
+    "seed": 42,
     "homophily": 0.802,
     "avg_degree_actual": 9.970,
     "n_components": 1,
@@ -80,13 +86,39 @@ Machine-readable schemas live in [`schemas/graph.schema.json`](../schemas/graph.
     { "id": 0, "community": 0, "features": [0.5, -1.2, 0.3] }
   ],
   "edges": [
-    { "source": 0, "target": 12 }
+    { "source": 0, "target": 12, "weight": 1.75 }
   ]
 }
 ```
 
-- Every edge satisfies `source < target` (canonical undirected pair, listed once).
-- `features` is present on nodes only when using `csbm`.
-- `original_id` (optional, integer or string) is written only by `plekton.nx.networkx_to_json`, and only when the NetworkX ids are not already exactly `0..n-1`: every node is then renumbered (integer ids in ascending order, then string ids) and keeps its NetworkX id there. It is on every node or on none; without it, `id` is the original id. The Rust reader ignores it.
-- `homophily` is always present and written as `null` when undefined, with the reason in `metrics_skipped`: the graph has no edges, or it carries no labels. A single community is a labelling, and gives `1.0`, the same rule as `plekton.metrics.homophily`. "No labels" means absent, never "every `community` is `0`": `community` is required, so `plekton.to_json` writes a graph without labels in community `0`, and `plekton.nx.networkx_to_json` does the same for a node without a `community` attribute — and both then write a `null` homophily rather than measure that stand-in.
-- Optional metrics (`avg_degree_actual`, `transitivity_global`, `clustering_mean_local`, `density`, `assortativity`) are **omitted** by the Rust writer (`skip_serializing_if`) when `None`, with a matching entry in `metrics_skipped` explaining why: `avg_degree_actual` for a graph without nodes, `density` below two nodes, `transitivity_global` above 20 000 nodes or when no open triplet exists, `clustering_mean_local` (not computed by this producer), and `assortativity` for edgeless or regular graphs where degree variance is zero. The schema and Rust reader accept either omitted or `null` for the nullable optional fields, and never substitute `0.0`.
+- **`metadata.schema` vs `metadata.plekton_version`**: `schema` (`"plekton.graph/v2"`) governs read compatibility. `plekton_version` is always stamped with the producer's SemVer string (like Parquet/ONNX `producer_version`) for provenance only and is never used to decide whether a file can be read. Exports are byte-deterministic for a given `plekton` version (zero timestamps or random IDs), and hashes change across `plekton` releases.
+- **`directed` & edges**: undirected graphs (`"directed": false`) store each edge once with `source < target`; directed graphs (`"directed": true`) store each arc `(source, target)` once.
+- **`weighted` & `edges[].weight`**: when `"weighted": true`, every edge carries a strictly positive finite `weight`; when `"weighted": false`, `weight` is omitted.
+- **Optional `nodes[].community`**: unlike `v1`, `community` is optional in `v2` (omitted or `null` on unlabelled graphs), so an unlabelled `Graph` round-trips through `to_json` / `Graph.from_json` with `labels=None` and `homophily=null` (never fabricated as community `0`).
+- **`seed`**: optional non-negative integer recording the generator seed (`generate_from_config` in Python draws and records a seed whenever the input omits one).
+- **`features`**: present on nodes when `graph.x` is set (e.g., cSBM or `generate_hyperbolic(..., include_coords=True)`).
+- **`original_id`** (optional, integer or string): written only by `plekton.nx.networkx_to_json` when NetworkX ids are not already `0..n-1`. The Rust reader ignores it.
+- **Honest nullable metrics**: `homophily` is always present (`null` when edgeless or unlabelled, with `metrics_skipped` explaining why). Optional structural metrics (`avg_degree_actual`, `transitivity_global`, `clustering_mean_local`, `density`, `assortativity`) are omitted when undefined or threshold-skipped (`transitivity_global` above 20 000 nodes), with a matching `metrics_skipped` entry; readers accept omitted or `null` and never substitute `0.0`.
+
+---
+
+## Legacy graph output (`plekton.graph/v1`)
+
+Retained in [`schemas/graph.schema.json`](../schemas/graph.schema.json) for backward compatibility with undirected, unweighted readers:
+
+- Requires `"schema": "plekton.graph/v1"`, `"community"` on every node, and forbids `"directed": true` and edge `"weight"`.
+- On an unlabelled graph serialized with `schema="v1"`, `community` is written as `0` as a schema placeholder while `homophily` remains `null` with `metrics_skipped`.
+
+---
+
+## Deterministic binary `.npz` archives & checkpoints
+
+For large graphs, temporal views, and arbitrary `edge_attrs`, `plekton` provides byte-deterministic `.npz` persistence (fixed ZIP timestamps, sorted entries, `allow_pickle=False`) using the same `plekton_schema` (compatibility key) + `plekton_version` (provenance only) header convention:
+
+| Container | Schema identifier | Writer / Reader |
+|---|---|---|
+| `plekton.Graph` | `plekton.graph/v2` | `g.save_npz(path)` (or `plekton.save_npz(g, path)`) / `Graph.from_npz(path)` |
+| `plekton.temporal.SignalGraph` | `plekton.signal-graph/v1` | `sg.save_npz(path)` / `SignalGraph.from_npz(path)` |
+| `plekton.temporal.EventGraph` | `plekton.event-graph/v1` | `eg.save_npz(path)` / `EventGraph.from_npz(path)` |
+| `plekton.temporal.SnapshotGraph` | `plekton.snapshot-graph/v1` | `sn.save_npz(path)` / `SnapshotGraph.from_npz(path)` |
+| `plekton.diffusion.DiscreteGraphDiffusion` | `plekton.diffusion/v1` | `model.save(path)` / `DiscreteGraphDiffusion.load(path)` (`weights_only=True`) |

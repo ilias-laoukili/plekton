@@ -951,6 +951,146 @@ pub fn generate_temporal_snapshots_core(
     })
 }
 
+/// Exact `O(M)` exponential-kernel Hawkes log-likelihood via Ogata's recursion.
+fn hawkes_log_likelihood(per_node: &[Vec<f64>], duration: f64, eta: f64, beta: f64) -> f64 {
+    let mut ll = 0.0_f64;
+    let one_minus_eta = 1.0 - eta;
+    let alpha = eta * beta;
+    for ts in per_node {
+        if ts.is_empty() {
+            continue;
+        }
+        let a_u = count_to_f64(ts.len()) / duration;
+        let mu_u = a_u * one_minus_eta;
+        let mut a_rec = 0.0_f64;
+        let mut prev_t = ts[0];
+        let mut tail_sum = 0.0_f64;
+        for (k, &t) in ts.iter().enumerate() {
+            if k > 0 {
+                let dt = (t - prev_t).max(0.0);
+                a_rec = (-beta * dt).exp() * (1.0 + a_rec);
+                prev_t = t;
+            }
+            let lam = alpha.mul_add(a_rec, mu_u);
+            if lam <= 0.0 || !lam.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            ll += lam.ln();
+            let rem = (duration - t).max(0.0);
+            tail_sum += -(-beta * rem).exp_m1();
+        }
+        ll -= mu_u.mul_add(duration, eta * tail_sum);
+    }
+    ll
+}
+
+/// Estimate univariate exponential-kernel Hawkes parameters `(burstiness, hawkes_decay)`
+/// from a sorted event stream in `O(M)` per likelihood evaluation.
+///
+/// Uses exact Ogata log-likelihood maximisation with BIC model selection against
+/// a homogeneous Poisson process (`burstiness = 0.0`, `hawkes_decay = None`).
+///
+/// # Errors
+/// Returns [`SynthGraphError::InvalidParameter`] if lengths mismatch, `duration <= 0`,
+/// or a node id is out of range.
+pub fn fit_hawkes_params_core(
+    n_nodes: usize,
+    sources: &[usize],
+    timestamps: &[f64],
+    duration: f64,
+) -> Result<(f64, Option<f64>), SynthGraphError> {
+    if sources.len() != timestamps.len() {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "sources length ({}) does not match timestamps length ({})",
+            sources.len(),
+            timestamps.len()
+        )));
+    }
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "duration must be finite and > 0, got {duration}"
+        )));
+    }
+    if sources.len() < 4 || n_nodes == 0 {
+        return Ok((0.0, None));
+    }
+
+    let t0 = timestamps[0];
+    let mut per_node: Vec<Vec<f64>> = vec![Vec::new(); n_nodes];
+    for (&u, &t) in sources.iter().zip(timestamps.iter()) {
+        if u >= n_nodes {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "event source {u} outside 0..{n_nodes}"
+            )));
+        }
+        if !t.is_finite() {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "non-finite timestamp {t}"
+            )));
+        }
+        per_node[u].push((t - t0).max(0.0));
+    }
+
+    let mean_rate = (count_to_f64(sources.len()) / (count_to_f64(n_nodes) * duration)).max(1e-6);
+    let ll_poisson = hawkes_log_likelihood(&per_node, duration, 0.0, mean_rate);
+
+    let eta_grid = [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.92];
+    let beta_mults = [
+        0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 20.0, 40.0, 80.0, 160.0,
+    ];
+
+    let mut best_ll = ll_poisson;
+    let mut best_eta = 0.0_f64;
+    let mut best_decay = mean_rate * 10.0;
+
+    for &eta in &eta_grid {
+        for &mult in &beta_mults {
+            let decay = mean_rate * mult;
+            let ll = hawkes_log_likelihood(&per_node, duration, eta, decay);
+            if ll > best_ll {
+                best_ll = ll;
+                best_eta = eta;
+                best_decay = decay;
+            }
+        }
+    }
+
+    // Three rounds of local refinement around the coarse maximum.
+    if best_eta > 0.0 {
+        let mut eta_step = 0.05_f64;
+        let mut log_decay_step = 0.35_f64;
+        for _ in 0..3 {
+            let center_eta = best_eta;
+            let center_ld = best_decay.ln();
+            for de in [-2.0_f64, -1.0, 0.0, 1.0, 2.0] {
+                let cand_eta = de.mul_add(eta_step, center_eta).clamp(0.01, 0.96);
+                for db in [-2.0_f64, -1.0, 0.0, 1.0, 2.0] {
+                    let cand_decay = db.mul_add(log_decay_step, center_ld).exp();
+                    if !cand_decay.is_finite() || cand_decay <= 0.0 {
+                        continue;
+                    }
+                    let ll = hawkes_log_likelihood(&per_node, duration, cand_eta, cand_decay);
+                    if ll > best_ll {
+                        best_ll = ll;
+                        best_eta = cand_eta;
+                        best_decay = cand_decay;
+                    }
+                }
+            }
+            eta_step *= 0.4;
+            log_decay_step *= 0.4;
+        }
+    }
+
+    // BIC threshold for 2 extra parameters (eta, decay) against homogeneous Poisson.
+    let bic_penalty = (2.0 * count_to_f64(sources.len()).ln()).max(5.991);
+    if 2.0 * (best_ll - ll_poisson) > bic_penalty && best_eta > 0.0 {
+        Ok((best_eta, Some(best_decay)))
+    } else {
+        Ok((0.0, None))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "unwrap keeps test assertions terse")]
 mod tests {

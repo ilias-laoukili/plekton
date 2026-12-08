@@ -10,8 +10,8 @@
 use ndarray::{Array1, Array2, Array3};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use plekton::{
-    generate_coupled_signals_core, generate_temporal_events_core, generate_temporal_snapshots_core,
-    SynthGraphError,
+    fit_hawkes_params_core, generate_coupled_signals_core, generate_temporal_events_core,
+    generate_temporal_snapshots_core, SynthGraphError,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
@@ -221,6 +221,32 @@ fn generate_temporal_snapshots(
     ))
 }
 
+#[pyfunction]
+#[pyo3(signature = (n_nodes, sources, timestamps, duration))]
+fn fit_hawkes_params(
+    py: Python<'_>,
+    n_nodes: usize,
+    sources: PyReadonlyArray1<'_, i64>,
+    timestamps: PyReadonlyArray1<'_, f64>,
+    duration: f64,
+) -> PyResult<(f64, Option<f64>)> {
+    let src_slice = sources
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("sources must be C-contiguous"))?;
+    let mut src_usize = Vec::with_capacity(src_slice.len());
+    for &s in src_slice {
+        let u = usize::try_from(s)
+            .map_err(|_| PyValueError::new_err(format!("negative source node id {s}")))?;
+        src_usize.push(u);
+    }
+    let ts_vec = timestamps
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("timestamps must be C-contiguous"))?
+        .to_vec();
+    py.allow_threads(|| fit_hawkes_params_core(n_nodes, &src_usize, &ts_vec, duration))
+        .map_err(map_err)
+}
+
 pub fn register<'py>(
     py: Python<'py>,
     parent: &Bound<'py, PyModule>,
@@ -229,6 +255,7 @@ pub fn register<'py>(
     m.add_function(wrap_pyfunction!(generate_coupled_signals, &m)?)?;
     m.add_function(wrap_pyfunction!(generate_temporal_events, &m)?)?;
     m.add_function(wrap_pyfunction!(generate_temporal_snapshots, &m)?)?;
+    m.add_function(wrap_pyfunction!(fit_hawkes_params, &m)?)?;
     parent.add_submodule(&m)?;
     Ok(m)
 }

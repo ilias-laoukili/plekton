@@ -161,3 +161,79 @@ def test_snapshot_graph_lazy_zero_copy_to_event_graph_and_npz(tmp_path: Path) ->
             noise_std=1.0,
             seed=1,
         )
+
+
+def test_temporal_fit_and_regenerate_all_three_views() -> None:
+    """fit_* -> generate_*_from_fit recovers parameters on all three temporal views."""
+    # 1. SignalGraph OLS recovery
+    g = plekton.generate_sbm(40, 2, 0.3, 0.02, seed=5)
+    sg = temporal.generate_coupled_signals(
+        g,
+        n_steps=40,
+        n_dims=4,
+        coupling=0.35,
+        persistence=0.55,
+        noise_std=0.12,
+        seed=11,
+    )
+    fit_sig = temporal.fit_coupled_signals(sg)
+    assert fit_sig["persistence"] == pytest.approx(0.55, abs=0.05)
+    assert fit_sig["coupling"] == pytest.approx(0.35, abs=0.08)
+    assert fit_sig["noise_std"] == pytest.approx(0.12, abs=0.03)
+    sg_syn = temporal.generate_coupled_signals_from_fit(fit_sig, g, seed=12)
+    assert sg_syn.signals.shape == sg.signals.shape
+
+    # 2. EventGraph ADN + Hawkes recovery (directed)
+    eg = temporal.generate_temporal_events(
+        80,
+        2,
+        30.0,
+        rate=1.5,
+        homophily=0.85,
+        burstiness=0.5,
+        hawkes_decay=12.0,
+        directed=True,
+        seed=7,
+    )
+    fit_ev = temporal.fit_temporal_events(eg)
+    assert fit_ev["rate"] == pytest.approx(1.5, abs=0.25)
+    assert fit_ev["homophily"] == pytest.approx(0.85, abs=0.06)
+    assert fit_ev["burstiness"] == pytest.approx(0.5, abs=0.12)
+    assert fit_ev["hawkes_decay"] is not None
+    eg_syn = temporal.generate_temporal_events_from_fit(fit_ev, seed=8)
+    assert eg_syn.n_nodes == eg.n_nodes
+    assert eg_syn.directed is True
+    assert eg_syn.n_events > 0
+
+    # 3. SnapshotGraph exact method-of-moments recovery (stationary + drifting labels)
+    sn = temporal.generate_temporal_snapshots(
+        40,
+        2,
+        15,
+        p_in=0.4,
+        p_out=0.05,
+        p_stay=0.8,
+        label_switch_prob=0.0,
+        seed=19,
+    )
+    fit_sn = temporal.fit_temporal_snapshots(sn)
+    assert fit_sn["p_in"] == pytest.approx(0.4, abs=0.06)
+    assert fit_sn["p_out"] == pytest.approx(0.05, abs=0.03)
+    assert fit_sn["p_stay"] == pytest.approx(0.8, abs=0.06)
+    assert fit_sn["label_switch_prob"] == 0.0
+    sn_syn = temporal.generate_temporal_snapshots_from_fit(fit_sn, seed=20)
+    assert sn_syn.n_nodes == sn.n_nodes
+    assert sn_syn.n_steps == sn.n_steps
+
+    sn_drift = temporal.generate_temporal_snapshots(
+        40,
+        2,
+        20,
+        p_in=0.4,
+        p_out=0.05,
+        p_stay=0.7,
+        label_switch_prob=0.08,
+        seed=21,
+    )
+    fit_drift = temporal.fit_temporal_snapshots(sn_drift)
+    assert fit_drift["label_switch_prob"] == pytest.approx(0.08, abs=0.03)
