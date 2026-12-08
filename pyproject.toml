@@ -57,11 +57,14 @@ networkx = [
 scipy = [
     "scipy>=1.11",
 ]
+diffusion = [
+    "torch>=2.0",
+]
 bench = [
     "plekton[networkx]",
 ]
 all = [
-    "plekton[pyg,networkx,scipy]",
+    "plekton[pyg,networkx,scipy,diffusion]",
 ]
 
 [dependency-groups]
@@ -102,6 +105,7 @@ testpaths = ["python/tests"]
 addopts = ["--import-mode=importlib"]
 markers = [
     "requires_pyg: needs torch + torch_geometric (skipped when absent)",
+    "requires_torch: needs torch (skipped when absent)",
 ]
 
 [tool.mypy]
