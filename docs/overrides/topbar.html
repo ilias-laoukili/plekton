@@ -2,14 +2,14 @@
      as its header (main.html, hence data-md-component="header"); docs/build.py puts it at the top
      of each rustdoc page. Ported from anamorph's docs/shared-styles/topbar.html; styles in
      stylesheets/branding.css. shortcut: the links are absolute and assume the site is served
-     under /plekton/ (the GitHub Pages project path); if it moves, replace /plekton in
-     docs/overrides/ and docs/build.py. -->
+     at the root of its host (plekton.anamorphlab.com); if it moves under a path, prefix them
+     in docs/overrides/ and docs/build.py. -->
 <nav class="plekton-topbar" data-md-component="header" data-pagefind-ignore aria-label="Site">
   <label class="plekton-drawer" for="__drawer" title="Navigation" aria-label="Navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg></label>
-  <a class="plekton-brand" href="/plekton/"><img src="/plekton/assets/logo-dark.svg" alt="" width="22" height="22"> plekton</a>
-  <a href="/plekton/" data-section="docs">Docs</a>
-  <a href="/plekton/api/core/" data-section="api">Python API</a>
-  <a href="/plekton/rust/plekton/" data-section="rust">Rust API</a>
+  <a class="plekton-brand" href="/"><img src="/assets/logo-dark.svg" alt="" width="22" height="22"> plekton</a>
+  <a href="/" data-section="docs">Docs</a>
+  <a href="/api/core/" data-section="api">Python API</a>
+  <a href="/rust/plekton/" data-section="rust">Rust API</a>
   <a href="https://github.com/ilias-laoukili/plekton">GitHub</a>
   <button id="plekton-search" type="button" aria-haspopup="dialog" aria-controls="plekton-search-modal">
     <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/></svg>
@@ -31,7 +31,6 @@
 </div>
 <script>
 (function () {
-  var BASE = "/plekton";
   var GROUPS = ["Docs", "Python API", "Rust API"];
   var HINT = "Type to search the docs, the Python API and the Rust API.";
   var modal = document.getElementById("plekton-search-modal");
@@ -63,7 +62,7 @@
   }
   function ensurePagefind() {
     if (pagefind || pfFailed) { return Promise.resolve(); }
-    return import(BASE + "/pagefind/pagefind.js")
+    return import("/pagefind/pagefind.js")
       .then(function (m) { pagefind = m; })
       .catch(function () { pfFailed = true; });
   }
@@ -87,7 +86,7 @@
       list.slice(0, 5).forEach(function (d) {
         var a = document.createElement("a");
         a.className = "plekton-sr-item";
-        a.href = d.url;   /* Pagefind prefixes its own location's base (/plekton) */
+        a.href = d.url;
         var t = document.createElement("div");
         t.className = "sr-title";
         t.textContent = (d.meta && d.meta.title) || d.url;
@@ -181,7 +180,7 @@
      page, so it marks again on each page it loads (document$). */
   function mark() {
     var path = location.pathname;
-    var here = path.indexOf(BASE + "/rust/") === 0 ? "rust" : path.indexOf(BASE + "/api/") === 0 ? "api" : "docs";
+    var here = path.indexOf("/rust/") === 0 ? "rust" : path.indexOf("/api/") === 0 ? "api" : "docs";
     document.querySelectorAll(".plekton-topbar [data-section]").forEach(function (a) {
       var on = a.dataset.section === here;
       a.classList.toggle("active", on);

@@ -44,7 +44,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/ilias-laoukili/plekton"
-Documentation = "https://ilias-laoukili.github.io/plekton/"
+Documentation = "https://plekton.anamorphlab.com/"
 Repository = "https://github.com/ilias-laoukili/plekton"
 Issues = "https://github.com/ilias-laoukili/plekton/issues"
 

@@ -1,5 +1,5 @@
 site_name: plekton
-site_url: https://ilias.laoukili.com/plekton/
+site_url: https://plekton.anamorphlab.com/
 repo_url: https://github.com/ilias-laoukili/plekton
 repo_name: ilias-laoukili/plekton
 
@@ -69,8 +69,8 @@ nav:
       - Converters: api/converters.md
   # The Rust crates' rustdoc, built next to these pages by docs/build.py.
   - Rust API:
-      - plekton: /plekton/rust/plekton/
-      - plekton-metrics: /plekton/rust/plekton_metrics/
-      - plekton-fit: /plekton/rust/plekton_fit/
-      - plekton-sparsify: /plekton/rust/plekton_sparsify/
-      - plekton-entity: /plekton/rust/plekton_entity/
+      - plekton: /rust/plekton/
+      - plekton-metrics: /rust/plekton_metrics/
+      - plekton-fit: /rust/plekton_fit/
+      - plekton-sparsify: /rust/plekton_sparsify/
+      - plekton-entity: /rust/plekton_entity/
