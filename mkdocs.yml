@@ -8,7 +8,7 @@ theme:
   custom_dir: docs/overrides
   font: false
   logo: assets/logo-dark.svg
-  favicon: assets/logo.svg
+  favicon: assets/favicon.svg
   # One scheme here; the topbar's theme control switches it (docs/overrides/head.html).
   palette:
     scheme: default
