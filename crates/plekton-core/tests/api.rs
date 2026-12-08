@@ -961,3 +961,19 @@ fn legacy_sbm_classique_model_type_is_rejected() {
     assert!(warnings.iter().any(|w| w.contains("unknown model_type")));
     assert!(plekton::generate_from_config_native(legacy).is_err());
 }
+
+#[test]
+fn config_with_an_unknown_key_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    // A misspelt key used to be ignored, leaving the default average degree of 1.
+    let typo = r#"{"model_type":"sbm","seed":1,"parameters":{"n_nodes":50,"n_communities":2,"avg_degre":10.0}}"#;
+    let err = plekton::generate_from_config_native(typo)
+        .err()
+        .ok_or("expected an error")?;
+    assert!(
+        err.to_string().contains("avg_degre"),
+        "unexpected error: {err}"
+    );
+    let top = r#"{"model_type":"sbm","sed":1,"parameters":{"n_nodes":50,"n_communities":2}}"#;
+    assert!(plekton::generate_from_config_native(top).is_err());
+    Ok(())
+}

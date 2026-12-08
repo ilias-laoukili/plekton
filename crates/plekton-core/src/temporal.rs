@@ -23,7 +23,10 @@ use plekton_metrics::count_to_f64;
 use rand::Rng;
 use rand_distr::{Distribution, Exp1, Pareto, StandardNormal};
 
-use crate::{sampling::seeded_rng, SynthGraphError};
+use crate::{
+    sampling::{decode_upper_tri, seeded_rng},
+    SynthGraphError,
+};
 
 /// Hard ceiling on emitted temporal events to protect against runaway `rate * duration`.
 pub const MAX_TEMPORAL_EVENTS: usize = 20_000_000;
@@ -695,6 +698,11 @@ fn sample_intra_block(
         }
         return;
     }
+    // `1 - p` rounds to 1 for p ≤ 2⁻⁵⁴: `log_q` would be 0, every skip 0 and every
+    // pair an edge. A pair probability below machine epsilon draws no edge.
+    if (1.0 - prob).to_bits() == 1.0_f64.to_bits() {
+        return;
+    }
     let total_pairs = size * (size - 1) / 2;
     let log_q = (1.0 - prob).ln();
     let mut pos = 0usize;
@@ -710,7 +718,9 @@ fn sample_intra_block(
         if pos >= total_pairs {
             break;
         }
-        let (row, col) = decode_upper_tri(pos, size);
+        let Some((row, col)) = decode_upper_tri(pos as u64, size) else {
+            break;
+        };
         let (node_a, node_b) = (nodes[row], nodes[col]);
         edge_set.insert(if node_a < node_b {
             (node_a, node_b)
@@ -743,6 +753,10 @@ fn sample_inter_block(
         }
         return;
     }
+    // Same `1 - p == 1` guard as in `sample_intra_block`.
+    if (1.0 - p).to_bits() == 1.0_f64.to_bits() {
+        return;
+    }
     let total_pairs = na * nb;
     let log_q = (1.0 - p).ln();
     let mut k = 0usize;
@@ -763,32 +777,6 @@ fn sample_inter_block(
         edge_set.insert(if u < v { (u, v) } else { (v, u) });
         k += 1;
     }
-}
-
-/// Decode linear index `k ∈ 0..m*(m-1)/2` into upper-triangular pair `(i, j)` with `i < j`.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "k < m*(m-1)/2; row index fits usize"
-)]
-fn decode_upper_tri(k: usize, m: usize) -> (usize, usize) {
-    let m_f = count_to_f64(m);
-    let k_f = count_to_f64(k);
-    let two_m_minus_1 = 2.0_f64.mul_add(m_f, -1.0);
-    let disc = two_m_minus_1.mul_add(two_m_minus_1, -8.0 * k_f).max(0.0);
-    let mut i = ((two_m_minus_1 - disc.sqrt()) * 0.5).floor() as usize;
-    if i >= m - 1 {
-        i = m - 2;
-    }
-    let row_start = |r: usize| -> usize { r * (2 * m - 1 - r) / 2 };
-    while i + 1 < m && row_start(i + 1) <= k {
-        i += 1;
-    }
-    while i > 0 && row_start(i) > k {
-        i -= 1;
-    }
-    let j = i + 1 + (k - row_start(i));
-    (i, j)
 }
 
 /// Compute birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`
@@ -1278,5 +1266,17 @@ mod tests {
         let dyn_g2 =
             generate_temporal_snapshots_core(30, 2, 6, 0.3, 0.05, 0.7, 0.1, Some(11)).unwrap();
         assert_eq!(dyn_g, dyn_g2);
+    }
+
+    #[test]
+    fn a_vanishing_pair_probability_draws_no_edge() {
+        // `1 - p` rounds to 1 below 2⁻⁵⁴: every skip used to be 0 and every pair an edge.
+        let block_a: Vec<usize> = (0..50).collect();
+        let block_b: Vec<usize> = (50..100).collect();
+        let mut rng = seeded_rng(Some(1));
+        let mut edge_set = HashSet::new();
+        sample_intra_block(&block_a, 1e-17, &mut rng, &mut edge_set);
+        sample_inter_block(&block_a, &block_b, 1e-17, &mut rng, &mut edge_set);
+        assert!(edge_set.is_empty());
     }
 }

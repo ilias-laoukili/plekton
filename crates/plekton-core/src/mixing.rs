@@ -526,9 +526,12 @@ fn wanted_degrees(
                 .map(|u| {
                     groups[u].map_or(0, |g| {
                         let limit = (sizes[&g] - 1).min(cap);
+                        // Not `clamp(1.0, limit)`: `limit` is 0 for a node alone in its
+                        // group or under `max_degree: 0`, and `clamp` panics when min > max.
                         let raw_d = (mean * weights[u] / mean_weight)
                             .round()
-                            .clamp(1.0, to_f64(limit));
+                            .max(1.0)
+                            .min(to_f64(limit));
                         whole(raw_d).min(limit)
                     })
                 })
@@ -1543,6 +1546,32 @@ mod tests {
             assert_eq!(a / 6, b / 6, "same household");
         }
         assert_eq!(graph.mixing["sex"].r, Some(-1.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_degree_cap_of_zero_gives_no_tie_instead_of_a_panic() -> Result {
+        // Node 2 is alone in its group, so it can tie with nobody.
+        let alone = MixingRequest {
+            nodes: 3,
+            seed: Some(1),
+            groups: Some(vec![Some("a".into()), Some("a".into()), Some("b".into())]),
+            mean_degree: Some(1.0),
+            ..MixingRequest::default()
+        };
+        let graph = generate_mixing_graph(&alone)?;
+        assert!(graph.edges.iter().all(|&(u, v)| u != 2 && v != 2));
+        let capped = MixingRequest {
+            nodes: 3,
+            seed: Some(1),
+            mean_degree: Some(2.0),
+            max_degree: Some(0),
+            ..MixingRequest::default()
+        };
+        assert_eq!(
+            generate_mixing_graph(&capped)?.edges,
+            Vec::<(usize, usize)>::new()
+        );
         Ok(())
     }
 

@@ -25,8 +25,12 @@ use crate::{
 // on success or a `SynthGraphError` on failure. The Python-facing wrapper
 // lives in the `plekton-python` crate.
 
-/// Config-driven generation request parsed from the TUI JSON input.
+/// Config-driven generation request parsed from the JSON config.
+///
+/// Unknown keys are refused, here and in [`ConfigParameters`], so a misspelt
+/// key fails instead of silently taking its default.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenerationConfig {
     /// Backbone generator to invoke: `"sbm"`, `"csbm"`, or `"ba"`.
     pub model_type: String,
@@ -56,6 +60,7 @@ const fn default_avg_degree() -> f64 {
 
 /// Parameters block within a [`GenerationConfig`].
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigParameters {
     /// Target number of nodes in the generated graph.
     pub n_nodes: usize,
