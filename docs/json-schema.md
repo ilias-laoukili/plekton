@@ -1,6 +1,6 @@
 # JSON Schema Reference
 
-Machine-readable schemas live in [`schemas/graph.v2.schema.json`](../schemas/graph.v2.schema.json) (`plekton.graph/v2`, default), [`schemas/graph.schema.json`](../schemas/graph.schema.json) (`plekton.graph/v1`, legacy backward-compatible format), and [`schemas/hetero_graph.schema.json`](../schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
+Machine-readable schemas live in [`schemas/graph.v2.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.v2.schema.json) (`plekton.graph/v2`, default), [`schemas/graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.schema.json) (`plekton.graph/v1`, legacy backward-compatible format), and [`schemas/hetero_graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/hetero_graph.schema.json) (`plekton.hetero-graph/v1`), and are contract-tested by `crates/plekton-core/tests/schema.rs`.
 
 ## Config input (`generate_from_config`)
 
@@ -104,7 +104,7 @@ Machine-readable schemas live in [`schemas/graph.v2.schema.json`](../schemas/gra
 
 ## Legacy graph output (`plekton.graph/v1`)
 
-Retained in [`schemas/graph.schema.json`](../schemas/graph.schema.json) for backward compatibility with undirected, unweighted readers:
+Retained in [`schemas/graph.schema.json`](https://github.com/ilias-laoukili/plekton/blob/main/schemas/graph.schema.json) for backward compatibility with undirected, unweighted readers:
 
 - Requires `"schema": "plekton.graph/v1"`, `"community"` on every node, and forbids `"directed": true` and edge `"weight"`.
 - On an unlabelled graph serialized with `schema="v1"`, `community` is written as `0` as a schema placeholder while `homophily` remains `null` with `metrics_skipped`.

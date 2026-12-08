@@ -1,0 +1,7 @@
+{#- The plekton chrome in place of Material's header, search and footer, the same as on the Rust
+    API pages (docs/build.py). The topbar carries data-md-component="header": Material's script
+    needs that element and offsets the sidebars by its height. -#}
+{% extends "base.html" %}
+{% block extrahead %}{% include "head.html" %}{% endblock %}
+{% block header %}{% include "topbar.html" %}{% endblock %}
+{% block footer %}{% include "footer.html" %}{% endblock %}

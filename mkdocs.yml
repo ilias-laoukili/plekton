@@ -1,0 +1,76 @@
+site_name: plekton
+site_url: https://plekton.anamorphlab.com/
+repo_url: https://github.com/ilias-laoukili/plekton
+repo_name: ilias-laoukili/plekton
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  font: false
+  logo: assets/logo-dark.svg
+  favicon: assets/favicon.svg
+  # One scheme here; the topbar's theme control switches it (docs/overrides/head.html).
+  palette:
+    scheme: default
+    primary: custom
+    accent: custom
+  features:
+    - navigation.instant
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - toc.follow
+
+extra_css:
+  - stylesheets/branding.css
+  - stylesheets/plekton.css
+
+markdown_extensions:
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+# Build tooling, not pages: the MkDocs hook and Griffe extension (hooks.py), the site build
+# (build.py) and Material's template overrides.
+hooks:
+  - docs/hooks.py
+exclude_docs: |
+  /*.py
+  /overrides/
+
+plugins:
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [python]
+          options:
+            extensions:
+              - docs/hooks.py:RestToMarkdown
+            docstring_style: numpy
+            members_order: source
+            filters: ["!^_"]
+            show_source: true
+            show_root_heading: true
+            show_signature_annotations: true
+            separate_signature: true
+            merge_init_into_class: true
+
+nav:
+  - Home: index.md
+  - Guides:
+      - Examples: examples.md
+      - Generative models: models.md
+      - JSON Schema: json-schema.md
+  - API reference:
+      - Core: api/core.md
+      - Estimation: api/fit.md
+      - Metrics: api/metrics.md
+      - Sparsification: api/sparsify.md
+      - Workflows: api/workflows.md
+      - Converters: api/converters.md
+  # The Rust crates' rustdoc, built next to these pages by docs/build.py.
+  - Rust API:
+      - plekton: /rust/plekton/
+      - plekton-metrics: /rust/plekton_metrics/
+      - plekton-fit: /rust/plekton_fit/
+      - plekton-sparsify: /rust/plekton_sparsify/
+      - plekton-entity: /rust/plekton_entity/

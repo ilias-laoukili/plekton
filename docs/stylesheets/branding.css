@@ -1,0 +1,200 @@
+/* plekton docs: the brand tokens and the chrome every page shares, from the guide to the Rust
+ * API: topbar, ⌘K search, footer (docs/overrides/*.html). Ported from anamorph's
+ * docs/shared-styles/branding.css. The tokens follow the theme, which head.html sets on
+ * html[data-theme] before paint; plekton.css maps them onto Material for MkDocs, rustdoc.css
+ * onto rustdoc. Monochrome on purpose: the navy of assets/logo.svg over neutral surfaces,
+ * system fonts, no webfont fetches. */
+
+:root {
+  --brand-navy: #2C3849;
+  --brand-link: #33567D;
+  --brand-ink: #1b1b2b;
+  --brand-paper: #ffffff;
+  --brand-muted: #5c5f72;
+  --brand-surface: #f5f5fa;
+  --brand-border: #e3e3ee;
+  --brand-font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --brand-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --brand-topbar-h: 40px;
+}
+:root[data-theme="dark"] {
+  --brand-link: #9FB4CC;
+  --brand-ink: #e6e6f0;
+  --brand-paper: #16161e;
+  --brand-muted: #8b91a5;
+  --brand-surface: #1f1f2b;
+  --brand-border: #2b2b38;
+}
+
+/* The topbar: one navy bar, the same in both themes. Fixed, which keeps it out of rustdoc's
+   flex layout; plekton.css makes it sticky on Material, whose script reads its height. */
+.plekton-topbar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2147483000;
+  box-sizing: border-box;
+  height: var(--brand-topbar-h);
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 0 16px;
+  font-family: var(--brand-font-sans);
+  font-size: 14px;
+  background: var(--brand-navy);
+  color: #fff;
+  border-bottom: 1px solid #2b2b38;
+}
+.plekton-topbar a { color: #fff; text-decoration: none; opacity: .85; }
+.plekton-topbar a:hover { opacity: 1; }
+.plekton-topbar a.active {
+  opacity: 1;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 8px;
+  text-decoration-thickness: 2px;
+  text-decoration-color: rgba(255, 255, 255, .55);
+}
+.plekton-topbar .plekton-brand { opacity: 1; font-weight: 800; display: flex; align-items: center; gap: 8px; }
+/* Opens Material's navigation drawer; plekton.css shows it where Material has one. */
+.plekton-drawer { display: none; cursor: pointer; }
+.plekton-drawer svg { width: 20px; height: 20px; display: block; }
+
+/* Search button, styled as an input; it opens the modal below. */
+#plekton-search {
+  margin-left: auto;
+  min-width: 240px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  background: rgba(0, 0, 0, .25);
+  color: #b6b6c6;
+  border: 1px solid rgba(255, 255, 255, .18);
+  border-radius: 6px;
+  font-family: var(--brand-font-sans);
+  font-size: 13px;
+  cursor: pointer;
+  transition: color .15s ease, border-color .15s ease;
+}
+#plekton-search:hover { color: #fff; border-color: rgba(255, 255, 255, .35); }
+#plekton-search svg { width: 14px; height: 14px; flex: none; }
+#plekton-search kbd {
+  margin-left: auto;
+  font-family: var(--brand-font-sans);
+  font-size: 11px;
+  line-height: 1;
+  border: 1px solid rgba(255, 255, 255, .22);
+  border-radius: 4px;
+  padding: 2px 5px;
+}
+
+/* Theme control (system, light, dark): icons in the bar's own colour, so visible in both themes. */
+.theme-seg { display: inline-flex; align-items: center; gap: 2px; }
+.theme-seg button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: .55;
+  cursor: pointer;
+  transition: opacity .15s ease, background-color .15s ease;
+}
+.theme-seg button svg { width: 15px; height: 15px; display: block; }
+.theme-seg button:hover { opacity: 1; }
+.theme-seg button.active { opacity: 1; background: color-mix(in srgb, currentColor 18%, transparent); }
+
+/* Small screens: the bar must not overflow. The section links stay in the footer and the
+   sidebars; the search shrinks to its icon. */
+@media (max-width: 860px) {
+  .plekton-topbar { gap: 10px; }
+  .plekton-topbar a:not(.plekton-brand) { display: none; }
+  #plekton-search { min-width: 0; padding: 0 8px; }
+  #plekton-search span, #plekton-search kbd { display: none; }
+  .theme-seg { gap: 6px; }
+  .theme-seg button { width: 40px; height: 36px; }
+}
+
+/* ⌘K search modal over the Pagefind JS API (markup and logic in topbar.html). */
+#plekton-search-modal { position: fixed; inset: 0; z-index: 2147483100; }
+#plekton-search-modal[hidden] { display: none; }
+.plekton-search-backdrop { position: absolute; inset: 0; background: rgba(10, 14, 20, .55); }
+.plekton-search-panel {
+  position: relative;
+  margin: 10vh auto 0;
+  width: min(640px, 92vw);
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--brand-paper);
+  color: var(--brand-ink);
+  border: 1px solid var(--brand-border);
+  border-radius: 10px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .35);
+  overflow: hidden;
+  font-family: var(--brand-font-sans);
+}
+#plekton-search-input {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 15px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--brand-border);
+}
+#plekton-search-results { overflow-y: auto; padding: 8px; scrollbar-width: thin; }
+.plekton-sr-group {
+  padding: 10px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--brand-muted);
+}
+a.plekton-sr-item { display: block; padding: 8px 10px; border-radius: 8px; text-decoration: none; color: inherit; }
+a.plekton-sr-item .sr-title { font-size: 14px; font-weight: 600; }
+a.plekton-sr-item .sr-excerpt { margin-top: 2px; font-size: 12.5px; line-height: 1.5; color: var(--brand-muted); }
+a.plekton-sr-item:hover, a.plekton-sr-item.active { background: var(--brand-surface); }
+.plekton-sr-item mark {
+  background: color-mix(in srgb, var(--brand-link) 16%, transparent);
+  color: inherit;
+  font-weight: 600;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.plekton-sr-more, .plekton-sr-note { padding: 4px 10px 10px; font-size: 12px; color: var(--brand-muted); }
+
+/* Focus, selection and scrollbars, the same on every page. */
+:focus-visible { outline: 2px solid var(--brand-link); outline-offset: 2px; }
+::selection { background: var(--brand-navy); color: #fff; }
+html { scrollbar-width: thin; scrollbar-color: var(--brand-border) transparent; }
+
+/* Footer: one centred line under a hairline. */
+.plekton-footer {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 96px;
+  padding: 20px 24px 28px;
+  border-top: 1px solid var(--brand-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 8px;
+  font-family: var(--brand-font-sans);
+  font-size: 13px;
+  color: var(--brand-muted);
+}
+.plekton-footer a { color: var(--brand-muted); text-decoration: none; transition: color .15s ease; }
+.plekton-footer a:hover { color: var(--brand-link); }
+.plekton-footer-sep { opacity: .55; }

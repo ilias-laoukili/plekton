@@ -1,0 +1,17 @@
+<!-- plekton chrome: the theme of every page, set before paint. Material renders this in its
+     extrahead block (main.html); docs/build.py adds it to the head of each rustdoc page. -->
+<script>
+/* One preference for the whole site (localStorage "plekton-theme": auto, light or dark), applied
+   here and again by the topbar's control. data-theme drives the brand tokens and rustdoc's own
+   theme, data-md-color-scheme Material's; the rustdoc keys keep rustdoc from applying another. */
+function plektonTheme(pref) {
+  var dark = pref === "dark" || (pref !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  if (document.body) { document.body.setAttribute("data-md-color-scheme", dark ? "slate" : "default"); }
+  try {
+    localStorage.setItem("rustdoc-theme", dark ? "dark" : "light");
+    localStorage.setItem("rustdoc-use-system-theme", "false");
+  } catch (e) {}
+}
+try { plektonTheme(localStorage.getItem("plekton-theme")); } catch (e) { plektonTheme("auto"); }
+</script>

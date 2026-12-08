@@ -1,0 +1,58 @@
+/* plekton docs: Material for MkDocs on the brand tokens of branding.css, under the topbar and
+ * footer it shares with the Rust API (docs/overrides/). The theme script also switches Material's
+ * own scheme (data-md-color-scheme: default or slate), so its dark code colours come along. */
+
+[data-md-color-scheme] {
+  --md-text-font: var(--brand-font-sans);
+  --md-code-font: var(--brand-font-mono);
+  --md-primary-fg-color: var(--brand-navy);
+  --md-primary-fg-color--light: var(--brand-navy);
+  --md-primary-fg-color--dark: var(--brand-navy);
+  --md-primary-bg-color: #ffffff;
+  --md-default-bg-color: var(--brand-paper);
+  --md-default-fg-color: var(--brand-ink);
+  --md-default-fg-color--light: var(--brand-muted);
+  --md-default-fg-color--lightest: var(--brand-border);
+  --md-typeset-color: var(--brand-ink);
+  --md-typeset-a-color: var(--brand-link);
+  --md-accent-fg-color: var(--brand-link);
+  --md-accent-fg-color--transparent: color-mix(in srgb, var(--brand-link) 10%, transparent);
+  --md-typeset-table-color: var(--brand-border);
+  --md-code-bg-color: var(--brand-surface);
+  --md-code-fg-color: var(--brand-ink);
+}
+
+/* The topbar stands in for Material's header: sticky in the page flow like it, so Material's
+   script sizes the sidebars from its height, and below the navigation drawer, which opens over it. */
+.plekton-topbar { position: sticky; z-index: 4; }
+@media screen and (min-width: 60em) { .md-sidebar--secondary { top: var(--brand-topbar-h); } }
+@media screen and (min-width: 76.25em) { .md-sidebar--primary { top: var(--brand-topbar-h); } }
+@media screen and (max-width: 76.234375em) { .plekton-drawer { display: block; } }
+
+/* Headings in ink and weighted as on the rustdoc pages, in place of Material's light grey titles. */
+.md-typeset h1, .md-typeset h2 { color: var(--brand-ink); font-weight: 500; letter-spacing: normal; }
+.md-typeset h3 { font-weight: 600; letter-spacing: normal; }
+
+/* Hairlines and 8px radii in place of Material's shadows and tinted borders. */
+.md-typeset pre > code,
+.md-typeset table:not([class]),
+.md-typeset .admonition,
+.md-typeset details {
+  border: 1px solid var(--brand-border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+/* Docstring "Notes" sections render as Material notes: keep them in the palette. */
+.md-typeset .admonition.note,
+.md-typeset details.note {
+  border-color: var(--brand-border);
+}
+.md-typeset .note > .admonition-title,
+.md-typeset .note > summary {
+  background-color: var(--brand-surface);
+}
+.md-typeset .note > .admonition-title::before,
+.md-typeset .note > summary::before {
+  background-color: var(--brand-link);
+}
