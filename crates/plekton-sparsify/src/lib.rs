@@ -75,7 +75,7 @@ pub use backbone::{
     metric_backbone, proximity_to_distance, proximity_to_distance_with, ProximityTransform,
 };
 pub use disparity::{disparity_filter, DisparityResult, MultipleTestingCorrection};
-pub use spectral::{sparsify_spectral, SpectralMode, SpectralSparsifyResult};
+pub use spectral::{sparsify_spectral, SpectralMode, SpectralSparsifyResult, MAX_SPECTRAL_SAMPLES};
 pub use strategy::{Guard, Metric, Strategy};
 
 use std::cmp::Ordering;
@@ -163,6 +163,15 @@ pub enum SparsifyError {
     /// Spectral with-replacement sample count was zero.
     #[error("n_samples must be >= 1, got {0}")]
     InvalidSampleCount(usize),
+    /// Spectral with-replacement sample count exceeded
+    /// [`MAX_SPECTRAL_SAMPLES`](crate::spectral::MAX_SPECTRAL_SAMPLES) and the edge count.
+    #[error("n_samples must be <= {max} (the larger of 10^8 and the edge count), got {n_samples}")]
+    TooManySamples {
+        /// Requested number of draws.
+        n_samples: usize,
+        /// The cap that applied.
+        max: usize,
+    },
     /// Conjugate-gradient convergence tolerance was not finite and `> 0`.
     #[error("cg_tol must be a finite number > 0, got {0}")]
     InvalidCgTolerance(f64),

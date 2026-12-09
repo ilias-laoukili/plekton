@@ -391,6 +391,22 @@ def test_spectral_sparsify_returns_weighted_graph_and_matches_weights_helper() -
     assert sparse_wr.n_edges <= 80
     with pytest.raises(ValueError, match="n_samples"):
         sparsify.spectral_sparsify(g, 0.5, mode="independent", n_samples=10, seed=1)
+    # B7: no bound on n_samples (10**12 draws ran for hours), and -1 was an OverflowError.
+    with pytest.raises(ValueError, match="n_samples must be <= 100000000"):
+        sparsify.spectral_sparsify(g, 0.5, mode="with_replacement", n_samples=10**12, seed=1)
+    with pytest.raises(ValueError, match="n_samples must be >= 1, got -1"):
+        sparsify.spectral_sparsify(g, 0.5, mode="with_replacement", n_samples=-1, seed=1)
+
+
+def test_spectral_sparsify_records_the_seed_it_drew() -> None:
+    """With seed=None the drawn seed is in the metadata, and replays the same graph."""
+    g = plekton.generate_sbm(60, 2, 0.3, 0.05, seed=4)
+    first = sparsify.spectral_sparsify(g, 0.5, max_dim=32)
+    seed = first.metadata["seed"]
+    assert isinstance(seed, int)
+    again = sparsify.spectral_sparsify(g, 0.5, max_dim=32, seed=seed)
+    np.testing.assert_array_equal(again.edges, first.edges)
+    assert again.metadata["seed"] == seed
 
 
 def test_disparity_filter_mask_analytic_and_corrections() -> None:

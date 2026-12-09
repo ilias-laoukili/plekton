@@ -860,7 +860,12 @@ class DiscreteGraphDiffusion:
 
     @classmethod
     def load(cls, path: str | Path, *, device: str = "cpu") -> DiscreteGraphDiffusion:
-        """Load a ``plekton.diffusion/v1`` checkpoint safely (``weights_only=True``)."""
+        """Load a ``plekton.diffusion/v1`` checkpoint safely (``weights_only=True``).
+
+        A size prior outside ``[1, max_nodes]`` raises :class:`ValueError`: ``fit``
+        never writes one, so the file was edited or comes from elsewhere, and
+        :meth:`sample` would build ``O(N^2)`` masks for it.
+        """
         torch = _require_torch()
         payload = torch.load(Path(path), map_location="cpu", weights_only=True)
         if not isinstance(payload, dict) or payload.get("plekton_schema") != DIFFUSION_SCHEMA:
@@ -880,6 +885,13 @@ class DiscreteGraphDiffusion:
             seed=int(cfg["seed"]),
         )
         obj._size_values = [int(x) for x in priors["size_values"]]
+        outside = [n for n in obj._size_values if not 1 <= n <= obj.max_nodes]
+        if outside:
+            msg = (
+                f"checkpoint size prior has n_nodes={outside[0]}, outside [1, {obj.max_nodes}] "
+                "(max_nodes); plekton never writes such a checkpoint"
+            )
+            raise ValueError(msg)
         obj._size_probs = [float(x) for x in priors["size_probs"]]
         obj._m_edge = [float(x) for x in priors["m_edge"]]
         obj._m_node = None if priors["m_node"] is None else [float(x) for x in priors["m_node"]]

@@ -72,3 +72,25 @@ def test_from_scipy_sparse_accepts_upper_triangular_and_rejects_bad_inputs() -> 
 
     with pytest.raises(TypeError, match=r"scipy\.sparse"):
         from_scipy_sparse(np.eye(3))
+
+
+def test_stored_zeros_are_not_edges() -> None:
+    """B16: explicit zeros, and duplicates that cancel, became edges."""
+    m = sp.csr_matrix((np.array([0.0, 1.0]), (np.array([0, 1]), np.array([1, 2]))), shape=(3, 3))
+    assert from_scipy_sparse(m, directed=True).edges.tolist() == [[1, 2]]
+    assert from_scipy_sparse(m, directed=True, edge_attr="w").edge_attrs["w"].tolist() == [1.0]
+    weights = from_scipy_sparse(m, directed=True, weighted=True).weights
+    assert weights is not None
+    assert weights.tolist() == [1.0]
+    c = sp.coo_matrix((np.array([1.0, -1.0]), (np.array([0, 0]), np.array([1, 1]))), shape=(2, 2))
+    assert from_scipy_sparse(c, directed=True).n_edges == 0
+
+
+def test_the_callers_coo_matrix_is_left_unchanged() -> None:
+    """B17: duplicates of the caller's COO object were summed in place."""
+    rows, cols = np.array([0, 0, 1, 2]), np.array([1, 1, 2, 3])
+    for build in (sp.coo_matrix, sp.coo_array):
+        coo = build((np.ones(4), (rows, cols)), shape=(4, 4))
+        from_scipy_sparse(coo, directed=True)
+        assert coo.nnz == 4
+        np.testing.assert_array_equal(coo.data, np.ones(4))

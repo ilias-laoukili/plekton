@@ -30,7 +30,13 @@ import networkx as nx
 import numpy as np
 
 from plekton._generators import HOMOPHILY_WITHOUT_EDGES
-from plekton._graph import _PKG_VERSION, Graph, require_undirected_plain, thaw_metadata
+from plekton._graph import (
+    _INT64_MAX,
+    _PKG_VERSION,
+    Graph,
+    require_undirected_plain,
+    thaw_metadata,
+)
 from plekton._graph_io import GraphInput, coerce_graph_dict
 
 # The reason the Rust JSON writer records for a graph without nodes, word for word.
@@ -258,6 +264,10 @@ def _parse_community(attrs: dict[str, Any]) -> tuple[int, bool]:
     if community < 0:
         msg = f"networkx_to_json: community must be >= 0, got {community}"
         raise ValueError(msg)
+    if community > _INT64_MAX:
+        # plekton reads labels as int64: a larger one would make the file unreadable.
+        msg = f"networkx_to_json: community must be <= {_INT64_MAX} (int64), got {community}"
+        raise ValueError(msg)
     return community, True
 
 
@@ -268,7 +278,10 @@ def _carried_original_ids(
     """Recover ``original_id`` node attributes when every node carries a unique valid one."""
     if not ordered or not all("original_id" in graph.nodes[node] for _, node in ordered):
         return None
-    carried = [_original_id(graph.nodes[node]["original_id"]) for _, node in ordered]
+    try:
+        carried = [_original_id(graph.nodes[node]["original_id"]) for _, node in ordered]
+    except TypeError:
+        return None  # not an id: the attribute is the caller's own data, nothing carried
     if len(set(carried)) != len(carried):
         return None
     return carried
@@ -285,41 +298,69 @@ def _check_no_self_loops(graph: nx.Graph) -> None:
             raise ValueError(msg)
 
 
+def _require_networkx(graph: object) -> None:
+    """Refuse anything but a NetworkX graph, pointing a plekton.Graph at its own writer."""
+    if not isinstance(graph, nx.Graph):
+        msg = f"networkx_to_json expects a NetworkX graph, got {type(graph).__name__}"
+        if isinstance(graph, Graph):
+            msg += "; a plekton.Graph is written by plekton.to_json(graph)"
+        raise TypeError(msg)
+
+
+def _check_no_parallel_edges(graph: nx.Graph) -> None:
+    """Refuse parallel edges, which a simple graph could only merge silently."""
+    if not graph.is_multigraph():
+        return
+    for u, neighbours in graph.adj.items():
+        for v, keyed in neighbours.items():
+            if u != v and len(keyed) > 1:
+                msg = (
+                    f"networkx_to_json: nodes {u!r} and {v!r} are joined by {len(keyed)} "
+                    "parallel edges, and plekton.graph/v2 represents simple graphs; merge them "
+                    "first, for instance with nx.Graph(graph)"
+                )
+                raise ValueError(msg)
+
+
 def _order_nodes(graph: nx.Graph) -> tuple[list[tuple[int | str, Any]], bool]:
-    """Order nodes canonically and recover carried ``original_id`` attributes when present."""
+    """Order nodes canonically, by their carried ``original_id`` when every node has one."""
     ordered = sorted(
         ((_original_id(node), node) for node in graph.nodes()),
         key=lambda pair: _id_order(pair[0]),
     )
-    renumbered = any(original_id != index for index, (original_id, _) in enumerate(ordered))
-    carried = None if renumbered else _carried_original_ids(graph, ordered)
+    carried = _carried_original_ids(graph, ordered)
     if carried is not None:
         ordered = sorted(
             ((orig, node) for orig, (_, node) in zip(carried, ordered, strict=True)),
             key=lambda pair: _id_order(pair[0]),
         )
-        renumbered = any(original_id != index for index, (original_id, _) in enumerate(ordered))
+    renumbered = any(original_id != index for index, (original_id, _) in enumerate(ordered))
     return ordered, renumbered
 
 
 def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     """Serialise a NetworkX graph into canonical ``plekton.graph/v2`` JSON.
 
-    A graph whose ids are already exactly ``0 .. n-1`` keeps them, and no node
-    carries ``original_id`` — unless every node already carries a unique
-    ``original_id`` attribute (for instance from :func:`to_networkx`), in which
-    case those ids are preserved across the round-trip. Otherwise every node is
-    renumbered, integer ids in ascending order and then string ids (so the
-    numbering does not depend on the order nodes were added in), and every node
-    keeps its NetworkX id in ``original_id``: the field is on all nodes or on
-    none, and without it ``id`` is the NetworkX id. :func:`to_networkx` brings
-    ``original_id`` back as a node attribute, and ``nx.relabel_nodes`` with that
-    attribute restores the ids. A node id that is neither an integer nor a
-    string raises :class:`TypeError`.
+    Each node keeps an id: its NetworkX id, or, when every node carries a unique
+    ``original_id`` attribute that is an integer or a string (as
+    :func:`to_networkx` sets it, so a subgraph of a converted graph keeps its
+    first ids), that attribute. Ids that are already exactly ``0 .. n-1`` stay,
+    and no node carries ``original_id``. Otherwise every node is renumbered,
+    integer ids in ascending order and then string ids (so the numbering does not
+    depend on the order nodes were added in), and every node keeps its id in
+    ``original_id``: the field is on all nodes or on none, and without it ``id``
+    is the kept id. :func:`to_networkx` brings ``original_id`` back as a node
+    attribute, and ``nx.relabel_nodes`` with that attribute restores the ids. A
+    node id that is neither an integer nor a string raises :class:`TypeError`,
+    and so does anything but a NetworkX graph (a :class:`plekton.Graph` is
+    written by :func:`plekton.to_json`).
 
     Self-loops ``(u, u)`` are refused with :class:`ValueError` because
     ``plekton.graph/v2`` represents simple graphs; pass
-    ``drop_self_loops=True`` to discard them explicitly. The document is
+    ``drop_self_loops=True`` to discard them explicitly. Parallel edges of a
+    multigraph are refused too: merge them first, for instance with
+    ``nx.Graph(graph)``. A ``community`` above the int64 range raises
+    :class:`ValueError`, since plekton could not read the file back. The document is
     undirected and unweighted (``directed`` and ``weighted`` are ``false``): an
     arc of a directed graph becomes an edge, and edge attributes are not written.
 
@@ -333,8 +374,10 @@ def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     none, but they have no label.
     ``avg_degree_actual`` is omitted, with its reason, for a graph without nodes.
     """
+    _require_networkx(graph)
     if not drop_self_loops:
         _check_no_self_loops(graph)
+    _check_no_parallel_edges(graph)
 
     ordered, renumbered = _order_nodes(graph)
     position = {node: index for index, (_, node) in enumerate(ordered)}

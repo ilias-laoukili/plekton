@@ -532,6 +532,39 @@ class TestNetworkxRoundTrip:
         # Ids are positions now, so the plekton reader accepts the document.
         assert plekton.Graph.from_json(text).n_nodes == len(ids)
 
+    def test_a_subgraph_keeps_the_carried_original_ids(self) -> None:
+        """B14: carried original_id survived only when the ids were already 0..n-1."""
+        graph = nx.relabel_nodes(nx.path_graph(3), {0: "a", 1: "b", 2: "c"})
+        converted = to_networkx(networkx_to_json(graph))
+        sub = converted.subgraph([1, 2]).copy()
+        nodes = json.loads(networkx_to_json(sub))["nodes"]
+        assert [(node["id"], node["original_id"]) for node in nodes] == [(0, "b"), (1, "c")]
+
+    def test_an_original_id_attribute_that_is_no_id_is_ignored(self) -> None:
+        """An original_id attribute that cannot be an id is the caller's data: ids stay."""
+        graph = nx.Graph([("x", "y")])
+        nx.set_node_attributes(graph, {"x": 1.5, "y": 2.5}, "original_id")
+        nodes = json.loads(networkx_to_json(graph))["nodes"]
+        assert [node["original_id"] for node in nodes] == ["x", "y"]
+
+    def test_inputs_it_cannot_write_faithfully_are_refused(self) -> None:
+        """B14 annexes: huge community, parallel edges, and a plekton.Graph."""
+        huge = nx.path_graph(2)
+        nx.set_node_attributes(huge, {0: 2**63, 1: 0}, "community")
+        with pytest.raises(ValueError, match="int64"):
+            networkx_to_json(huge)
+        nx.set_node_attributes(huge, {0: 2**63 - 1}, "community")
+        assert plekton.Graph.from_json(networkx_to_json(huge)).labels is not None
+
+        multi = nx.MultiGraph([(0, 1), (0, 1), (1, 2)])
+        with pytest.raises(ValueError, match="parallel edges"):
+            networkx_to_json(multi)
+        simple_multi = nx.MultiGraph([(0, 1), (1, 2)])
+        assert json.loads(networkx_to_json(simple_multi))["metadata"]["n_edges"] == 2
+
+        with pytest.raises(TypeError, match=r"plekton\.to_json"):
+            networkx_to_json(plekton.generate_sbm(10, 2, 0.5, 0.1, seed=1))  # type: ignore[arg-type]
+
     def test_an_already_numbered_graph_gives_the_same_json_as_before(self) -> None:
         """Ids that are already exactly 0..n-1 stay, with no original_id: the JSON is unchanged."""
         graph = nx.Graph()

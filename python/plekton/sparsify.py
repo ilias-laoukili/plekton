@@ -286,8 +286,13 @@ def spectral_sparsify_weights(  # noqa: PLR0913 - spectral mode + JL/PCG control
 
     Samples edges proportional to leverage ``w_e * R_eff(e)`` and reweights
     retained edges so that ``E[L_sparse] = L`` exactly. ``kept_weights`` is a
-    1D ``float64`` array aligned with ``graph.edges[mask]``.
+    1D ``float64`` array aligned with ``graph.edges[mask]``. An explicit
+    ``n_samples`` (``mode="with_replacement"``) must be at least 1 and at most
+    the larger of ``10**8`` and the edge count.
     """
+    if n_samples is not None and n_samples < 1:
+        msg = f"n_samples must be >= 1, got {n_samples}"
+        raise ValueError(msg)
     g = as_graph(graph, n_nodes, caller="sparsify.spectral_sparsify_weights")
     w = g.weights if weights is None else check_weights(weights, g.n_edges)
     mask, kept_weights, converged, unconverged, max_iters, k = _ext.spectral_sparsify(
@@ -342,8 +347,10 @@ def spectral_sparsify(  # noqa: PLR0913 - spectral mode + JL/PCG controls
 
     Preserves all nodes, labels, features, and selected ``edge_attrs`` while
     storing the unbiased reweighted positive weights on ``result.weights``.
+    ``result.metadata["seed"]`` is the seed used, drawn when ``seed`` is ``None``.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.spectral_sparsify")
+    resolved = resolve_seed(seed)
     mask, kept_weights = spectral_sparsify_weights(
         g,
         retention_ratio,
@@ -351,7 +358,7 @@ def spectral_sparsify(  # noqa: PLR0913 - spectral mode + JL/PCG controls
         mode=mode,
         n_samples=n_samples,
         epsilon=epsilon,
-        seed=seed,
+        seed=resolved,
         max_dim=max_dim,
         max_cg_iters=max_cg_iters,
         cg_tol=cg_tol,
@@ -365,6 +372,7 @@ def spectral_sparsify(  # noqa: PLR0913 - spectral mode + JL/PCG controls
         weights=kept_weights,
         directed=False,
         edge_attrs={k: np.ascontiguousarray(v[mask]) for k, v in g.edge_attrs.items()},
+        metadata={"seed": resolved},
     )
 
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -1245,7 +1246,12 @@ class SnapshotGraph:
         return self._snapshot_at(index)
 
     def to_event_graph(self) -> EventGraph:
-        """Convert each snapshot edge at step ``t`` into a timestamped event at ``times[t]``."""
+        """Convert each snapshot edge at step ``t`` into a timestamped event at ``times[t]``.
+
+        An :class:`EventGraph` holds one label per node and no node features, so
+        ``node_x`` and labels that change from step to step are dropped, with a
+        :class:`UserWarning`; labels that never change are kept.
+        """
         counts = np.diff(self._offsets)
         timestamps = np.repeat(self._times, counts)
         event_ids = np.arange(self.total_edges, dtype=np.int64)
@@ -1253,11 +1259,20 @@ class SnapshotGraph:
         if self._weights is not None:
             event_attrs["weight"] = self._weights
         static_labels: NDArray[np.int64] | None = None
+        dropped = ["node_x"] if self._node_x is not None and self.n_steps > 0 else []
         if self._node_labels is not None:
             if self._node_labels.ndim == 1:
                 static_labels = self._node_labels
             elif self.n_steps > 0 and bool((self._node_labels == self._node_labels[0]).all()):
                 static_labels = self._node_labels[0]
+            elif self.n_steps > 0:
+                dropped.append("node_labels (they change over time)")
+        if dropped:
+            msg = (
+                f"to_event_graph drops {' and '.join(dropped)}: an EventGraph holds one "
+                "label per node and no node features"
+            )
+            warnings.warn(msg, UserWarning, stacklevel=2)
         return _trusted_event_graph(
             n_nodes=self._n_nodes,
             event_ids=event_ids,

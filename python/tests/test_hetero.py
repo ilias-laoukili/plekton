@@ -95,3 +95,45 @@ def test_missing_nodes_or_edges_keys_are_refused() -> None:
         to_hetero_data({"schema": SCHEMA, "edges": []})
     with pytest.raises(ValueError, match="edges"):
         to_hetero_data({"schema": SCHEMA, "nodes": {}})
+
+
+@pytest.mark.parametrize(
+    ("edge", "message"),
+    [
+        ({"edge_index": [[5, 1], [0, 0]]}, "'user' has 2 nodes"),
+        ({"edge_index": [[0, 1], [0, 9]]}, "'item' has 1 nodes"),
+        ({"edge_index": [[0, -1], [0, 0]]}, "indices -1 to 0"),
+        ({"src_type": "zz"}, "node type 'zz'"),
+        ({"edge_index": [[0, 1], [0]]}, "rows differ in length"),
+        ({"edge_index": [[0.5], [0]]}, "must hold integers"),
+    ],
+)
+def test_edge_indices_are_checked_against_their_node_types(
+    edge: dict[str, object],
+    message: str,
+) -> None:
+    """B18: out-of-range, negative and undeclared-type indices reached PyG unchecked."""
+    document = artifact()
+    edges = document["edges"]
+    assert isinstance(edges, list)
+    edges[0].update(edge)
+    with pytest.raises(ValueError, match=message):
+        to_hetero_data(document)
+
+
+def test_an_edge_block_without_a_key_is_refused_by_name() -> None:
+    """A missing key raised a bare KeyError."""
+    document = artifact()
+    edges = document["edges"]
+    assert isinstance(edges, list)
+    del edges[0]["dst_type"]
+    with pytest.raises(ValueError, match="missing dst_type"):
+        to_hetero_data(document)
+
+
+def test_require_features_with_a_provided_stance_says_why() -> None:
+    """B18: stance 'provided' was refused as if the artifact said it had no features."""
+    document = artifact()
+    document["features"] = {"stance": "provided"}
+    with pytest.raises(FeaturesNotProvidedError, match="has no field that carries them"):
+        to_hetero_data(document, require_features=True)

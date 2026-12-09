@@ -77,3 +77,27 @@ def test_fit_sample_save_load_and_determinism(tmp_path: Path) -> None:
         np.testing.assert_array_equal(g1.labels, g3.labels)
 
     assert DIFFUSION_SCHEMA == "plekton.diffusion/v1"
+
+
+@pytest.mark.requires_torch
+@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
+def test_load_refuses_a_size_prior_above_max_nodes(tmp_path: Path) -> None:
+    """B19: an edited checkpoint sampled 200-node graphs under max_nodes=32."""
+    import torch  # noqa: PLC0415 - optional extra, absent from the base test run
+
+    train = [plekton.generate_sbm(12, 2, 0.5, 0.05, seed=s) for s in range(4)]
+    model = DiscreteGraphDiffusion(
+        n_steps=4,
+        hidden_dim=8,
+        n_layers=1,
+        n_heads=2,
+        max_nodes=32,
+        seed=0,
+    )
+    model.fit(train, epochs=1)
+    path = model.save(tmp_path / "m.pt")
+    payload = torch.load(path, weights_only=True)
+    payload["priors"]["size_values"], payload["priors"]["size_probs"] = [200], [1.0]
+    torch.save(payload, path)
+    with pytest.raises(ValueError, match="n_nodes=200, outside"):
+        DiscreteGraphDiffusion.load(path)

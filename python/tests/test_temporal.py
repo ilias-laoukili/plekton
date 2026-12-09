@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -157,7 +158,8 @@ def test_snapshot_graph_lazy_zero_copy_to_event_graph_and_npz(tmp_path: Path) ->
         assert np.shares_memory(sg.edges, g0.edges)
     assert g_last.metadata["step"] == 7
 
-    eg = sg.to_event_graph()
+    with pytest.warns(UserWarning, match="node_labels"):  # labels drift: label_switch_prob
+        eg = sg.to_event_graph()
     assert eg.n_events == sg.total_edges
     assert np.all(np.diff(eg.timestamps) >= 0.0)
 
@@ -370,3 +372,23 @@ def test_snapshot_fit_accepts_static_labels() -> None:
     fitted = temporal.fit_temporal_snapshots(static)
     assert fitted["labels_provenance"] == "declared"
     assert fitted["label_switch_prob"] == 0.0
+
+
+def test_to_event_graph_warns_about_what_it_drops() -> None:
+    """B11: node_x and labels that change over time vanished without a word."""
+    edges, offsets, times = np.array([[0, 1], [1, 2]]), [0, 1, 2], [0.0, 1.0]
+    varying = temporal.SnapshotGraph(
+        edges,
+        offsets,
+        times,
+        n_nodes=3,
+        node_x=np.ones((2, 3, 2), np.float32),
+        node_labels=[[0, 1, 1], [0, 0, 1]],
+    )
+    with pytest.warns(UserWarning, match="drops node_x and node_labels"):
+        assert varying.to_event_graph().node_labels is None
+
+    steady = temporal.SnapshotGraph(edges, offsets, times, n_nodes=3, node_labels=[0, 1, 1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert steady.to_event_graph().node_labels is not None

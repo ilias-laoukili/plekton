@@ -134,6 +134,8 @@ def from_scipy_sparse(
     not necessarily the same row permutation). Pass ``weighted=True`` to store
     positive non-zero matrix values in ``graph.weights``, or ``edge_attr`` to
     store arbitrary non-zero values under ``graph.edge_attrs[edge_attr]``.
+    Duplicate entries are summed, and an entry that is zero (stored explicitly,
+    or duplicates that cancel) is no edge. ``matrix`` itself is left unchanged.
     """
     if not isinstance(directed, bool):
         msg = f"directed must be a bool, got {type(directed).__name__}"
@@ -155,8 +157,9 @@ def from_scipy_sparse(
     n_nodes = int(shape[0])
 
     keep_values = weighted or edge_attr is not None
-    coo = matrix.tocoo()
+    coo = matrix.tocoo(copy=True)  # tocoo() alone hands back a COO input, edited in place below
     coo.sum_duplicates()
+    coo.eliminate_zeros()
     if directed:
         edges = np.column_stack((coo.row, coo.col)).astype(np.int64, copy=False)
         values = coo.data.copy() if keep_values else None

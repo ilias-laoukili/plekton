@@ -29,6 +29,11 @@ use crate::{
     SparsifyError,
 };
 
+/// Most with-replacement draws [`sparsify_spectral`] accepts, unless the graph has
+/// more edges: each draw is a few nanoseconds that cannot be interrupted, so an
+/// unbounded `n_samples` could block for hours.
+pub const MAX_SPECTRAL_SAMPLES: usize = 100_000_000;
+
 /// Sampling rule for [`sparsify_spectral`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpectralMode {
@@ -38,7 +43,8 @@ pub enum SpectralMode {
     Independent,
     /// `q` independent draws with replacement proportional to `w_e · R̃_e`,
     /// accumulating multiplicities into `w'_e = k_e · w_e / (q · p_e)`.
-    /// When `n_samples` is `None`, defaults to `max(1, floor(retention_ratio * E))`.
+    /// When `n_samples` is `None`, defaults to `max(1, floor(retention_ratio * E))`;
+    /// an explicit one must not exceed the larger of [`MAX_SPECTRAL_SAMPLES`] and `E`.
     WithReplacement {
         /// Optional explicit number of i.i.d. draws `q`.
         n_samples: Option<usize>,
@@ -180,7 +186,8 @@ fn sample_with_replacement(
 ///
 /// # Errors
 /// Returns [`SparsifyError::InvalidRatio`], [`SparsifyError::InvalidSampleCount`],
-/// or any error propagated from [`approx_er_scores_weighted`].
+/// [`SparsifyError::TooManySamples`], or any error propagated from
+/// [`approx_er_scores_weighted`].
 pub fn sparsify_spectral(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -194,6 +201,12 @@ pub fn sparsify_spectral(
     }
     if mode == (SpectralMode::WithReplacement { n_samples: Some(0) }) {
         return Err(SparsifyError::InvalidSampleCount(0));
+    }
+    if let SpectralMode::WithReplacement { n_samples: Some(q) } = mode {
+        let max = MAX_SPECTRAL_SAMPLES.max(edges.len());
+        if q > max {
+            return Err(SparsifyError::TooManySamples { n_samples: q, max });
+        }
     }
 
     let er_out = approx_er_scores_weighted(n_nodes, edges, weights, config)?;
@@ -269,6 +282,20 @@ mod tests {
                 w * d * d
             })
             .sum()
+    }
+
+    #[test]
+    fn with_replacement_refuses_draws_above_the_cap() {
+        // B7: n_samples was unbounded, so 10^12 draws blocked for hours.
+        let edges = complete_graph(4);
+        let mode = SpectralMode::WithReplacement {
+            n_samples: Some(MAX_SPECTRAL_SAMPLES + 1),
+        };
+        let err = sparsify_spectral(4, &edges, None, 0.5, mode, &ApproxErConfig::default());
+        assert!(matches!(
+            err,
+            Err(SparsifyError::TooManySamples { max, .. }) if max == MAX_SPECTRAL_SAMPLES
+        ));
     }
 
     #[test]
