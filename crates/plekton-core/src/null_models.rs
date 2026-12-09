@@ -31,10 +31,17 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 
-use crate::{sampling::seeded_rng, SynthGraphError};
+use crate::{
+    sampling::{check_size, seeded_rng},
+    SynthGraphError,
+};
 
 /// Default Maslov–Sneppen mixing multiplier (`10 * n_edges` swap attempts).
 pub const DEFAULT_SWAP_MULTIPLIER: usize = 10;
+
+/// Upper bound on the edges [`configuration_model_simple`] realises, checked
+/// on `sum(degrees) / 2` before anything is allocated.
+pub const MAX_CONFIGURATION_EDGES: usize = 50_000_000;
 
 /// Built-in structural / homophily metrics evaluated inside [`null_distribution`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,12 +312,22 @@ fn maslov_sneppen_mix(
 /// buffers. Defaults to `10 * E` swap attempts when `n_swaps` is `None`.
 ///
 /// # Errors
-/// Returns [`SynthGraphError::InvalidParameter`] if `degrees` is not graphical.
+/// Returns [`SynthGraphError::InvalidParameter`] if `degrees` is not graphical,
+/// holds more than [`MAX_NODES`](crate::MAX_NODES) nodes, or asks for more than
+/// [`MAX_CONFIGURATION_EDGES`] edges.
 pub fn configuration_model_simple(
     degrees: &[usize],
     n_swaps: Option<usize>,
     seed: Option<u64>,
 ) -> Result<Vec<(usize, usize)>, SynthGraphError> {
+    check_size("n_nodes", degrees.len())?;
+    let n_edges = degrees.iter().map(|&d| d as u128).sum::<u128>() / 2;
+    if n_edges > MAX_CONFIGURATION_EDGES as u128 {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "degree sequence asks for {n_edges} edges, more than MAX_CONFIGURATION_EDGES \
+             ({MAX_CONFIGURATION_EDGES})"
+        )));
+    }
     if !is_graphical(degrees) {
         return Err(SynthGraphError::InvalidParameter(
             "degree sequence is not graphical (fails Erdős–Gallai / even-sum check)".to_owned(),

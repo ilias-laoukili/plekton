@@ -976,3 +976,106 @@ fn config_with_an_unknown_key_is_refused() -> Result<(), Box<dyn std::error::Err
     assert!(plekton::generate_from_config_native(top).is_err());
     Ok(())
 }
+
+/// Every generator refuses a node count, a step count or an edge budget far too
+/// large to build, with a typed error and before allocating anything (these
+/// sizes used to abort the process, or panic on `capacity overflow`).
+#[test]
+fn oversized_requests_are_refused_before_allocating() {
+    let too_many = MAX_NODES + 1;
+    let refused = |result: Result<(), SynthGraphError>, needle: &str| match result {
+        Err(SynthGraphError::InvalidParameter(msg)) => assert!(msg.contains(needle), "{msg}"),
+        other => panic!("expected an InvalidParameter naming {needle}, got {other:?}"),
+    };
+    refused(
+        generate_bter_core(&[(0, 1 << 61)], &[], Some(1)).map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_hyperbolic_core(too_many, 1e-20, 2.5, 0.5, Some(1)).map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_agm_core(too_many, &[vec![(0, 1.0), (1, 1.0)]], 0.0, Some(1)).map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_overlapping_sbm_core(too_many, 2, 1.0, 1e-30, 0.0, Some(1)).map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_sbm_core(too_many, 2, 0.0, 0.0, None, Some(1)).map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_csbm(&CsbmConfig {
+            n_nodes: too_many,
+            n_communities: 2,
+            seed: Some(1),
+            ..CsbmConfig::default()
+        })
+        .map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_ba_core(too_many, 1, 1, 1, Some(1)).map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_mixing_graph(&MixingRequest {
+            nodes: too_many,
+            mean_degree: Some(1.0),
+            seed: Some(1),
+            ..MixingRequest::default()
+        })
+        .map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_temporal_events_core(
+            too_many,
+            1,
+            1.0,
+            1e-30,
+            0.5,
+            0.0,
+            None,
+            None,
+            false,
+            Some(1),
+        )
+        .map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_coupled_signals_core(
+            10,
+            &[(0, 1)],
+            None,
+            false,
+            1 << 50,
+            1,
+            0.1,
+            0.5,
+            1.0,
+            Some(1),
+        )
+        .map(drop),
+        "MAX_NODES",
+    );
+    refused(
+        generate_temporal_snapshots_core(10, 1, MAX_SNAPSHOTS + 1, 0.1, 0.1, 0.5, 0.0, Some(1))
+            .map(drop),
+        "MAX_SNAPSHOTS",
+    );
+    // 4000 nodes, p_in = 1 for three steps: ~24 M stored edges.
+    refused(
+        generate_temporal_snapshots_core(4000, 1, 3, 1.0, 0.0, 0.5, 0.0, Some(1)).map(drop),
+        "MAX_TEMPORAL_EVENTS",
+    );
+    // [19999] * 20000 asks for 2e8 edges.
+    refused(
+        configuration_model_simple(&vec![19_999; 20_000], Some(0), Some(1)).map(drop),
+        "MAX_CONFIGURATION_EDGES",
+    );
+}

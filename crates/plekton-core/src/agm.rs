@@ -24,7 +24,7 @@ use rand::Rng;
 use rand_distr::{Distribution, Geometric};
 
 use crate::{
-    sampling::{decode_upper_tri, seeded_rng},
+    sampling::{check_size, decode_upper_tri, seeded_rng},
     SynthGraphError,
 };
 
@@ -63,6 +63,7 @@ pub fn generate_agm_core(
     background_prob: f64,
     seed: Option<u64>,
 ) -> Result<AgmResult, SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     if !background_prob.is_finite() || !(0.0..1.0).contains(&background_prob) {
         return Err(SynthGraphError::InvalidParameter(format!(
             "background_prob must be finite and in [0, 1), got {background_prob}"
@@ -150,6 +151,7 @@ pub fn generate_overlapping_sbm_core(
     background_prob: f64,
     seed: Option<u64>,
 ) -> Result<AgmResult, SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     if n_nodes < 2 {
         return Err(SynthGraphError::InvalidParameter(format!(
             "n_nodes must be >= 2 for overlapping SBM, got {n_nodes}"

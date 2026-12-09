@@ -9,7 +9,10 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Exp, Normal, Uniform};
 
 use crate::{
-    sampling::{compute_dc_theta, edge_homophily, sample_all_blocks, seeded_rng, DegreeCorrection},
+    sampling::{
+        check_size, compute_dc_theta, edge_homophily, sample_all_blocks, seeded_rng,
+        DegreeCorrection,
+    },
     types::CsbmCoreResult,
     SynthGraphError,
 };
@@ -811,6 +814,7 @@ fn sample_csbm_edges(
 /// Returns [`SynthGraphError`] if the parameters are invalid (e.g. mismatched
 /// dimensions) or the supplied covariance is not positive-definite (Cholesky fails).
 pub fn generate_csbm(config: &CsbmConfig<'_>) -> Result<CsbmCoreResult, SynthGraphError> {
+    check_size("n_nodes", config.n_nodes)?;
     let dist_enum = validate_csbm_params(config)?;
     let block_sizes =
         compute_block_sizes(config.n_nodes, config.n_communities, config.class_weights)?;

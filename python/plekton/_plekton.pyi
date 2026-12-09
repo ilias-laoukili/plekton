@@ -13,6 +13,9 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
+# Largest number of snapshots in a snapshot sequence.
+MAX_SNAPSHOTS: int
+
 # ─── Synthetic graph generators ──────────────────────────────────────────────
 
 def generate_sbm(

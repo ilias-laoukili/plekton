@@ -3,7 +3,10 @@
 //! SBM / DC-SBM (Stochastic Block Model / Degree-Corrected SBM) backbone generator.
 
 use crate::{
-    sampling::{compute_dc_theta, edge_homophily, sample_all_blocks, seeded_rng, DegreeCorrection},
+    sampling::{
+        check_size, compute_dc_theta, edge_homophily, sample_all_blocks, seeded_rng,
+        DegreeCorrection,
+    },
     types::SbmCoreResult,
     SynthGraphError,
 };
@@ -223,6 +226,7 @@ pub fn generate_sbm_from_fit(
             "n_nodes and n_communities must be > 0".into(),
         ));
     }
+    check_size("n_nodes", n_nodes)?;
     if let DegreeCorrection::Drawn { exponent } = fit.degree_correction {
         if !exponent.is_finite() {
             return Err(SynthGraphError::InvalidParameter(

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use rand::Rng;
 
 use crate::{
-    sampling::{edge_homophily, seeded_rng},
+    sampling::{check_size, edge_homophily, seeded_rng},
     types::SbmCoreResult,
     SynthGraphError,
 };
@@ -37,6 +37,7 @@ pub fn generate_ba_core(
             "n_nodes must be > 0".into(),
         ));
     }
+    check_size("n_nodes", n_nodes)?;
     if m == 0 {
         return Err(SynthGraphError::InvalidParameter("m must be ≥ 1".into()));
     }

@@ -24,12 +24,17 @@ use rand::Rng;
 use rand_distr::{Distribution, Exp1, Pareto, StandardNormal};
 
 use crate::{
-    sampling::{decode_upper_tri, seeded_rng},
+    sampling::{check_size, decode_upper_tri, seeded_rng},
     SynthGraphError,
 };
 
-/// Hard ceiling on emitted temporal events to protect against runaway `rate * duration`.
+/// Hard ceiling on emitted temporal events to protect against runaway `rate * duration`,
+/// and on the edges a snapshot sequence is expected to store across all its steps.
 pub const MAX_TEMPORAL_EVENTS: usize = 20_000_000;
+
+/// Hard ceiling on the snapshots of a snapshot sequence, checked before anything
+/// is allocated.
+pub const MAX_SNAPSHOTS: usize = 1_000_000;
 
 /// Output of [`generate_coupled_signals_core`].
 #[derive(Debug, Clone, PartialEq)]
@@ -105,8 +110,9 @@ fn balanced_blocks(n_nodes: usize, n_communities: usize) -> (Vec<usize>, Vec<Vec
 ///
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] if `n_steps == 0`, `n_dims == 0`,
-/// parameters are non-finite, `noise_std < 0`, edges are out of range, or
-/// `weights` has wrong length or non-positive / non-finite values.
+/// parameters are non-finite, `noise_std < 0`, edges are out of range,
+/// `weights` has wrong length or non-positive / non-finite values, or `n_nodes`
+/// or the `n_nodes * n_steps * n_dims` tensor exceeds [`MAX_NODES`](crate::MAX_NODES).
 #[allow(
     clippy::too_many_arguments,
     reason = "matches the coupled-signal generator parameter surface directly"
@@ -133,13 +139,9 @@ pub fn generate_coupled_signals_core(
         persistence,
         noise_std,
     )?;
-
-    let total = n_nodes
-        .checked_mul(n_steps)
-        .and_then(|v| v.checked_mul(n_dims))
-        .ok_or_else(|| {
-            SynthGraphError::InvalidParameter("signal tensor dimensions overflow".to_owned())
-        })?;
+    check_size("n_nodes", n_nodes)?;
+    let total = n_nodes.saturating_mul(n_steps).saturating_mul(n_dims);
+    check_size("signal tensor size n_nodes * n_steps * n_dims", total)?;
 
     // Build incoming neighbour lists for weighted neighbour averaging.
     let mut in_nbrs: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
@@ -317,6 +319,7 @@ pub fn generate_temporal_events_core(
     directed: bool,
     seed: Option<u64>,
 ) -> Result<TemporalEventsResult, SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     validate_event_inputs(
         n_nodes,
         n_communities,
@@ -796,22 +799,12 @@ fn stationary_birth_prob(p: f64, p_stay: f64) -> f64 {
     (p * (1.0 - p_stay) / denom).clamp(0.0, 1.0)
 }
 
-/// Generate a Markovian formation–dissolution dynamic SBM snapshot sequence.
-///
-/// At `t = 0`, samples an SBM with `(p_in, p_out)`. At each step `t = 1..n_steps`:
-/// 1. Optionally switches each node's community with probability `label_switch_prob`.
-/// 2. Retains each existing edge independently with probability `p_stay`.
-/// 3. Samples newly formed edges via geometric skipping at exact stationary
-///    birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`.
-///
-/// # Errors
-/// Returns [`SynthGraphError::InvalidParameter`] on invalid dimensions or
-/// out-of-range probabilities.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "matches dynamic SBM snapshot generator parameter surface"
-)]
-pub fn generate_temporal_snapshots_core(
+/// Validate a snapshot request before anything is allocated: dimensions,
+/// probabilities, then the size budget. Refuses more than [`MAX_SNAPSHOTS`]
+/// steps, a `(T, N)` label array above [`MAX_NODES`](crate::MAX_NODES), or more
+/// than [`MAX_TEMPORAL_EVENTS`] edges expected across all steps (each step holds
+/// the stationary densities `p_in`, `p_out` on balanced blocks).
+fn validate_snapshot_request(
     n_nodes: usize,
     n_communities: usize,
     n_steps: usize,
@@ -819,8 +812,7 @@ pub fn generate_temporal_snapshots_core(
     p_out: f64,
     p_stay: f64,
     label_switch_prob: f64,
-    seed: Option<u64>,
-) -> Result<TemporalSnapshotsResult, SynthGraphError> {
+) -> Result<(), SynthGraphError> {
     if n_nodes == 0 {
         return Err(SynthGraphError::InvalidParameter(
             "n_nodes must be >= 1".to_owned(),
@@ -848,6 +840,67 @@ pub fn generate_temporal_snapshots_core(
             )));
         }
     }
+    check_size("n_nodes", n_nodes)?;
+    if n_steps > MAX_SNAPSHOTS {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "n_steps ({n_steps}) exceeds MAX_SNAPSHOTS ({MAX_SNAPSHOTS})"
+        )));
+    }
+    check_size("n_nodes * n_steps", n_nodes.saturating_mul(n_steps))?;
+    let pairs = |size: usize| count_to_f64(size) * count_to_f64(size.saturating_sub(1)) / 2.0;
+    let base = n_nodes / n_communities;
+    let rem = n_nodes % n_communities;
+    let intra = count_to_f64(rem).mul_add(
+        pairs(base + 1),
+        count_to_f64(n_communities - rem) * pairs(base),
+    );
+    let inter = pairs(n_nodes) - intra;
+    let expected_edges = count_to_f64(n_steps) * p_in.mul_add(intra, p_out * inter);
+    if expected_edges > count_to_f64(MAX_TEMPORAL_EVENTS) {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "expected snapshot edge count across all steps (~{expected_edges:.0}) exceeds \
+             MAX_TEMPORAL_EVENTS ({MAX_TEMPORAL_EVENTS})"
+        )));
+    }
+    Ok(())
+}
+
+/// Generate a Markovian formation–dissolution dynamic SBM snapshot sequence.
+///
+/// At `t = 0`, samples an SBM with `(p_in, p_out)`. At each step `t = 1..n_steps`:
+/// 1. Optionally switches each node's community with probability `label_switch_prob`.
+/// 2. Retains each existing edge independently with probability `p_stay`.
+/// 3. Samples newly formed edges via geometric skipping at exact stationary
+///    birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`.
+///
+/// # Errors
+/// Returns [`SynthGraphError::InvalidParameter`] on invalid dimensions,
+/// out-of-range probabilities, more than [`MAX_SNAPSHOTS`] steps, `n_nodes` or
+/// `n_nodes * n_steps` above [`MAX_NODES`](crate::MAX_NODES), or more than
+/// [`MAX_TEMPORAL_EVENTS`] edges expected across all steps.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches dynamic SBM snapshot generator parameter surface"
+)]
+pub fn generate_temporal_snapshots_core(
+    n_nodes: usize,
+    n_communities: usize,
+    n_steps: usize,
+    p_in: f64,
+    p_out: f64,
+    p_stay: f64,
+    label_switch_prob: f64,
+    seed: Option<u64>,
+) -> Result<TemporalSnapshotsResult, SynthGraphError> {
+    validate_snapshot_request(
+        n_nodes,
+        n_communities,
+        n_steps,
+        p_in,
+        p_out,
+        p_stay,
+        label_switch_prob,
+    )?;
 
     let mut rng = seeded_rng(seed);
     let (mut labels, mut blocks) = balanced_blocks(n_nodes, n_communities);

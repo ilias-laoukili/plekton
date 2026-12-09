@@ -588,6 +588,8 @@ fn _plekton(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(graph_to_json, m)?)?;
     m.add_function(wrap_pyfunction!(json_to_graph, m)?)?;
     m.add_function(wrap_pyfunction!(generate_from_config, m)?)?;
+    // EventGraph.to_snapshot_graph refuses more windows than this before building any.
+    m.add("MAX_SNAPSHOTS", plekton::MAX_SNAPSHOTS)?;
 
     mixing_py::register(m)?;
     realistic_py::register(m)?;

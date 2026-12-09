@@ -22,7 +22,7 @@ use rand::Rng;
 use rand_distr::{Distribution, Geometric};
 
 use crate::{
-    sampling::{decode_upper_tri, seeded_rng},
+    sampling::{check_size, decode_upper_tri, seeded_rng},
     SynthGraphError,
 };
 
@@ -59,6 +59,7 @@ pub fn generate_bter_core(
     seed: Option<u64>,
 ) -> Result<BterResult, SynthGraphError> {
     let (deg_map, cc_map, n_nodes) = validate_bter_inputs(degree_counts, clustering_by_degree)?;
+    check_size("n_nodes", n_nodes)?;
     if n_nodes == 0 {
         return Ok(BterResult {
             n_nodes: 0,

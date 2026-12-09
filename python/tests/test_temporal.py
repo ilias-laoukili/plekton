@@ -12,6 +12,7 @@ import pytest
 from plekton import temporal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -268,3 +269,39 @@ def test_temporal_fit_and_regenerate_all_three_views() -> None:
     )
     fit_drift = temporal.fit_temporal_snapshots(sn_drift)
     assert fit_drift["label_switch_prob"] == pytest.approx(0.08, abs=0.03)
+
+
+_HUGE = 10**15  # above MAX_NODES: allocating per node or per step used to abort (B1)
+_TWO_EVENTS = np.array([[0, 1], [0, 1]], dtype=np.int64)
+_OVERSIZED: dict[str, tuple[Callable[[], object], str]] = {
+    "generate_coupled_signals n_steps": (
+        lambda: temporal.generate_coupled_signals(plekton.Graph([[0, 1]], n_nodes=10), _HUGE),
+        "MAX_NODES",
+    ),
+    "generate_temporal_snapshots n_steps": (
+        lambda: temporal.generate_temporal_snapshots(10, 1, _HUGE, p_in=0.1, p_out=0.1),
+        "MAX_SNAPSHOTS",
+    ),
+    "generate_temporal_events n_nodes": (
+        lambda: temporal.generate_temporal_events(_HUGE, 1, 1.0, rate=1e-30),
+        "MAX_NODES",
+    ),
+    # B9: 3 dense snapshots of 4000 nodes project 24 M edges, above MAX_TEMPORAL_EVENTS.
+    "generate_temporal_snapshots edges": (
+        lambda: temporal.generate_temporal_snapshots(4000, 1, 3, p_in=1.0, p_out=0.0, seed=1),
+        "MAX_TEMPORAL_EVENTS",
+    ),
+    # B9: two events 1e7 apart with a unit window would build 1e7 windows.
+    "EventGraph.to_snapshot_graph windows": (
+        lambda: temporal.EventGraph(_TWO_EVENTS, [0.0, 1e7], n_nodes=2).to_snapshot_graph(1.0),
+        "MAX_SNAPSHOTS",
+    ),
+}
+
+
+@pytest.mark.parametrize("request_name", list(_OVERSIZED))
+def test_oversized_temporal_requests_are_refused_before_allocating(request_name: str) -> None:
+    """Huge sizes raise ValueError up front instead of aborting the interpreter (B1, B9)."""
+    build, match = _OVERSIZED[request_name]
+    with pytest.raises(ValueError, match=match):
+        build()

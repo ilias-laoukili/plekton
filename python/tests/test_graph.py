@@ -193,6 +193,36 @@ def test_n_nodes_must_be_a_non_negative_integer(n_nodes: object) -> None:
         Graph([], n_nodes=n_nodes)
 
 
+_HUGE = 10**15  # above MAX_NODES: allocating per node used to abort the interpreter (B1)
+_HUGE_REQUESTS: dict[str, Callable[[], object]] = {
+    "generate_sbm": lambda: plekton.generate_sbm(_HUGE, 2, 0.0, 0.0),
+    "generate_csbm": lambda: plekton.generate_csbm(_HUGE, 2, 0.5, 0.0, 2, 1.0),
+    "generate_ba": lambda: plekton.generate_ba(_HUGE, m=1),
+    "mixing_graph": lambda: plekton.mixing_graph(_HUGE, mean_degree=1.0),
+    "generate_bter": lambda: plekton.generate_bter({0: _HUGE}),
+    "generate_bter 2**61": lambda: plekton.generate_bter({0: 2**61}),
+    "generate_hyperbolic": lambda: plekton.generate_hyperbolic(_HUGE, 1e-20),
+    "generate_hyperbolic 2**61": lambda: plekton.generate_hyperbolic(2**61, 1e-30),
+    "generate_agm_from_communities": lambda: plekton.generate_agm_from_communities(
+        [[0, 1]],
+        n_nodes=_HUGE,
+    ),
+    "generate_overlapping_sbm": lambda: plekton.generate_overlapping_sbm(
+        _HUGE,
+        2,
+        avg_memberships=1.0,
+        affiliation_strength=1e-30,
+    ),
+}
+
+
+@pytest.mark.parametrize("request_name", list(_HUGE_REQUESTS))
+def test_a_huge_node_count_is_refused_before_allocating(request_name: str) -> None:
+    """Above MAX_NODES every generator raises ValueError instead of aborting (B1)."""
+    with pytest.raises(ValueError, match="MAX_NODES"):
+        _HUGE_REQUESTS[request_name]()
+
+
 def test_parts_must_match_the_graph() -> None:
     """Labels, features and edge attributes must line up with nodes and edges."""
     with pytest.raises(ValueError, match="labels"):

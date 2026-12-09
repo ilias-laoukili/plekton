@@ -705,6 +705,8 @@ def test_py_typed_and_stubs_match_extension() -> None:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             top_defs.add(node.name)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            top_defs.add(node.target.id)  # module constants such as MAX_SNAPSHOTS
         elif isinstance(node, ast.ClassDef):
             top_defs.add(node.name)
             sub_defs[node.name] = {

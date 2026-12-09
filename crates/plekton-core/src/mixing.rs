@@ -52,7 +52,10 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, LogNormal, Normal};
 use serde::{Deserialize, Serialize};
 
-use crate::{sampling::seeded_rng, SynthGraphError};
+use crate::{
+    sampling::{check_size, seeded_rng},
+    SynthGraphError,
+};
 
 /// Maximum `n_blocks × n_blocks` entries allowed in undirected IPF tables
 /// (~128 MB per matrix), matching `plekton-fit`'s quadratic budget.
@@ -208,6 +211,7 @@ pub struct MixingGraph {
 /// target is outside `[0, 1]` or given for a directed graph, or a strength
 /// is malformed.
 pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, SynthGraphError> {
+    check_size("nodes", request.nodes)?;
     validate(request)?;
     let n = request.nodes;
     let mut rng = seeded_rng(request.seed);

@@ -39,6 +39,12 @@ def test_is_graphical_and_configuration_model_simple() -> None:
         null.configuration_model_simple([-1, 1])
 
 
+def test_configuration_model_simple_refuses_too_many_edges_up_front() -> None:
+    """20000 nodes of degree 19999 ask for 2e8 edges, above MAX_CONFIGURATION_EDGES (B9)."""
+    with pytest.raises(ValueError, match="MAX_CONFIGURATION_EDGES"):
+        null.configuration_model_simple([19999] * 20000, n_swaps=0, seed=1)
+
+
 def test_rewire_degree_preserving_keeps_exact_degrees_labels_and_x() -> None:
     """Maslov-Sneppen rewiring preserves exact node degrees, labels, features, and seed."""
     g = plekton.generate_csbm(60, 2, 0.85, 6.0, 4, 1.0, seed=7)

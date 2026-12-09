@@ -40,6 +40,7 @@ from plekton._graph import (
     trusted_graph,
 )
 from plekton._npz import read_npz_schema, write_npz
+from plekton._plekton import MAX_SNAPSHOTS
 from plekton._plekton import temporal as _ext
 from plekton._seed import resolve_seed
 
@@ -708,6 +709,31 @@ class EventGraph:
             directed=self._directed,
         )
 
+    def _window_range(
+        self,
+        stride: float,
+        t_start: float | None,
+        t_end: float | None,
+    ) -> tuple[float, float]:
+        """Return the checked ``[t0, t1]`` range, refused above ``MAX_SNAPSHOTS`` windows."""
+        t0 = (
+            float(self._timestamps[0])
+            if t_start is None
+            else _check_float_param("t_start", t_start)
+        )
+        t1 = float(self._timestamps[-1]) if t_end is None else _check_float_param("t_end", t_end)
+        if t1 < t0:
+            msg = f"invalid window range [{t0}, {t1}]"
+            raise ValueError(msg)
+        span = (t1 - t0) / stride
+        if span > MAX_SNAPSHOTS:
+            msg = (
+                f"[{t0}, {t1}] holds about {span:.0f} windows of step {stride}, more than "
+                f"MAX_SNAPSHOTS ({MAX_SNAPSHOTS}); use a larger step or a narrower t_start/t_end"
+            )
+            raise ValueError(msg)
+        return t0, t1
+
     def to_snapshot_graph(
         self,
         window_size: float,
@@ -718,7 +744,11 @@ class EventGraph:
         t_start: float | None = None,
         t_end: float | None = None,
     ) -> SnapshotGraph:
-        """Aggregate events into sliding/tumbling windows as a :class:`SnapshotGraph`."""
+        """Aggregate events into sliding/tumbling windows as a :class:`SnapshotGraph`.
+
+        At most ``MAX_SNAPSHOTS`` (1 000 000) windows: a longer range raises
+        :class:`ValueError` before any window is built.
+        """
         win = _check_float_param("window_size", window_size)
         if win <= 0.0:
             msg = f"window_size must be finite and > 0, got {window_size}"
@@ -740,15 +770,7 @@ class EventGraph:
                 directed=self._directed,
             )
 
-        t0 = (
-            float(self._timestamps[0])
-            if t_start is None
-            else _check_float_param("t_start", t_start)
-        )
-        t1 = float(self._timestamps[-1]) if t_end is None else _check_float_param("t_end", t_end)
-        if t1 < t0:
-            msg = f"invalid window range [{t0}, {t1}]"
-            raise ValueError(msg)
+        t0, t1 = self._window_range(stride, t_start, t_end)
 
         tumbling = stride == win
         starts_t: list[float] = []

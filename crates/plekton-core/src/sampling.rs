@@ -217,6 +217,25 @@ fn sample_inter_block(
 // and share their incidental scaffolding (RNG construction, DC-SBM θ, the
 // block-pair sampling loop, effective-homophily) rather than re-implementing it.
 
+/// Largest node count a generator accepts, checked before anything is allocated.
+///
+/// The temporal generators hold their node × step arrays (labels per snapshot,
+/// the signal tensor) to it too. One array this long already takes 800 MB at
+/// 8 bytes per value. A larger count is almost always a mistake, such as node
+/// ids that were never compacted, and allocating for it would abort the process
+/// instead of returning an error.
+pub const MAX_NODES: usize = 100_000_000;
+
+/// Refuse `size`, a node count or a temporal node × step size, above [`MAX_NODES`].
+pub fn check_size(what: &str, size: usize) -> Result<(), SynthGraphError> {
+    if size > MAX_NODES {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "{what} ({size}) exceeds MAX_NODES ({MAX_NODES})"
+        )));
+    }
+    Ok(())
+}
+
 /// Builds the generator PRNG: a `ChaCha8Rng` from a fixed `seed`
 /// (`seed_from_u64`) for reproducible output, or from OS entropy when `None`.
 /// Centralised so every backbone seeds identically — the load-bearing "same seed

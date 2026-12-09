@@ -56,18 +56,18 @@ pub use mixing::{
 pub use null_models::{
     configuration_model_simple, is_graphical, null_distribution, rewire_degree_preserving,
     rewire_degree_preserving_batch, summarise_null_samples, NullDistributionResult, NullMetric,
-    DEFAULT_SWAP_MULTIPLIER,
+    DEFAULT_SWAP_MULTIPLIER, MAX_CONFIGURATION_EDGES,
 };
 pub use output::{
     arrays_to_graph_output_v2, collect_edge_weights, collect_node_features, collect_node_labels,
     csbm_result_to_graph_output_v2, sbm_result_to_graph_output_v2,
 };
-pub use sampling::DegreeCorrection;
+pub use sampling::{DegreeCorrection, MAX_NODES};
 pub use sbm::{generate_sbm_core, generate_sbm_from_fit, BlockAssignment, BlockConnection, SbmFit};
 pub use temporal::{
     fit_hawkes_params_core, generate_coupled_signals_core, generate_temporal_events_core,
     generate_temporal_snapshots_core, CoupledSignalsResult, TemporalEventsResult,
-    TemporalSnapshotsResult, MAX_TEMPORAL_EVENTS,
+    TemporalSnapshotsResult, MAX_SNAPSHOTS, MAX_TEMPORAL_EVENTS,
 };
 pub use types::{
     CsbmCoreResult, EdgeJson, GraphOutput, Metadata, NodeJson, SbmCoreResult, GRAPH_SCHEMA_ID,

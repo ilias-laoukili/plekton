@@ -23,7 +23,10 @@ use plekton_metrics::count_to_f64;
 use rand::Rng;
 use rand_distr::{Distribution, Geometric, Pareto};
 
-use crate::{sampling::seeded_rng, SynthGraphError};
+use crate::{
+    sampling::{check_size, seeded_rng},
+    SynthGraphError,
+};
 
 /// Upper bound on total hyperbolic edges to protect against runaway allocation.
 pub const MAX_HYPERBOLIC_EDGES: usize = 50_000_000;
@@ -63,6 +66,7 @@ pub fn generate_hyperbolic_core(
     temperature: f64,
     seed: Option<u64>,
 ) -> Result<HyperbolicResult, SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     validate_hyperbolic_inputs(n_nodes, avg_degree, gamma, temperature)?;
 
     let expected_edges = 0.5 * count_to_f64(n_nodes) * avg_degree;
