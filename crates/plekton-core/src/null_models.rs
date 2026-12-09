@@ -80,16 +80,25 @@ impl NullMetric {
         n_nodes: usize,
         edges: &[(usize, usize)],
         labels: Option<&[usize]>,
-    ) -> Option<f64> {
-        match self {
+    ) -> Result<Option<f64>, SynthGraphError> {
+        Ok(match self {
             Self::Clustering => compute_clustering_coefficient(n_nodes, edges),
             Self::Transitivity => transitivity(n_nodes, edges),
             Self::Assortativity => degree_assortativity(n_nodes, edges),
-            Self::Homophily => labels.and_then(|l| compute_homophily(edges, l)),
+            Self::Homophily => labels
+                .map(|l| compute_homophily(edges, l))
+                .transpose()?
+                .flatten(),
             Self::NodeHomophily => labels.and_then(|l| node_homophily(n_nodes, edges, l)),
-            Self::AdjustedHomophily => labels.and_then(|l| adjusted_homophily(edges, l)),
-            Self::LabelInformativeness => labels.and_then(|l| label_informativeness(edges, l)),
-        }
+            Self::AdjustedHomophily => labels
+                .map(|l| adjusted_homophily(edges, l))
+                .transpose()?
+                .flatten(),
+            Self::LabelInformativeness => labels
+                .map(|l| label_informativeness(edges, l))
+                .transpose()?
+                .flatten(),
+        })
     }
 }
 
@@ -514,7 +523,7 @@ pub fn null_distribution(
 
     let canonical = validate_simple_undirected(n_nodes, edges)?;
     let swaps = n_swaps.unwrap_or_else(|| DEFAULT_SWAP_MULTIPLIER.saturating_mul(canonical.len()));
-    let observed = metric.evaluate(n_nodes, &canonical, labels);
+    let observed = metric.evaluate(n_nodes, &canonical, labels)?;
 
     let samples: Vec<Option<f64>> = (0..n_samples)
         .into_par_iter()
@@ -524,7 +533,7 @@ pub fn null_distribution(
             let rewired = maslov_sneppen_mix(&canonical, swaps, &mut rng);
             metric.evaluate(n_nodes, &rewired, labels)
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     Ok(summarise_null_samples(observed, samples))
 }

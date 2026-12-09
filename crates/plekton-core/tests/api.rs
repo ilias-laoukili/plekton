@@ -182,7 +182,7 @@ fn a_single_community_has_homophily_one_everywhere() -> Result<(), Box<dyn std::
         .map(|&(u, v)| Ok((usize::try_from(u)?, usize::try_from(v)?)))
         .collect::<Result<_, std::num::TryFromIntError>>()?;
     assert_eq!(
-        plekton_metrics::homophily::compute_homophily(&edges, &result.labels).map(f64::to_bits),
+        plekton_metrics::homophily::compute_homophily(&edges, &result.labels)?.map(f64::to_bits),
         Some(1.0_f64.to_bits())
     );
     Ok(())

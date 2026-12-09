@@ -26,7 +26,7 @@ use plekton_metrics::{
 
 let edges = [(0, 1), (1, 2), (2, 0)];
 let communities = [0, 0, 1];
-assert!(compute_homophily(&edges, &communities).is_some());
+assert!(matches!(compute_homophily(&edges, &communities), Ok(Some(_))));
 assert_eq!(compute_clustering_coefficient(3, &edges), Some(1.0));
 assert_eq!(density(3, edges.len()), Some(1.0));
 ```

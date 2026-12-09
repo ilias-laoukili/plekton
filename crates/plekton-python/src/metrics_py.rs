@@ -40,7 +40,8 @@ fn homophily<'py>(
 ) -> PyResult<Option<f64>> {
     let lbls = read_labels(&labels)?;
     let edge_pairs = read_edges(&edges, lbls.len())?;
-    Ok(py.allow_threads(|| compute_homophily(&edge_pairs, &lbls)))
+    py.allow_threads(|| compute_homophily(&edge_pairs, &lbls))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
@@ -69,7 +70,8 @@ fn adjusted_homophily<'py>(
 ) -> PyResult<Option<f64>> {
     let lbls = read_labels(&labels)?;
     let edge_pairs = read_edges(&edges, lbls.len())?;
-    Ok(py.allow_threads(|| compute_adjusted_homophily(&edge_pairs, &lbls)))
+    py.allow_threads(|| compute_adjusted_homophily(&edge_pairs, &lbls))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
@@ -80,7 +82,8 @@ fn label_informativeness<'py>(
 ) -> PyResult<Option<f64>> {
     let lbls = read_labels(&labels)?;
     let edge_pairs = read_edges(&edges, lbls.len())?;
-    Ok(py.allow_threads(|| compute_label_informativeness(&edge_pairs, &lbls)))
+    py.allow_threads(|| compute_label_informativeness(&edge_pairs, &lbls))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
@@ -186,7 +189,9 @@ fn attribute_mixing<'py>(
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let lbls = read_labels(&labels)?;
     let edge_pairs = read_edges(&edges, lbls.len())?;
-    let measured = py.allow_threads(|| compute_attribute_mixing(&edge_pairs, &lbls));
+    let measured = py
+        .allow_threads(|| compute_attribute_mixing(&edge_pairs, &lbls))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let Some(m) = measured else {
         return Ok(None);
     };

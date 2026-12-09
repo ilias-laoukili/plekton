@@ -25,3 +25,9 @@ pub enum SynthGraphError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
+
+impl From<plekton_metrics::MissingLabel> for SynthGraphError {
+    fn from(missing: plekton_metrics::MissingLabel) -> Self {
+        Self::InvalidParameter(missing.to_string())
+    }
+}

@@ -283,7 +283,7 @@ pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, Syn
 
     let mut mixing = BTreeMap::new();
     for (name, (names, per_node)) in &codes {
-        let measured = attribute_mixing(&edges, per_node);
+        let measured = attribute_mixing(&edges, per_node)?;
         let target = request.mixing.get(*name).map(|t| target_within(t, names));
         mixing.insert(
             (*name).to_string(),

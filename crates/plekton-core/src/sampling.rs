@@ -250,28 +250,26 @@ pub fn seeded_rng(seed: Option<u64>) -> ChaCha8Rng {
 ///
 /// The value comes from `plekton-metrics` — the one implementation the metric
 /// API uses too — reached without copying the edges. A negative endpoint, which
-/// no generator produces, is an error rather than a sentinel index.
+/// no generator produces, is an error rather than a sentinel index, and so is an
+/// endpoint without a label.
 ///
 /// # Errors
-/// [`SynthGraphError::InvalidParameter`] if an endpoint is negative.
+/// [`SynthGraphError::InvalidParameter`] if an endpoint is negative or has no label.
 pub fn edge_homophily(
     edges: &[(i64, i64)],
     labels: &[usize],
 ) -> Result<Option<f64>, SynthGraphError> {
     plekton_metrics::homophily::try_homophily_of(
-        edges
-            .iter()
-            .map(|&(src, dst)| -> Result<(usize, usize), (i64, i64)> {
-                match (usize::try_from(src), usize::try_from(dst)) {
-                    (Ok(u), Ok(v)) => Ok((u, v)),
-                    _ => Err((src, dst)),
-                }
-            }),
+        edges.iter().map(
+            |&(src, dst)| match (usize::try_from(src), usize::try_from(dst)) {
+                (Ok(u), Ok(v)) => Ok((u, v)),
+                _ => Err(SynthGraphError::InvalidParameter(format!(
+                    "edge ({src}, {dst}) has a negative endpoint"
+                ))),
+            },
+        ),
         labels,
     )
-    .map_err(|(src, dst)| {
-        SynthGraphError::InvalidParameter(format!("edge ({src}, {dst}) has a negative endpoint"))
-    })
 }
 
 /// How per-node degree correction θ is obtained.

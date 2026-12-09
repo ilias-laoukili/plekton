@@ -36,6 +36,8 @@ pub mod similarity;
 pub mod skipped;
 pub mod transitivity;
 
+use std::fmt;
+
 use rayon::prelude::*;
 
 /// `usize` count -> `f64`, exact for every count below 2^53.
@@ -51,6 +53,39 @@ use rayon::prelude::*;
 )]
 pub const fn count_to_f64(n: usize) -> f64 {
     n as f64
+}
+
+/// An edge endpoint with no entry in `labels`.
+///
+/// The label-based metrics ([`homophily::compute_homophily`],
+/// [`homophily::adjusted_homophily`], [`homophily::label_informativeness`] and
+/// [`mixing::attribute_mixing`]) return it rather than index past the slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingLabel {
+    /// The endpoint without a label.
+    pub node: usize,
+    /// `labels.len()`: the labelled nodes are `0..n_labels`.
+    pub n_labels: usize,
+}
+
+impl fmt::Display for MissingLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "edge references node {}, but labels cover only nodes 0..{}",
+            self.node, self.n_labels
+        )
+    }
+}
+
+impl std::error::Error for MissingLabel {}
+
+/// The label of `node`, or [`MissingLabel`] when `labels` has none.
+pub(crate) fn label_of(labels: &[usize], node: usize) -> Result<usize, MissingLabel> {
+    labels.get(node).copied().ok_or(MissingLabel {
+        node,
+        n_labels: labels.len(),
+    })
 }
 
 /// Build sorted, deduplicated undirected neighbour lists.

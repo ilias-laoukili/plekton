@@ -424,9 +424,11 @@ fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Me
         // Only meaningful with something to be homophilous *against*. `compute_homophily`
         // measures any labelling, a single kind included, where every relation is
         // trivially intra-kind and it says 1.0 — a degenerate measurement dressed as a
-        // finding. This guard is what keeps that case out.
+        // finding. This guard is what keeps that case out. Every endpoint is an entity,
+        // and `assignment` gives each one a kind, so `compute_homophily` cannot fail.
         type_homophily: (kind_index.len() >= 2)
-            .then(|| plekton_metrics::homophily::compute_homophily(edges, &assignment))
+            .then(|| plekton_metrics::homophily::compute_homophily(edges, &assignment).ok())
+            .flatten()
             .flatten(),
         top_hubs: top,
         isolated_entities: degree.iter().filter(|&&d| d == 0).count(),
