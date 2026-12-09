@@ -482,3 +482,13 @@ class temporal:  # noqa: N801 - mirrors PyO3 submodule name
         duration: float,
     ) -> tuple[float, float | None]:
         """Estimate exponential Hawkes ``(burstiness, hawkes_decay)`` via exact Ogata MLE."""
+
+    @staticmethod
+    def fit_hawkes_params_undirected(
+        n_nodes: int,
+        sources: NDArray[np.int64],
+        targets: NDArray[np.int64],
+        timestamps: NDArray[np.float64],
+        duration: float,
+    ) -> tuple[float, float | None]:
+        """Estimate Hawkes ``(burstiness, hawkes_decay)`` when events hide their initiator."""

@@ -10,8 +10,8 @@
 use ndarray::{Array1, Array2, Array3};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use plekton::{
-    fit_hawkes_params_core, generate_coupled_signals_core, generate_temporal_events_core,
-    generate_temporal_snapshots_core, SynthGraphError,
+    fit_hawkes_params_core, fit_hawkes_params_undirected_core, generate_coupled_signals_core,
+    generate_temporal_events_core, generate_temporal_snapshots_core, SynthGraphError,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
@@ -247,6 +247,36 @@ fn fit_hawkes_params(
         .map_err(map_err)
 }
 
+#[pyfunction]
+#[pyo3(signature = (n_nodes, sources, targets, timestamps, duration))]
+fn fit_hawkes_params_undirected(
+    py: Python<'_>,
+    n_nodes: usize,
+    sources: PyReadonlyArray1<'_, i64>,
+    targets: PyReadonlyArray1<'_, i64>,
+    timestamps: PyReadonlyArray1<'_, f64>,
+    duration: f64,
+) -> PyResult<(f64, Option<f64>)> {
+    let ends = |array: &PyReadonlyArray1<'_, i64>| -> PyResult<Vec<usize>> {
+        array
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("event ends must be C-contiguous"))?
+            .iter()
+            .map(|&id| {
+                usize::try_from(id)
+                    .map_err(|_| PyValueError::new_err(format!("negative node id {id}")))
+            })
+            .collect()
+    };
+    let edges: Vec<(usize, usize)> = ends(&sources)?.into_iter().zip(ends(&targets)?).collect();
+    let ts_vec = timestamps
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("timestamps must be C-contiguous"))?
+        .to_vec();
+    py.allow_threads(|| fit_hawkes_params_undirected_core(n_nodes, &edges, &ts_vec, duration))
+        .map_err(map_err)
+}
+
 pub fn register<'py>(
     py: Python<'py>,
     parent: &Bound<'py, PyModule>,
@@ -256,6 +286,7 @@ pub fn register<'py>(
     m.add_function(wrap_pyfunction!(generate_temporal_events, &m)?)?;
     m.add_function(wrap_pyfunction!(generate_temporal_snapshots, &m)?)?;
     m.add_function(wrap_pyfunction!(fit_hawkes_params, &m)?)?;
+    m.add_function(wrap_pyfunction!(fit_hawkes_params_undirected, &m)?)?;
     parent.add_submodule(&m)?;
     Ok(m)
 }

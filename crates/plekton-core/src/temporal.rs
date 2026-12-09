@@ -782,6 +782,70 @@ fn sample_inter_block(
     }
 }
 
+/// Keep block densities stationary after community switches.
+///
+/// A pair whose type changed (intra to inter or back) held density `p_old` and
+/// must now hold `p_new`. The coupling changes as few pairs as possible: when
+/// the density drops, each such edge survives with `p_new / p_old`; when it
+/// rises, each such pair gains an edge with `(p_new - p_old) / (1 - p_old)`,
+/// and an edge already there stays. `edges` stays sorted.
+fn retype_changed_pairs(
+    previous: &[usize],
+    labels: &[usize],
+    n_communities: usize,
+    p_in: f64,
+    p_out: f64,
+    rng: &mut impl Rng,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    let changed = |a: usize, b: usize| (previous[a] == previous[b]) != (labels[a] == labels[b]);
+    edges.retain(|&(a, b)| {
+        if !changed(a, b) {
+            return true;
+        }
+        let (p_old, p_new) = if labels[a] == labels[b] {
+            (p_out, p_in)
+        } else {
+            (p_in, p_out)
+        };
+        p_new >= p_old || rng.gen::<f64>() * p_old < p_new
+    });
+
+    // The rising side: pairs that became intra when p_in > p_out, else inter.
+    let to_intra = p_in > p_out;
+    let (p_old, p_new) = if to_intra {
+        (p_out, p_in)
+    } else {
+        (p_in, p_out)
+    };
+    if p_new <= p_old {
+        return;
+    }
+    let gain = (p_new - p_old) / (1.0 - p_old);
+    // Candidates for a switched node u: its new block mates (to intra) or its
+    // former block mates (to inter); a pair of two switched nodes is drawn once.
+    let side = if to_intra { labels } else { previous };
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); n_communities];
+    for (v, &c) in side.iter().enumerate() {
+        members[c].push(v);
+    }
+    let mut edge_set: HashSet<(usize, usize)> = edges.iter().copied().collect();
+    let mut drawn: HashSet<(usize, usize)> = HashSet::new();
+    for u in (0..labels.len()).filter(|&u| previous[u] != labels[u]) {
+        drawn.clear();
+        sample_inter_block(&[u], &members[side[u]], gain, rng, &mut drawn);
+        for &(a, b) in &drawn {
+            let v = if a == u { b } else { a };
+            let drawn_twice = previous[v] != labels[v] && v < u;
+            if v != u && changed(u, v) && !drawn_twice {
+                edge_set.insert((a, b));
+            }
+        }
+    }
+    *edges = edge_set.into_iter().collect();
+    edges.sort_unstable();
+}
+
 /// Compute birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`
 /// preserving exact stationary edge density `p` when taking the union of
 /// surviving edges (`p_stay`) with freshly sampled edges (`p_birth`).
@@ -868,7 +932,9 @@ fn validate_snapshot_request(
 /// Generate a Markovian formation–dissolution dynamic SBM snapshot sequence.
 ///
 /// At `t = 0`, samples an SBM with `(p_in, p_out)`. At each step `t = 1..n_steps`:
-/// 1. Optionally switches each node's community with probability `label_switch_prob`.
+/// 1. Optionally switches each node's community with probability `label_switch_prob`;
+///    pairs whose block type (intra/inter) changed are re-coupled to their new
+///    density so `(p_in, p_out)` stay stationary (see [`retype_changed_pairs`]).
 /// 2. Retains each existing edge independently with probability `p_stay`.
 /// 3. Samples newly formed edges via geometric skipping at exact stationary
 ///    birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`.
@@ -933,6 +999,7 @@ pub fn generate_temporal_snapshots_core(
     for _step in 1..n_steps {
         // Optional Markov community drift.
         if label_switch_prob > 0.0 && n_communities > 1 {
+            let previous = labels.clone();
             let mut changed = false;
             for lbl in &mut labels {
                 if rng.gen::<f64>() < label_switch_prob {
@@ -948,6 +1015,15 @@ pub fn generate_temporal_snapshots_core(
                 for (u, &c) in labels.iter().enumerate() {
                     blocks[c].push(u);
                 }
+                retype_changed_pairs(
+                    &previous,
+                    &labels,
+                    n_communities,
+                    p_in,
+                    p_out,
+                    &mut rng,
+                    &mut current_edges,
+                );
             }
         }
 
@@ -1073,7 +1149,125 @@ pub fn fit_hawkes_params_core(
     }
 
     let mean_rate = (count_to_f64(sources.len()) / (count_to_f64(n_nodes) * duration)).max(1e-6);
-    let ll_poisson = hawkes_log_likelihood(&per_node, duration, 0.0, mean_rate);
+    Ok(maximise_hawkes(sources.len(), mean_rate, |eta, decay| {
+        hawkes_log_likelihood(&per_node, duration, eta, decay)
+    }))
+}
+
+/// Estimate `(burstiness, hawkes_decay)` from an undirected event stream.
+///
+/// An undirected event `(x, y)` does not say which end started it. Each node
+/// runs its own Hawkes process; an event's intensity is `own_x + own_y` (targets
+/// drawn symmetrically), and the probability `own_x / (own_x + own_y)` that `x`
+/// started it, filtered forward in time, weights the excitation each end gains.
+/// A node's baseline rate is its incident rate minus the mean rate `M / (N T)`
+/// at which it receives events (floored at 1% of that rate). The search and the
+/// BIC selection are those of [`fit_hawkes_params_core`].
+///
+/// # Errors
+/// Returns [`SynthGraphError::InvalidParameter`] if lengths mismatch,
+/// `duration <= 0`, a node id is out of range, an event is a self-loop, or a
+/// timestamp is not finite.
+pub fn fit_hawkes_params_undirected_core(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    timestamps: &[f64],
+    duration: f64,
+) -> Result<(f64, Option<f64>), SynthGraphError> {
+    if edges.len() != timestamps.len() {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "edges length ({}) does not match timestamps length ({})",
+            edges.len(),
+            timestamps.len()
+        )));
+    }
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "duration must be finite and > 0, got {duration}"
+        )));
+    }
+    if edges.len() < 4 || n_nodes == 0 {
+        return Ok((0.0, None));
+    }
+
+    let t0 = timestamps[0];
+    let mut incident = vec![0_usize; n_nodes];
+    let mut events = Vec::with_capacity(edges.len());
+    for (&(x, y), &t) in edges.iter().zip(timestamps.iter()) {
+        if x >= n_nodes || y >= n_nodes {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "event ({x}, {y}) outside 0..{n_nodes}"
+            )));
+        }
+        if x == y {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "event ({x}, {y}) is a self-loop"
+            )));
+        }
+        if !t.is_finite() {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "non-finite timestamp {t}"
+            )));
+        }
+        incident[x] += 1;
+        incident[y] += 1;
+        events.push((x, y, (t - t0).max(0.0)));
+    }
+
+    let mean_rate = (count_to_f64(edges.len()) / (count_to_f64(n_nodes) * duration)).max(1e-6);
+    let own_rates: Vec<f64> = incident
+        .iter()
+        .map(|&count| (count_to_f64(count) / duration - mean_rate).max(0.01 * mean_rate))
+        .collect();
+    Ok(maximise_hawkes(edges.len(), mean_rate, |eta, decay| {
+        undirected_hawkes_log_likelihood(&events, &own_rates, duration, eta, decay)
+    }))
+}
+
+/// Log-likelihood of an undirected stream `(x, y, t)` (see
+/// [`fit_hawkes_params_undirected_core`]); `own_rates` are the per-node rates.
+fn undirected_hawkes_log_likelihood(
+    events: &[(usize, usize, f64)],
+    own_rates: &[f64],
+    duration: f64,
+    eta: f64,
+    beta: f64,
+) -> f64 {
+    let one_minus_eta = 1.0 - eta;
+    let alpha = eta * beta;
+    let mut excitation = vec![0.0_f64; own_rates.len()];
+    let mut last = vec![0.0_f64; own_rates.len()];
+    let mut ll = 0.0_f64;
+    let mut tail_sum = 0.0_f64;
+    for &(x, y, t) in events {
+        let ex = excitation[x] * (-beta * (t - last[x]).max(0.0)).exp();
+        let ey = excitation[y] * (-beta * (t - last[y]).max(0.0)).exp();
+        let own_x = alpha.mul_add(ex, own_rates[x] * one_minus_eta);
+        let own_y = alpha.mul_add(ey, own_rates[y] * one_minus_eta);
+        let lam = own_x + own_y;
+        if lam <= 0.0 || !lam.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        ll += lam.ln();
+        let started_by_x = own_x / lam;
+        excitation[x] = ex + started_by_x;
+        excitation[y] = ey + (1.0 - started_by_x);
+        last[x] = t;
+        last[y] = t;
+        tail_sum -= (-beta * (duration - t).max(0.0)).exp_m1();
+    }
+    let baseline = own_rates.iter().sum::<f64>() * one_minus_eta;
+    ll - baseline.mul_add(duration, eta * tail_sum)
+}
+
+/// Grid search, local refinement and BIC selection against Poisson shared by
+/// the directed and undirected Hawkes fits; `log_likelihood(eta, decay)`.
+fn maximise_hawkes(
+    n_events: usize,
+    mean_rate: f64,
+    log_likelihood: impl Fn(f64, f64) -> f64,
+) -> (f64, Option<f64>) {
+    let ll_poisson = log_likelihood(0.0, mean_rate);
 
     let eta_grid = [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.92];
     let beta_mults = [
@@ -1087,7 +1281,7 @@ pub fn fit_hawkes_params_core(
     for &eta in &eta_grid {
         for &mult in &beta_mults {
             let decay = mean_rate * mult;
-            let ll = hawkes_log_likelihood(&per_node, duration, eta, decay);
+            let ll = log_likelihood(eta, decay);
             if ll > best_ll {
                 best_ll = ll;
                 best_eta = eta;
@@ -1110,7 +1304,7 @@ pub fn fit_hawkes_params_core(
                     if !cand_decay.is_finite() || cand_decay <= 0.0 {
                         continue;
                     }
-                    let ll = hawkes_log_likelihood(&per_node, duration, cand_eta, cand_decay);
+                    let ll = log_likelihood(cand_eta, cand_decay);
                     if ll > best_ll {
                         best_ll = ll;
                         best_eta = cand_eta;
@@ -1124,11 +1318,11 @@ pub fn fit_hawkes_params_core(
     }
 
     // BIC threshold for 2 extra parameters (eta, decay) against homogeneous Poisson.
-    let bic_penalty = (2.0 * count_to_f64(sources.len()).ln()).max(5.991);
+    let bic_penalty = (2.0 * count_to_f64(n_events).ln()).max(5.991);
     if 2.0 * (best_ll - ll_poisson) > bic_penalty && best_eta > 0.0 {
-        Ok((best_eta, Some(best_decay)))
+        (best_eta, Some(best_decay))
     } else {
-        Ok((0.0, None))
+        (0.0, None)
     }
 }
 
@@ -1154,6 +1348,25 @@ mod tests {
                 .unwrap();
         assert_eq!(broken.signals_flat.len(), 3 * 10 * 2);
         assert_ne!(a.signals_flat, broken.signals_flat);
+    }
+
+    #[test]
+    fn undirected_hawkes_fit_recovers_burstiness() {
+        // B4: doubling undirected events onto both ends and multiplying by 2 gave 0.95.
+        let events =
+            generate_temporal_events_core(200, 2, 300.0, 0.5, 0.8, 0.8, None, None, false, Some(5))
+                .unwrap();
+        let (burstiness, decay) =
+            fit_hawkes_params_undirected_core(200, &events.edges, &events.timestamps, 300.0)
+                .unwrap();
+        assert!((burstiness - 0.8).abs() < 0.05, "burstiness {burstiness}");
+        assert!(decay.is_some());
+
+        let self_loop = fit_hawkes_params_undirected_core(3, &[(1, 1); 4], &[0.0; 4], 1.0);
+        assert!(matches!(
+            self_loop,
+            Err(SynthGraphError::InvalidParameter(_))
+        ));
     }
 
     #[test]

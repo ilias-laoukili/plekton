@@ -305,3 +305,68 @@ def test_oversized_temporal_requests_are_refused_before_allocating(request_name:
     build, match = _OVERSIZED[request_name]
     with pytest.raises(ValueError, match=match):
         build()
+
+
+@pytest.mark.parametrize("burstiness", [0.4, 0.8])
+def test_undirected_event_fit_recovers_burstiness(burstiness: float) -> None:
+    """B4: undirected streams were fitted at 0.48 for 0.4 and capped at 0.95 for 0.8."""
+    events = temporal.generate_temporal_events(
+        200,
+        2,
+        300.0,
+        rate=0.5,
+        burstiness=burstiness,
+        directed=False,
+        seed=3,
+    )
+    fitted = temporal.fit_temporal_events(events)["burstiness"]
+    assert fitted == pytest.approx(burstiness, abs=0.05)
+
+
+def _block_densities(snapshots: temporal.SnapshotGraph, n_communities: int) -> tuple[float, float]:
+    labels = np.asarray(snapshots.node_labels)
+    n = snapshots.n_nodes
+    p_in, p_out = [], []
+    for t in range(5, snapshots.n_steps):
+        edges, lab = snapshots[t].edges, labels[t]
+        same = lab[edges[:, 0]] == lab[edges[:, 1]]
+        sizes = np.bincount(lab, minlength=n_communities)
+        intra_pairs = float((sizes * (sizes - 1) / 2).sum())
+        p_in.append(same.sum() / intra_pairs)
+        p_out.append((~same).sum() / (n * (n - 1) / 2 - intra_pairs))
+    return float(np.mean(p_in)), float(np.mean(p_out))
+
+
+def test_snapshot_densities_stay_stationary_under_community_drift() -> None:
+    """B5: with label_switch_prob=0.1, p_in drifted to 0.039 and p_out to 0.011."""
+    snapshots = temporal.generate_temporal_snapshots(
+        600,
+        3,
+        40,
+        p_in=0.05,
+        p_out=0.005,
+        p_stay=0.7,
+        label_switch_prob=0.1,
+        seed=4,
+    )
+    p_in, p_out = _block_densities(snapshots, 3)
+    assert p_in == pytest.approx(0.05, abs=0.003)
+    assert p_out == pytest.approx(0.005, abs=0.0005)
+    # Persistence is measured on edges whose ends keep their community, so a
+    # fit -> generate round trip does not drift p_stay either.
+    assert temporal.fit_temporal_snapshots(snapshots)["p_stay"] == pytest.approx(0.7, abs=0.03)
+
+
+def test_snapshot_fit_accepts_static_labels() -> None:
+    """Labels of shape (n_nodes,) hold at every step (they raised IndexError)."""
+    snapshots = temporal.generate_temporal_snapshots(30, 2, 5, p_in=0.3, p_out=0.05, seed=1)
+    static = temporal.SnapshotGraph(
+        snapshots.edges,
+        snapshots.offsets,
+        snapshots.times,
+        n_nodes=30,
+        node_labels=np.asarray(snapshots.node_labels)[0],
+    )
+    fitted = temporal.fit_temporal_snapshots(static)
+    assert fitted["labels_provenance"] == "declared"
+    assert fitted["label_switch_prob"] == 0.0

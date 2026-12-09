@@ -644,22 +644,24 @@ const TEMPORAL_SNAPSHOT_EDGES: &[(usize, usize)] = &[
     (3, 5),
     (0, 1),
     (0, 2),
-    (0, 5),
-    (1, 2),
-    (1, 4),
-    (3, 4),
-    (3, 5),
-    (0, 1),
-    (0, 2),
+    (0, 4),
     (0, 5),
     (1, 2),
     (1, 4),
     (2, 4),
+    (3, 4),
     (3, 5),
+    (0, 1),
+    (0, 3),
+    (1, 2),
+    (1, 3),
+    (2, 4),
+    (2, 5),
+    (3, 4),
 ];
 
-const TEMPORAL_SNAPSHOT_OFFSETS: &[usize] = &[0, 6, 13, 20];
-const TEMPORAL_SNAPSHOT_LABELS: &[usize] = &[0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1];
+const TEMPORAL_SNAPSHOT_OFFSETS: &[usize] = &[0, 6, 15, 22];
+const TEMPORAL_SNAPSHOT_LABELS: &[usize] = &[0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1];
 
 #[test]
 fn temporal_generators_golden() -> Result<(), Box<dyn std::error::Error>> {

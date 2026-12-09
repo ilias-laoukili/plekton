@@ -1515,8 +1515,11 @@ def generate_temporal_snapshots(
     """Generate a Markovian formation-dissolution dynamic SBM snapshot sequence.
 
     Maintains stationary block densities ``(p_in, p_out)`` under edge persistence
-    ``p_stay in [0, 1]`` with optional node community drift ``label_switch_prob``.
-    Deterministic per ``seed``.
+    ``p_stay in [0, 1]`` with optional node community drift ``label_switch_prob``:
+    when a node switches community, the pairs whose block type changed are
+    re-coupled to their new density (an edge survives with ``p_new / p_old`` when
+    the density drops; a pair gains an edge with ``(p_new - p_old) / (1 - p_old)``
+    when it rises). Deterministic per ``seed``.
     """
     n = _check_int_param("n_nodes", n_nodes, minimum=1)
     k = _check_int_param("n_communities", n_communities, minimum=1)
@@ -1736,6 +1739,11 @@ def fit_temporal_events(
     graph), Hawkes ``(burstiness, hawkes_decay)`` via exact ``O(M)`` Ogata
     maximum likelihood with BIC selection against Poisson, and Perra ADN
     ``activity_exponent`` when per-node activity is overdispersed.
+
+    An undirected event does not say which end started it: each event counts
+    for its two ends in proportion to their current intensities (filtered
+    forward in time, targets assumed drawn symmetrically), an approximation of
+    the exact likelihood the directed case uses.
     """
     if not isinstance(event_graph, EventGraph):
         msg = f"fit_temporal_events expects an EventGraph, got {type(event_graph).__name__}"
@@ -1782,20 +1790,19 @@ def fit_temporal_events(
         )
         node_counts = np.bincount(sources, minlength=event_graph.n_nodes).astype(np.float64)
     else:
-        # Undirected canonical edges (u < v) hide the initiator; double into incident
-        # streams and correct the 1/2 superposition attenuation of branching ratio.
-        both_nodes = np.empty(2 * event_graph.n_events, dtype=np.int64)
-        both_nodes[0::2] = u
-        both_nodes[1::2] = v
-        both_ts = np.repeat(ts, 2)
-        eta_sup, hawkes_decay = _ext.fit_hawkes_params(
+        # Undirected canonical edges (u < v) hide the initiator: the fit weighs, for
+        # each event, the probability that either end started it.
+        burstiness, hawkes_decay = _ext.fit_hawkes_params_undirected(
             event_graph.n_nodes,
-            both_nodes,
-            np.ascontiguousarray(both_ts, dtype=np.float64),
+            np.ascontiguousarray(u, dtype=np.int64),
+            np.ascontiguousarray(v, dtype=np.int64),
+            np.ascontiguousarray(ts, dtype=np.float64),
             duration,
         )
-        burstiness = min(0.95, 2.0 * eta_sup) if eta_sup > 0.0 else 0.0
-        inc_counts = np.bincount(both_nodes, minlength=event_graph.n_nodes).astype(np.float64)
+        inc_counts = np.bincount(
+            np.concatenate((u, v)),
+            minlength=event_graph.n_nodes,
+        ).astype(np.float64)
         node_counts = np.maximum(
             0.0, inc_counts - float(event_graph.n_events) / event_graph.n_nodes
         )
@@ -1863,7 +1870,10 @@ def _resolve_snapshot_labels(
     n = snapshot_graph.n_nodes
     t_steps = snapshot_graph.n_steps
     if snapshot_graph.node_labels is not None:
-        return np.asarray(snapshot_graph.node_labels, dtype=np.int64), "declared", None
+        declared = np.asarray(snapshot_graph.node_labels, dtype=np.int64)
+        if declared.ndim == 1:  # static labels hold at every step
+            declared = np.broadcast_to(declared[None, :], (t_steps, n)).copy()
+        return declared, "declared", None
     used_seed = resolve_seed(seed)
     if snapshot_graph.total_edges > 0:
         union_edges = np.unique(snapshot_graph.edges, axis=0)
@@ -1913,8 +1923,10 @@ def fit_temporal_snapshots(
 
     Measures stationary block densities ``(p_in, p_out)``, exact empirical edge
     persistence ``p_stay = |E_t ∩ E_{t+1}| / |E_t|``, and community drift
-    ``label_switch_prob``. When ``node_labels`` is absent, detects a partition
-    on the aggregated union graph via seeded label propagation.
+    ``label_switch_prob``. Persistence counts only edges whose two ends keep
+    their community from ``t`` to ``t + 1``: a switch re-couples the other edges
+    to their new block density. When ``node_labels`` is absent, detects a
+    partition on the aggregated union graph via seeded label propagation.
     """
     if not isinstance(snapshot_graph, SnapshotGraph):
         msg = f"fit_temporal_snapshots expects a SnapshotGraph, got {type(snapshot_graph).__name__}"
@@ -1941,8 +1953,10 @@ def fit_temporal_snapshots(
         prev_set = _snapshot_edge_set(snapshot_graph, 0)
         for t in range(1, t_steps):
             curr_set = _snapshot_edge_set(snapshot_graph, t)
-            kept_total += len(prev_set & curr_set)
-            prev_total += len(prev_set)
+            stays = labels_per_step[t - 1] == labels_per_step[t]
+            settled = {e for e in prev_set if stays[e[0]] and stays[e[1]]}
+            kept_total += len(settled & curr_set)
+            prev_total += len(settled)
             prev_set = curr_set
     p_stay = float(np.clip(kept_total / prev_total, 0.0, 1.0)) if prev_total > 0 else 0.0
 
