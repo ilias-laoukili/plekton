@@ -348,5 +348,40 @@ fn graph_v2_variants_validate_and_roundtrip() -> TestResult {
         !validator.is_valid(&bad_weight),
         "weight 0.0 must violate graph.v2.schema.json"
     );
+
+    // 3. Producer metadata beyond the named keys, written after them in sorted
+    // order, and float64 features both round-trip exactly.
+    let mut with_extra = plekton::arrays_to_graph_output_v2(
+        2,
+        &[(0, 1)],
+        None,
+        Some((&[0.1, 1e-50], 1)),
+        None,
+        false,
+        None,
+    )?;
+    with_extra
+        .metadata
+        .extra
+        .insert("model".to_owned(), serde_json::json!("hyperbolic"));
+    with_extra
+        .metadata
+        .extra
+        .insert("gamma".to_owned(), serde_json::json!(2.5));
+    let text = serde_json::to_string(&with_extra)?;
+    let position = |key: &str| text.find(&format!("\"{key}\"")).ok_or("key not written");
+    assert!(position("metrics_skipped")? < position("gamma")?);
+    assert!(position("gamma")? < position("model")?);
+    check(
+        &validator,
+        &serde_json::from_str(&text)?,
+        "v2 graph with extra metadata",
+    )?;
+    let parsed: plekton::GraphOutput = serde_json::from_str(&text)?;
+    assert_eq!(parsed.metadata.extra, with_extra.metadata.extra);
+    assert_eq!(
+        plekton::collect_node_features(&parsed.nodes)?,
+        Some((1, vec![0.1, 1e-50]))
+    );
     Ok(())
 }

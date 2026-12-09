@@ -56,6 +56,37 @@ def test_signal_graph_without_edges_and_npz_roundtrip(tmp_path: Path) -> None:
         assert str(raw["plekton_version"].item()) == plekton.__version__
 
 
+def test_temporal_npz_load_save_cycle_is_byte_identical(tmp_path: Path) -> None:
+    """Loading a temporal ``.npz`` keeps its metadata as written, so re-saving it is identical."""
+    containers = [
+        temporal.SignalGraph(
+            plekton.Graph([[0, 1]], n_nodes=2, metadata={"g": 1}),
+            np.zeros((2, 3, 1)),
+            metadata={"src": "s"},
+        ),
+        temporal.EventGraph(
+            np.array([[0, 1], [1, 2]]),
+            [0.0, 1.0],
+            n_nodes=3,
+            metadata={"src": "e"},
+        ),
+        temporal.SnapshotGraph(
+            np.array([[0, 1], [1, 2]]),
+            [0, 1, 2],
+            [0.0, 1.0],
+            n_nodes=3,
+            metadata={"src": "n"},
+        ),
+    ]
+    for container in containers:
+        first, second = tmp_path / "first.npz", tmp_path / "second.npz"
+        container.save_npz(first)
+        back = type(container).from_npz(first)
+        assert dict(back.metadata) == dict(container.metadata)
+        back.save_npz(second)
+        assert first.read_bytes() == second.read_bytes()
+
+
 def test_event_graph_persistent_ids_conversions_and_npz_roundtrip(tmp_path: Path) -> None:
     """EventGraph preserves event_ids across slice_time, converts, and round-trips .npz."""
     eg = temporal.generate_temporal_events(

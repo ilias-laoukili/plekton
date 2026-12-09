@@ -20,7 +20,7 @@
     reason = "PyO3 hands #[pyfunction] owned PyReadonly array guards by value"
 )]
 
-use std::fs;
+use std::{collections::BTreeMap, fs};
 
 use ndarray::{Array1, Array2};
 use numpy::{
@@ -31,7 +31,7 @@ use plekton::{
     generate_ba_core, generate_csbm as generate_csbm_core, generate_from_config_native,
     generate_sbm_core, generate_sbm_from_fit as generate_sbm_from_fit_core, BlockAssignment,
     BlockConnection, CsbmConfig, CsbmCoreResult, DegreeCorrection, GraphOutput, SbmCoreResult,
-    SbmFit, SynthGraphError, GRAPH_SCHEMA_ID, GRAPH_SCHEMA_V2_ID,
+    SbmFit, SynthGraphError, GRAPH_SCHEMA_ID, GRAPH_SCHEMA_V2_ID, RESERVED_METADATA_KEYS,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -73,7 +73,7 @@ type CsbmArrays<'py> = (
 type GraphArrays<'py> = (
     Bound<'py, PyArray2<i64>>,
     Option<Bound<'py, PyArray1<i64>>>,
-    Option<Bound<'py, PyArray2<f32>>>,
+    Option<Bound<'py, PyArray2<f64>>>,
     Option<Bound<'py, PyArray1<f64>>>,
     bool,
     String,
@@ -83,7 +83,7 @@ type GraphArrays<'py> = (
 type ParsedGraph = (
     Array2<i64>,
     Option<Array1<i64>>,
-    Option<Array2<f32>>,
+    Option<Array2<f64>>,
     Option<Array1<f64>>,
     bool,
     String,
@@ -328,6 +328,7 @@ fn generate_csbm<'py>(
     weights=None,
     directed=false,
     seed=None,
+    metadata_json=None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -338,11 +339,12 @@ fn graph_to_json<'py>(
     edge_index: PyReadonlyArray2<'py, i64>,
     n_nodes: usize,
     labels: Option<PyReadonlyArray1<'py, i64>>,
-    x: Option<PyReadonlyArray2<'py, f32>>,
+    x: Option<PyReadonlyArray2<'py, f64>>,
     path: Option<&str>,
     weights: Option<PyReadonlyArray1<'py, f64>>,
     directed: bool,
     seed: Option<u64>,
+    metadata_json: Option<&str>,
 ) -> PyResult<String> {
     let ei_view = edge_index.as_array();
     if ei_view.nrows() != 2 {
@@ -363,7 +365,7 @@ fn graph_to_json<'py>(
         .as_ref()
         .map(|arr| arr.as_array().iter().copied().collect());
 
-    let x_owned: Option<(Vec<f32>, usize)> = match x {
+    let x_owned: Option<(Vec<f64>, usize)> = match x {
         Some(ref arr) => {
             let x_view = arr.as_array();
             let feat_dim = x_view.ncols();
@@ -373,7 +375,7 @@ fn graph_to_json<'py>(
                     x_view.nrows()
                 )));
             }
-            let flat: Vec<f32> = x_view.iter().copied().collect();
+            let flat: Vec<f64> = x_view.iter().copied().collect();
             Some((flat, feat_dim))
         }
         None => None,
@@ -398,7 +400,7 @@ fn graph_to_json<'py>(
             raw_edges.sort_unstable();
             raw_edges.dedup();
         }
-        let graph = arrays_to_graph_output_v2(
+        let mut graph = arrays_to_graph_output_v2(
             n_nodes,
             &raw_edges,
             labels_usize.as_deref(),
@@ -407,6 +409,9 @@ fn graph_to_json<'py>(
             directed,
             seed,
         )?;
+        if let Some(metadata_json) = metadata_json {
+            attach_extra_metadata(&mut graph, metadata_json)?;
+        }
         let json = serde_json::to_string_pretty(&graph).map_err(SynthGraphError::Serialization)?;
         if let Some(out_path) = path_owned {
             fs::write(out_path, &json).map_err(SynthGraphError::Io)?;
@@ -414,6 +419,29 @@ fn graph_to_json<'py>(
         Ok(json)
     })
     .map_err(err)
+}
+
+/// Copy a graph's own metadata, a JSON object, into `graph.metadata.extra`.
+///
+/// Keys with a field of their own are the writer's to fill and are left out,
+/// except a string `feature_schema`, which fills its field.
+fn attach_extra_metadata(
+    graph: &mut GraphOutput,
+    metadata_json: &str,
+) -> Result<(), SynthGraphError> {
+    let mut extra: BTreeMap<String, serde_json::Value> = serde_json::from_str(metadata_json)?;
+    match extra.remove("feature_schema") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(name)) => graph.metadata.feature_schema = Some(name),
+        Some(other) => {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "metadata feature_schema must be a string, got {other}"
+            )));
+        }
+    }
+    extra.retain(|key, _| !RESERVED_METADATA_KEYS.contains(&key.as_str()));
+    graph.metadata.extra = extra;
+    Ok(())
 }
 
 // ─── JSON input ──────────────────────────────────────────────────────────────
@@ -438,8 +466,13 @@ fn json_to_graph<'py>(py: Python<'py>, json_str: &str) -> PyResult<GraphArrays<'
 }
 
 fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
-    let graph: GraphOutput =
+    let mut graph: GraphOutput =
         serde_json::from_str(json_str).map_err(|error| format!("JSON parse error: {error}"))?;
+    // Only v1's deprecated `clustering_coeff` can land here; it is ignored on read.
+    graph
+        .metadata
+        .extra
+        .retain(|key, _| !RESERVED_METADATA_KEYS.contains(&key.as_str()));
     let is_v1 = match graph.metadata.schema.as_str() {
         GRAPH_SCHEMA_ID => true,
         GRAPH_SCHEMA_V2_ID => false,
@@ -483,7 +516,7 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
         .map_err(|error| error.to_string())?
         .map(|(feat_dim, flat)| {
             if flat.iter().any(|v| !v.is_finite()) {
-                return Err("x contains non-finite feature values (e.g. f32 overflow)".to_owned());
+                return Err("x contains non-finite feature values".to_owned());
             }
             Array2::from_shape_vec((graph.nodes.len(), feat_dim), flat)
                 .map_err(|error| format!("x shape error: {error}"))

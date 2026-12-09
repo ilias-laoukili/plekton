@@ -45,7 +45,7 @@ fn sbm_dc_equal_communities_and_nodes() -> Result<(), Box<dyn std::error::Error>
 
 /// Test helper — builds a [`NodeJson`] inline so the feature-validation
 /// tests can keep their fixtures terse.
-const fn make_node(id: usize, community: usize, features: Option<Vec<f32>>) -> NodeJson {
+const fn make_node(id: usize, community: usize, features: Option<Vec<f64>>) -> NodeJson {
     NodeJson {
         id,
         community: Some(community),
@@ -387,8 +387,10 @@ fn csbm_json_round_trip_preserves_features() -> Result<(), Box<dyn std::error::E
             .iter()
             .enumerate()
         {
-            assert!(
-                (feats[feat_idx] - orig).abs() < 1e-6,
+            // Bit for bit: features travel as f64, and f32 → f64 is exact.
+            assert_eq!(
+                feats[feat_idx].to_bits(),
+                f64::from(orig).to_bits(),
                 "feature [{node_idx},{feat_idx}]: got {}, expected {orig}",
                 feats[feat_idx]
             );
@@ -942,13 +944,13 @@ fn mixing_rejects_nan_strength_and_unmatched_directed_matrix() {
 
 #[test]
 fn arrays_to_graph_output_refuses_non_canonical_edges_and_nan_features() {
-    let undirected = |edges: &[(i64, i64)], x: Option<(&[f32], usize)>| {
+    let undirected = |edges: &[(i64, i64)], x: Option<(&[f64], usize)>| {
         plekton::arrays_to_graph_output_v2(2, edges, Some(&[0, 1]), x, None, false, None)
     };
     assert!(undirected(&[(0, 0)], None).is_err());
     assert!(undirected(&[(1, 0)], None).is_err());
     assert!(undirected(&[(0, 1), (0, 1)], None).is_err());
-    assert!(undirected(&[(0, 1)], Some((&[f32::NAN, 1.0], 1))).is_err());
+    assert!(undirected(&[(0, 1)], Some((&[f64::NAN, 1.0], 1))).is_err());
 }
 
 #[test]

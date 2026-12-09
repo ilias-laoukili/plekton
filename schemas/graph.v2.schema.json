@@ -11,7 +11,9 @@
   ],
   "properties": {
     "metadata": {
+      "description": "Graph-level fields. Any key not listed below is producer metadata (a generator's parameters, for instance): written after the listed keys in sorted order and preserved on read.",
       "type": "object",
+      "additionalProperties": true,
       "required": [
         "schema",
         "plekton_version",
@@ -138,6 +140,7 @@
             "minimum": 0
           },
           "features": {
+            "description": "Node feature vector, written as float64: each value is the shortest decimal that reads back to the same double.",
             "type": [
               "array",
               "null"

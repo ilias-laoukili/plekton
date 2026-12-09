@@ -54,7 +54,7 @@ from plekton._generators import (
     generate_sbm,
     generate_sbm_from_fit,
 )
-from plekton._graph import Graph
+from plekton._graph import Graph, thaw_metadata
 from plekton._plekton import generate_from_config as _generate_from_config
 from plekton._plekton import (
     graph_to_json as _graph_to_json,
@@ -92,9 +92,14 @@ def to_json(
     """Serialise a :class:`Graph` into canonical ``plekton.graph/v2`` JSON.
 
     The document preserves ``directed`` arcs, positive ``weights``, optional node
-    ``labels`` (omitting ``community`` on unlabelled graphs), and stamps
-    ``metadata.plekton_version`` for provenance. :meth:`Graph.from_json` still
-    reads ``plekton.graph/v1`` documents, but plekton no longer writes them.
+    ``labels`` (omitting ``community`` on unlabelled graphs), node features ``x``
+    as float64, and stamps ``metadata.plekton_version`` for provenance. Every
+    other ``graph.metadata`` key (a generator's parameters, for instance) is
+    written after the computed ones, in sorted order, and :meth:`Graph.from_json`
+    reads it back; it must be JSON-serialisable. Keys the format defines itself
+    (``n_nodes``, ``homophily``, ``metrics_skipped``...) are recomputed from the
+    graph. :meth:`Graph.from_json` still reads ``plekton.graph/v1`` documents,
+    but plekton no longer writes them.
     """
     if not isinstance(graph, Graph):
         msg = (
@@ -110,7 +115,8 @@ def to_json(
         )
         raise ValueError(msg)
 
-    x = None if graph.x is None else np.ascontiguousarray(graph.x, dtype=np.float32)
+    x = None if graph.x is None else np.ascontiguousarray(graph.x, dtype=np.float64)
+    metadata_json = json.dumps(thaw_metadata(graph.metadata), sort_keys=True, allow_nan=False)
     out_path = None if path is None else str(path)
     raw_seed = graph.metadata.get("seed")
     seed = (
@@ -129,6 +135,7 @@ def to_json(
             graph.weights,
             graph.directed,
             seed,
+            metadata_json,
         ),
     )
 

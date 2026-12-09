@@ -531,9 +531,14 @@ class Graph:
 
         Node ids must be ``0..n_nodes`` in order. The edges are validated like any
         other input, and the document's ``metadata`` becomes ``Graph.metadata``.
+        Features read as float64 from ``v2`` and as float32, the dtype ``v1`` was
+        written from, from ``v1``.
         """
         edges, labels, x, weights, directed, metadata_json = _json_to_graph(coerce_graph_json(doc))
         metadata: dict[str, Any] = json.loads(metadata_json)
+        if x is not None and metadata.get("schema") == "plekton.graph/v1":
+            with np.errstate(over="ignore"):  # an overflow becomes inf, which Graph refuses
+                x = x.astype(np.float32)
         n_nodes = int(metadata["n_nodes"])
         return cls(
             edges,
@@ -549,7 +554,7 @@ class Graph:
     def from_npz(cls, path: str | Path) -> Graph:
         """Load a ``plekton.graph/v2`` ``.npz`` archive written by :meth:`save_npz`."""
         with np.load(Path(path), allow_pickle=False) as archive:
-            _, producer_version = read_npz_schema(archive, "plekton.graph/v2")
+            read_npz_schema(archive, "plekton.graph/v2")
             n_nodes = int(archive["n_nodes"].item())
             directed = bool(archive["directed"].item())
             edges = np.asarray(archive["edges"], dtype=np.int64)
@@ -572,8 +577,6 @@ class Graph:
                 msg = f"metadata_json must decode to a dict, got {type(raw_meta).__name__}"
                 raise TypeError(msg)
             meta: dict[str, Any] = raw_meta
-            if producer_version is not None and "plekton_version" not in meta:
-                meta["plekton_version"] = producer_version
         return cls(
             edges,
             n_nodes=n_nodes,

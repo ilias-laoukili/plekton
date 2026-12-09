@@ -445,7 +445,7 @@ class SignalGraph:
     def from_npz(cls, path: str | Path) -> SignalGraph:
         """Load a ``plekton.signal-graph/v1`` ``.npz`` archive."""
         with np.load(Path(path), allow_pickle=False) as archive:
-            _, producer_version = read_npz_schema(archive, SIGNAL_GRAPH_SCHEMA)
+            read_npz_schema(archive, SIGNAL_GRAPH_SCHEMA)
             n_nodes = int(archive["n_nodes"].item())
             directed = bool(archive["directed"].item())
             edges = np.asarray(archive["edges"], dtype=np.int64)
@@ -461,8 +461,6 @@ class SignalGraph:
             }
             g_meta = _decode_metadata_json(archive, "graph_metadata_json")
             meta = _decode_metadata_json(archive, "metadata_json")
-            if producer_version is not None and "plekton_version" not in meta:
-                meta["plekton_version"] = producer_version
             signals = np.asarray(archive["signals"])
             times = np.asarray(archive["times"], dtype=np.float64)
         graph = Graph(
@@ -847,7 +845,7 @@ class EventGraph:
     def from_npz(cls, path: str | Path) -> EventGraph:
         """Load a ``plekton.event-graph/v1`` ``.npz`` archive."""
         with np.load(Path(path), allow_pickle=False) as archive:
-            _, producer_version = read_npz_schema(archive, EVENT_GRAPH_SCHEMA)
+            read_npz_schema(archive, EVENT_GRAPH_SCHEMA)
             n_nodes = int(archive["n_nodes"].item())
             directed = bool(archive["directed"].item())
             event_ids = np.asarray(archive["event_ids"], dtype=np.int64)
@@ -864,8 +862,6 @@ class EventGraph:
                 if k.startswith("event_attr__")
             }
             meta = _decode_metadata_json(archive, "metadata_json")
-            if producer_version is not None and "plekton_version" not in meta:
-                meta["plekton_version"] = producer_version
         return cls(
             edges,
             timestamps,
@@ -1284,7 +1280,7 @@ class SnapshotGraph:
     def from_npz(cls, path: str | Path) -> SnapshotGraph:
         """Load a ``plekton.snapshot-graph/v1`` ``.npz`` archive."""
         with np.load(Path(path), allow_pickle=False) as archive:
-            _, producer_version = read_npz_schema(archive, SNAPSHOT_GRAPH_SCHEMA)
+            read_npz_schema(archive, SNAPSHOT_GRAPH_SCHEMA)
             n_nodes = int(archive["n_nodes"].item())
             directed = bool(archive["directed"].item())
             times = np.asarray(archive["times"], dtype=np.float64)
@@ -1300,8 +1296,6 @@ class SnapshotGraph:
                 else None
             )
             meta = _decode_metadata_json(archive, "metadata_json")
-            if producer_version is not None and "plekton_version" not in meta:
-                meta["plekton_version"] = producer_version
         return cls(
             edges,
             offsets,

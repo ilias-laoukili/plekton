@@ -40,8 +40,8 @@ def to_pyg(graph: Graph | GraphInput, *, drop_edge_attrs: bool = False) -> Data:
     with :meth:`plekton.Graph.from_json`. Undirected graphs list every edge in
     both directions in ``edge_index`` (and duplicate ``edge_weight`` to match);
     directed graphs store one column per arc. ``y`` is attached when labels are
-    present, ``x`` when features are present, and ``edge_weight`` when
-    ``weights`` are present.
+    present, ``x`` when features are present (cast to float32, PyG's convention),
+    and ``edge_weight`` when ``weights`` are present.
     """
     if isinstance(graph, Graph):
         if graph.edge_attrs and not drop_edge_attrs:

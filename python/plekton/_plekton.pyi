@@ -118,11 +118,12 @@ def graph_to_json(
     edge_index: NDArray[np.int64],
     n_nodes: int,
     labels: NDArray[np.int64] | None = None,
-    x: NDArray[np.float32] | None = None,
+    x: NDArray[np.float64] | None = None,
     path: str | None = None,
     weights: NDArray[np.float64] | None = None,
     directed: bool = False,
     seed: int | None = None,
+    metadata_json: str | None = None,
 ) -> str:
     """Serialise a graph into canonical ``plekton.graph/v2`` JSON."""
 
@@ -131,7 +132,7 @@ def json_to_graph(
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.int64] | None,
-    NDArray[np.float32] | None,
+    NDArray[np.float64] | None,
     NDArray[np.float64] | None,
     bool,
     str,

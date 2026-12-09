@@ -501,22 +501,29 @@ def test_uint64_overflow_and_non_bool_directed_are_rejected() -> None:
 
 
 def test_from_json_validates_schema_feature_overflow_and_community_range(tmp_path: Path) -> None:
-    """from_json rejects wrong schema, f32-overflowing features, and i64-overflowing communities."""
+    """from_json rejects wrong schema, overflowing features, and i64-overflowing communities."""
     base = json.loads(plekton.to_json(Graph(np.array([[0, 1]], dtype=np.int64), n_nodes=2)))
 
     bad_schema = {**base, "metadata": {**base["metadata"], "schema": "plekton.other/v9"}}
     with pytest.raises(ValueError, match="schema"):
         Graph.from_json(json.dumps(bad_schema))
 
-    bad_feat = {
+    big_feat = {
         **base,
         "nodes": [
             {"id": 0, "community": 0, "features": [1e39]},
             {"id": 1, "community": 0, "features": [1.0]},
         ],
     }
+    # Beyond float32 but a double: v2 keeps it, v1 (written from float32) cannot hold it.
+    v2_x = Graph.from_json(json.dumps(big_feat)).x
+    assert v2_x is not None
+    assert v2_x[0, 0] == 1e39
+    v1_feat = {**big_feat, "metadata": {**base["metadata"], "schema": "plekton.graph/v1"}}
     with pytest.raises(ValueError, match="finite"):
-        Graph.from_json(json.dumps(bad_feat))
+        Graph.from_json(json.dumps(v1_feat))
+    with pytest.raises(ValueError, match="out of range"):
+        Graph.from_json(json.dumps(big_feat).replace("1e+39", "1e400"))
 
     bad_comm = {
         **base,
@@ -608,6 +615,47 @@ def test_v2_json_preserves_unlabelled_weighted_directed_and_seed() -> None:
     assert isinstance(out["metadata"]["seed"], int)
 
 
+def test_v2_json_keeps_generator_metadata_in_sorted_order() -> None:
+    """Generator metadata survives to_json / from_json, written after the computed keys."""
+    g = plekton.generate_hyperbolic(200, 4.0, include_coords=True, seed=1)
+    text = plekton.to_json(g)
+    doc = json.loads(text)
+    assert list(doc["metadata"])[-5:] == ["avg_degree", "gamma", "model", "mu", "temperature"]
+    back = Graph.from_json(text)
+    assert {key: back.metadata[key] for key in g.metadata} == dict(g.metadata)
+    assert plekton.to_json(back) == text
+    doc["metadata"]["model"] = "x"
+    assert Graph.from_json(doc).metadata["model"] == "x"
+    with pytest.raises(ValueError, match="feature_schema"):
+        plekton.to_json(Graph(EDGES, n_nodes=4, metadata={"feature_schema": 5}))
+    named = Graph(EDGES, n_nodes=4, metadata={"feature_schema": "xy"})
+    assert json.loads(plekton.to_json(named))["metadata"]["feature_schema"] == "xy"
+
+
+def test_v2_json_round_trips_features_and_weights_bit_for_bit() -> None:
+    """Features are written as float64 and weights read back exactly, without 1-ulp drift."""
+    x = np.array([[0.1], [1e-50], [16777217.0], [1e300]])
+    weights = [903.8864378145753, 0.12083969545202869, 217.70637637688162]
+    g = Graph([[0, 1], [1, 2], [2, 3]], n_nodes=4, x=x, weights=weights)
+    back = Graph.from_json(plekton.to_json(g))
+    assert back.x is not None
+    assert back.x.dtype == np.float64
+    np.testing.assert_array_equal(back.x, x)
+    np.testing.assert_array_equal(back.weights, weights)
+    v1 = {
+        "metadata": {"schema": "plekton.graph/v1", "n_nodes": 2, "n_edges": 1, "homophily": 1.0},
+        "nodes": [
+            {"id": 0, "community": 0, "features": [0.1]},
+            {"id": 1, "community": 0, "features": [2.5]},
+        ],
+        "edges": [{"source": 0, "target": 1}],
+    }
+    v1_x = Graph.from_json(v1).x
+    assert v1_x is not None
+    assert v1_x.dtype == np.float32
+    np.testing.assert_array_equal(v1_x, np.array([[0.1], [2.5]], dtype=np.float32))
+
+
 def test_npz_roundtrip_is_deterministic_and_signed(tmp_path: Path) -> None:
     """Graph.save_npz / Graph.from_npz are byte-identical and carry the schema and version."""
     g = Graph(
@@ -635,5 +683,23 @@ def test_npz_roundtrip_is_deterministic_and_signed(tmp_path: Path) -> None:
     np.testing.assert_array_equal(back.x, g.x)
     np.testing.assert_array_equal(back.weights, g.weights)
     np.testing.assert_array_equal(back.edge_attrs["tag"], g.edge_attrs["tag"])
-    assert back.metadata["seed"] == 42
-    assert back.metadata["plekton_version"] == plekton.__version__
+    # plekton_version is provenance in the header, never copied into metadata,
+    # so a load-save cycle rewrites the same bytes.
+    assert dict(back.metadata) == {"seed": 42}
+    p3 = tmp_path / "g3.npz"
+    back.save_npz(p3)
+    assert p3.read_bytes() == p1.read_bytes()
+
+
+def test_failed_save_npz_leaves_the_existing_file_intact(tmp_path: Path) -> None:
+    """A save that fails midway keeps the old file and leaves no partial archive."""
+    target = tmp_path / "x.npz"
+    Graph(EDGES, n_nodes=4).save_npz(target)
+    before = target.read_bytes()
+    bad = Graph([[0, 1]], n_nodes=2, edge_attrs={"o": np.array([object()], dtype=object)})
+    with pytest.raises(ValueError, match="allow_pickle"):
+        bad.save_npz(target)
+    assert target.read_bytes() == before
+    with pytest.raises(ValueError, match="allow_pickle"):
+        bad.save_npz(tmp_path / "new.npz")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["x.npz"]

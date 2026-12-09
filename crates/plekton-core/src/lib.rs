@@ -71,5 +71,5 @@ pub use temporal::{
 };
 pub use types::{
     CsbmCoreResult, EdgeJson, GraphOutput, Metadata, NodeJson, SbmCoreResult, GRAPH_SCHEMA_ID,
-    GRAPH_SCHEMA_V2_ID, PLEKTON_VERSION,
+    GRAPH_SCHEMA_V2_ID, PLEKTON_VERSION, RESERVED_METADATA_KEYS,
 };

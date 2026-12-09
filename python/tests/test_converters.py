@@ -405,7 +405,7 @@ class TestToNetworkx:
                 np.array([[0], [1]], dtype=np.int64),
                 2,
                 np.array([0, 1], dtype=np.int64),
-                nan_x,
+                nan_x.astype(np.float64),
                 None,
             )
 

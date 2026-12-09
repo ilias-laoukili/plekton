@@ -181,6 +181,7 @@ fn assemble_graph_output_v2(
             density,
             assortativity,
             feature_schema: None,
+            extra: std::collections::BTreeMap::new(),
         },
         nodes,
         edges,
@@ -189,7 +190,7 @@ fn assemble_graph_output_v2(
 
 fn build_nodes_json(
     n_nodes: usize,
-    x_flat: Option<(&[f32], usize)>,
+    x_flat: Option<(&[f64], usize)>,
     mut community_for: impl FnMut(usize) -> Option<usize>,
 ) -> Result<Vec<NodeJson>, SynthGraphError> {
     match x_flat {
@@ -287,7 +288,7 @@ pub fn arrays_to_graph_output_v2(
     n_nodes: usize,
     edges: &[(i64, i64)],
     labels: Option<&[usize]>,
-    x_flat: Option<(&[f32], usize)>,
+    x_flat: Option<(&[f64], usize)>,
     weights: Option<&[f64]>,
     directed: bool,
     seed: Option<u64>,
@@ -360,9 +361,12 @@ pub fn sbm_result_to_graph_output_v2(result: &SbmCoreResult, seed: Option<u64>) 
 pub fn csbm_result_to_graph_output_v2(result: &CsbmCoreResult, seed: Option<u64>) -> GraphOutput {
     let nodes = (0..result.n_nodes)
         .map(|node_idx| {
-            let feats: Vec<f32> = result.x_flat
+            // f32 → f64 is exact: the JSON carries the generator's values bit for bit.
+            let feats: Vec<f64> = result.x_flat
                 [node_idx * result.feat_dim..(node_idx + 1) * result.feat_dim]
-                .to_vec();
+                .iter()
+                .map(|&value| f64::from(value))
+                .collect();
             NodeJson {
                 id: node_idx,
                 community: Some(result.labels[node_idx]),
@@ -465,7 +469,7 @@ pub fn collect_edge_weights(
 /// the per-node feature vectors differ in length.
 pub fn collect_node_features(
     nodes: &[NodeJson],
-) -> Result<Option<(usize, Vec<f32>)>, SynthGraphError> {
+) -> Result<Option<(usize, Vec<f64>)>, SynthGraphError> {
     // Validate every node before allocating the flat buffer so malformed input
     // cannot force an out-of-memory reservation from one oversized node.
     let Some(feat_dim) = nodes
@@ -498,7 +502,7 @@ pub fn collect_node_features(
             nodes.len()
         ))
     })?;
-    let mut flat: Vec<f32> = Vec::with_capacity(total);
+    let mut flat: Vec<f64> = Vec::with_capacity(total);
     for node in nodes {
         if let Some(feats) = &node.features {
             flat.extend_from_slice(feats);

@@ -29,7 +29,8 @@ repository   = "https://github.com/ilias-laoukili/plekton"
 
 [workspace.dependencies]
 serde      = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: f64 values (weights, features, metadata) read back bit for bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror  = "1"
 
 [workspace.lints.clippy]

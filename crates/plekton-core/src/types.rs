@@ -3,6 +3,8 @@
 //! Serializable graph DTOs (the JSON contract) and the pure-Rust generator
 //! result types shared by the JSON and `PyG` output paths.
 
+use std::collections::BTreeMap;
+
 use plekton_metrics::skipped::SkippedMetric;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,32 @@ pub const GRAPH_SCHEMA_V2_ID: &str = "plekton.graph/v2";
 /// `SemVer` string of the `plekton` crate, written as `metadata.plekton_version`
 /// on `v2` exports for provenance (never used to gate read compatibility).
 pub const PLEKTON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Metadata keys with a meaning fixed by the graph-JSON contract: the named
+/// [`Metadata`] fields, plus `v1`'s deprecated `clustering_coeff` alias of
+/// `transitivity_global`.
+///
+/// [`Metadata::extra`] never carries them: each has its own field, set by the
+/// writer from the graph itself, and readers drop `clustering_coeff`.
+pub const RESERVED_METADATA_KEYS: [&str; 17] = [
+    "schema",
+    "plekton_version",
+    "n_nodes",
+    "n_edges",
+    "directed",
+    "weighted",
+    "seed",
+    "homophily",
+    "avg_degree_actual",
+    "n_components",
+    "transitivity_global",
+    "clustering_mean_local",
+    "metrics_skipped",
+    "density",
+    "assortativity",
+    "feature_schema",
+    "clustering_coeff",
+];
 
 /// Serde default: files written before the tag existed read as `v1`.
 fn graph_schema_id() -> String {
@@ -105,6 +133,13 @@ pub struct Metadata {
     /// Optional identifier naming the node feature column ordering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature_schema: Option<String>,
+    /// Producer metadata beyond the fields above (a generator's parameters, for
+    /// instance), written after them in sorted key order and read back as is.
+    ///
+    /// Holds no key of [`RESERVED_METADATA_KEYS`]; a key that names a field
+    /// above would be written twice.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Node entry in the JSON output.
@@ -119,8 +154,10 @@ pub struct NodeJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community: Option<usize>,
     /// Optional feature vector. Present for cSBM, absent for plain SBM / BA.
+    ///
+    /// Read and written as `f64`, so features round-trip without loss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub features: Option<Vec<f32>>,
+    pub features: Option<Vec<f64>>,
 }
 
 /// Edge (or directed arc, in `v2`) in the JSON output.
@@ -184,4 +221,41 @@ pub struct CsbmCoreResult {
     pub n_nodes: usize,
     /// Feature dimension; `x_flat.len() == n_nodes · feat_dim`.
     pub feat_dim: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_keys_name_every_metadata_field() -> Result<(), Box<dyn std::error::Error>> {
+        // The literal lists every field, so a new one must be added here too.
+        let metadata = Metadata {
+            schema: GRAPH_SCHEMA_V2_ID.to_owned(),
+            plekton_version: Some(PLEKTON_VERSION.to_owned()),
+            n_nodes: 1,
+            n_edges: 0,
+            directed: Some(false),
+            weighted: Some(false),
+            seed: Some(1),
+            homophily: Some(1.0),
+            avg_degree_actual: Some(0.0),
+            n_components: Some(1),
+            transitivity_global: Some(0.0),
+            clustering_mean_local: Some(0.0),
+            metrics_skipped: vec![SkippedMetric::new("density", "a reason")],
+            density: Some(0.0),
+            assortativity: Some(0.0),
+            feature_schema: Some("columns".to_owned()),
+            extra: BTreeMap::new(),
+        };
+        let value = serde_json::to_value(&metadata)?;
+        let written = value.as_object().ok_or("metadata is an object")?;
+        // Every named field, and only `clustering_coeff` besides.
+        assert_eq!(written.len(), RESERVED_METADATA_KEYS.len() - 1);
+        for key in written.keys() {
+            assert!(RESERVED_METADATA_KEYS.contains(&key.as_str()), "{key}");
+        }
+        Ok(())
+    }
 }
