@@ -96,6 +96,29 @@ def test_hyperbolic_clustering_temperature_coords_and_validation() -> None:
         plekton.generate_hyperbolic(20, 4.0, include_coords="yes", seed=1)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("temperature", [50.0, 100.0])
+def test_hyperbolic_mean_degree_holds_at_high_temperature(temperature: float) -> None:
+    """B2: mu is calibrated below e^-200, where the search used to stop and overshoot."""
+    graph = plekton.generate_hyperbolic(1000, 4.0, temperature=temperature, seed=1)
+    assert 2.0 * graph.n_edges / graph.n_nodes == pytest.approx(4.0, abs=0.4)
+
+
+def test_hyperbolic_refuses_a_temperature_no_mu_can_calibrate() -> None:
+    """B2: when no representable mu reaches avg_degree, a ValueError says so."""
+    with pytest.raises(ValueError, match="no mu gives mean degree"):
+        plekton.generate_hyperbolic(100, 4.0, temperature=1e300, seed=1)
+
+
+@pytest.mark.parametrize("n_nodes", [1000, 3000])
+def test_hyperbolic_mean_degree_is_calibrated_seed_after_seed(n_nodes: int) -> None:
+    """B3: from 512 nodes, 256 strided pivots missed avg_degree by up to 30%."""
+    degrees = [
+        2.0 * plekton.generate_hyperbolic(n_nodes, 4.0, seed=seed).n_edges / n_nodes
+        for seed in range(8)
+    ]
+    assert max(abs(degree - 4.0) for degree in degrees) < 0.25, degrees
+
+
 def test_agm_and_overlapping_sbm_and_slpa_roundtrip() -> None:
     """AGM/BIGCLAM accepts dense matrices and SLPA memberships, preserving determinism."""
     aff = np.array(

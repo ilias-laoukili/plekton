@@ -42,7 +42,7 @@ Reproduces an arbitrary empirical degree distribution **and** its per-degree mea
 Implements the exact $S^1$ model isomorphic to random geometric graphs in the hyperbolic plane $\mathbb{H}^2$ (Krioukov et al., 2010 [18]) via `generate_hyperbolic(n_nodes, avg_degree, *, gamma=2.5, temperature=0.3, include_coords=False)`:
 
 - Each node draws an angle $\theta_u \sim \mathcal{U}[0, 2\pi)$ and hidden degree $\kappa_u \sim \text{Pareto}(1, \gamma - 1)$ normalized to mean `avg_degree`.
-- Every pair $(u, v)$ connects independently with exact probability $p_{uv} = \bigl(1 + (R\,\Delta\theta_{uv} / (\mu\,\kappa_u\,\kappa_v))^{1/T}\bigr)^{-1}$ where $R = N / (2\pi)$ and $\mu$ is calibrated by deterministic bisection to preserve `avg_degree` at finite $N$.
+- Every pair $(u, v)$ connects independently with exact probability $p_{uv} = \bigl(1 + (R\,\Delta\theta_{uv} / (\mu\,\kappa_u\,\kappa_v))^{1/T}\bigr)^{-1}$ where $R = N / (2\pi)$ and $\mu$ is calibrated (Newton steps on $\ln\mu$ inside a bracket) so the expected mean degree equals `avg_degree` at finite $N$: over every pair up to 1024 nodes; beyond, over 1024 pivots (the 128 largest hidden degrees, plus strided nodes weighted by their share of $\sum\kappa$), which keeps the realised mean degree within about 1–2 % of `avg_degree` on top of Bernoulli noise (measured up to $N = 10^5$). A temperature so high that no representable $\mu$ reaches `avg_degree` (every $p_{uv}$ tends to 1/2) raises `ValueError`.
 - Sampling uses an exact `(angular sector × log2-kappa layer)` upper-bound grid with geometric skip rejection sampling (zero truncation approximation). When `include_coords=True`, `graph.x` stores `(radius, angle)` in float32.
 
 ## 8. Overlapping Communities — AGM / BIGCLAM

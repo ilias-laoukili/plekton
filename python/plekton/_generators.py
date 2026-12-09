@@ -295,6 +295,11 @@ def generate_hyperbolic(
     and tunable clustering controlled by ``temperature > 0`` (lower values yield
     stronger geometric clustering). When ``include_coords=True``, ``graph.x``
     holds the ``(n_nodes, 2)`` float32 hyperbolic coordinates ``(radius, angle)``.
+
+    ``mu`` is calibrated so the expected mean degree is ``avg_degree``: exactly
+    up to 1024 nodes, within about 1-2 % beyond (on top of Bernoulli noise). A
+    temperature so high that no ``mu`` reaches ``avg_degree`` raises
+    :class:`ValueError`.
     """
     n = _check_int("n_nodes", n_nodes, minimum=0)
     deg = _check_float("avg_degree", avg_degree)

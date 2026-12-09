@@ -765,7 +765,7 @@ const HYP_PREFIX_EDGES: &[(usize, usize)] = &[
     (3, 6),
 ];
 
-const HYP_MU_GOLDEN: f64 = 0.161_705_624_621_373_67;
+const HYP_MU_GOLDEN: f64 = 0.161_810_345_997_895_04;
 
 const AGM_PREFIX_EDGES: &[(usize, usize)] = &[
     (0, 1),

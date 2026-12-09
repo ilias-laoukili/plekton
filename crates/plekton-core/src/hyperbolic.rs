@@ -17,7 +17,11 @@
 //!   grid with geometric skip rejection sampling: every pair has its exact
 //!   probability `p_uv` without scanning all `O(N^2)` pairs.
 
-use std::f64::consts::{PI, TAU};
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    f64::consts::{PI, TAU},
+};
 
 use plekton_metrics::count_to_f64;
 use rand::Rng;
@@ -30,6 +34,18 @@ use crate::{
 
 /// Upper bound on total hyperbolic edges to protect against runaway allocation.
 pub const MAX_HYPERBOLIC_EDGES: usize = 50_000_000;
+
+/// Pivot budget of the `mu` calibration: up to this many nodes every node is a
+/// pivot and the expected mean degree is exact. Beyond, the
+/// `CALIBRATION_PIVOTS / 8` largest hidden degrees count exactly and strided
+/// pivots, weighted, stand for the other nodes.
+const CALIBRATION_PIVOTS: usize = 1024;
+
+/// Smallest `ln(mu)` the calibration tries: `mu` stays a positive normal `f64`.
+const MIN_LOG_MU: f64 = -708.0;
+
+/// Newton/bisection steps of the calibration once the root is bracketed.
+const CALIBRATION_STEPS: usize = 100;
 
 /// Output of [`generate_hyperbolic_core`].
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +73,8 @@ pub struct HyperbolicResult {
 ///
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] on out-of-range parameters or
+/// when no representable `mu` gives the expected mean degree `avg_degree` (a
+/// very high `temperature` pulls every `p_uv` towards 1/2), or
 /// [`SynthGraphError::GenerationFailed`] if edge count exceeds
 /// [`MAX_HYPERBOLIC_EDGES`].
 pub fn generate_hyperbolic_core(
@@ -82,7 +100,8 @@ pub fn generate_hyperbolic_core(
 
     let radius_s1 = count_to_f64(n_nodes) / TAU;
     let beta = 1.0 / temperature;
-    let mu = calibrate_mu(&angles, &kappas, avg_degree, radius_s1, beta);
+    let log_mu = calibrate_log_mu(&angles, &kappas, avg_degree, radius_s1, temperature)?;
+    let mu = log_mu.exp();
 
     let edges = sample_hyperbolic_edges(&angles, &kappas, radius_s1, mu, beta, &mut rng)?;
 
@@ -91,7 +110,13 @@ pub fn generate_hyperbolic_core(
         .copied()
         .fold(f64::INFINITY, f64::min)
         .max(1e-300);
-    let r_h2 = (2.0 * (count_to_f64(n_nodes) / (PI * mu * kappa_min * kappa_min)).ln()).max(0.0);
+    // In logs: N / (pi mu kappa_min^2) overflows when mu is tiny (high temperature).
+    let r_h2 = (2.0
+        * 2.0_f64.mul_add(
+            -kappa_min.ln(),
+            count_to_f64(n_nodes).ln() - PI.ln() - log_mu,
+        ))
+    .max(0.0);
     let radii: Vec<f64> = kappas
         .iter()
         .map(|&k| 2.0_f64.mul_add(-(k / kappa_min).ln(), r_h2).max(0.0))
@@ -197,26 +222,76 @@ fn connection_prob(dtheta: f64, ku: f64, kv: f64, radius_s1: f64, mu: f64, beta:
     }
 }
 
-/// Calibrate `mu` via deterministic bisection on `ln(mu)` so the finite-`N`
-/// expected mean degree matches `avg_degree`.
-fn calibrate_mu(angles: &[f64], kappas: &[f64], avg_degree: f64, radius_s1: f64, beta: f64) -> f64 {
-    let n = angles.len();
-    // Use all nodes for N <= 512, or 256 deterministic strided pivots for larger N.
-    let stride = (n / 256).max(1);
-    let pivots: Vec<usize> = (0..n).step_by(stride).collect();
-    let n_pivots = count_to_f64(pivots.len());
+/// Calibration pivots `(node, weight)`: the weighted sum of their expected
+/// degrees estimates the sum over all `N` nodes.
+///
+/// Every node up to [`CALIBRATION_PIVOTS`] nodes. Beyond, under heavy-tailed
+/// hidden degrees the hubs dominate the error of a sample, so the
+/// `CALIBRATION_PIVOTS / 8` largest `kappa` (ties to the lower index) count
+/// exactly and strided pivots stand for the other nodes. Their common weight is
+/// a ratio estimator: the other nodes' total `kappa` over the pivots' total
+/// `kappa` (expected degrees grow with `kappa`, so this cancels most of the
+/// sampling error of a uniform weight).
+fn calibration_pivots(kappas: &[f64]) -> Vec<(usize, f64)> {
+    let n = kappas.len();
+    if n <= CALIBRATION_PIVOTS {
+        return (0..n).map(|u| (u, 1.0)).collect();
+    }
+    let n_hubs = CALIBRATION_PIVOTS / 8;
+    let mut heap = BinaryHeap::with_capacity(n_hubs + 1);
+    for (u, k) in kappas.iter().enumerate() {
+        // kappa is positive and finite, so its bit pattern orders like its value.
+        heap.push(Reverse((k.to_bits(), Reverse(u))));
+        if heap.len() > n_hubs {
+            heap.pop();
+        }
+    }
+    let mut hubs: Vec<usize> = heap.into_iter().map(|Reverse((_, Reverse(u)))| u).collect();
+    hubs.sort_unstable();
+    let rest = n - n_hubs;
+    let stride = rest.div_ceil(CALIBRATION_PIVOTS - n_hubs);
+    let rest_kappa = kappas.iter().sum::<f64>() - hubs.iter().map(|&u| kappas[u]).sum::<f64>();
+    let mut next_hub = hubs.iter().copied().peekable();
+    let sampled: Vec<usize> = (0..n)
+        .filter(|&u| next_hub.next_if_eq(&u).is_none())
+        .step_by(stride)
+        .collect();
+    let weight = rest_kappa / sampled.iter().map(|&u| kappas[u]).sum::<f64>();
+    hubs.into_iter()
+        .map(|u| (u, 1.0))
+        .chain(sampled.into_iter().map(|u| (u, weight)))
+        .collect()
+}
 
-    let expected_deg = |log_mu: f64| -> f64 {
+/// Calibrate `ln(mu)` so the finite-`N` expected mean degree is `avg_degree`.
+///
+/// The expected mean degree `S` is summed over [`calibration_pivots`]. The root
+/// is bracketed by doubling steps, then refined by Newton steps on `ln S`
+/// (nearly linear in `ln mu`), with bisection when a step leaves the bracket.
+///
+/// # Errors
+/// [`SynthGraphError::InvalidParameter`] when `avg_degree` is out of reach for
+/// every representable `mu`.
+fn calibrate_log_mu(
+    angles: &[f64],
+    kappas: &[f64],
+    avg_degree: f64,
+    radius_s1: f64,
+    temperature: f64,
+) -> Result<f64, SynthGraphError> {
+    let n = angles.len();
+    let n_f = count_to_f64(n);
+    let beta = 1.0 / temperature;
+    let pivots = calibration_pivots(kappas);
+    // Expected mean degree S and its slope dS / d(ln mu) = beta * sum p (1 - p) / N.
+    let degree_and_slope = |log_mu: f64| -> (f64, f64) {
         let mu = log_mu.exp();
-        let mut total = 0.0_f64;
-        for &u in &pivots {
-            let tu = angles[u];
-            let ku = kappas[u];
-            for v in 0..n {
-                if u == v {
-                    continue;
-                }
-                total += connection_prob(
+        let (mut total, mut slope) = (0.0_f64, 0.0_f64);
+        for &(u, weight) in &pivots {
+            let (tu, ku) = (angles[u], kappas[u]);
+            let (mut deg, mut d_deg) = (0.0_f64, 0.0_f64);
+            for v in (0..n).filter(|&v| v != u) {
+                let p = connection_prob(
                     angular_dist(tu, angles[v]),
                     ku,
                     kappas[v],
@@ -224,41 +299,93 @@ fn calibrate_mu(angles: &[f64], kappas: &[f64], avg_degree: f64, radius_s1: f64,
                     mu,
                     beta,
                 );
+                deg += p;
+                d_deg = p.mul_add(1.0 - p, d_deg);
             }
+            total = weight.mul_add(deg, total);
+            slope = weight.mul_add(d_deg, slope);
         }
-        total / n_pivots
+        (total / n_f, beta * slope / n_f)
     };
 
+    // Largest ln(mu) keeping mu * kappa_u * kappa_v finite for every pair.
+    let kappa_max = kappas.iter().copied().fold(0.0_f64, f64::max);
+    let max_log_mu = 2.0_f64.mul_add(-kappa_max.ln(), 709.0).min(709.0);
     // Asymptotic starting estimate for beta > 1, fallback 1 / (2π avg_degree) for beta <= 1.
     let mu_init = if beta > 1.01 {
         (beta * (PI / beta).sin() / (TAU * avg_degree)).max(1e-12)
     } else {
         (1.0 / (TAU * avg_degree)).max(1e-12)
     };
-    let mut lo = mu_init.ln() - 4.0;
-    let mut hi = mu_init.ln() + 4.0;
-    while expected_deg(lo) > avg_degree && lo > -200.0 {
-        hi = lo;
-        lo -= 8.0;
-    }
-    while expected_deg(hi) < avg_degree && hi < 200.0 {
-        lo = hi;
-        hi += 8.0;
+    let start = mu_init.ln().max(MIN_LOG_MU).min(max_log_mu);
+    let out_of_reach = |side: &str, degree: f64| {
+        SynthGraphError::InvalidParameter(format!(
+            "no mu gives mean degree {avg_degree} with {n} nodes at temperature {temperature:e}: \
+             the expected mean degree stays {side} {degree:.6} (a high temperature pulls \
+             every connection probability towards 1/2)"
+        ))
+    };
+
+    let mut lo = (start - 4.0).max(MIN_LOG_MU);
+    let mut hi = (start + 4.0).min(max_log_mu);
+    let mut s_lo = degree_and_slope(lo).0;
+    let mut s_hi;
+    let mut step = 8.0;
+    if s_lo > avg_degree {
+        loop {
+            if lo <= MIN_LOG_MU {
+                return Err(out_of_reach("above", s_lo));
+            }
+            (hi, s_hi) = (lo, s_lo);
+            lo = (lo - step).max(MIN_LOG_MU);
+            step *= 2.0;
+            s_lo = degree_and_slope(lo).0;
+            if s_lo <= avg_degree {
+                break;
+            }
+        }
+    } else {
+        s_hi = degree_and_slope(hi).0;
+        loop {
+            if s_hi >= avg_degree {
+                break;
+            }
+            if hi >= max_log_mu {
+                return Err(out_of_reach("below", s_hi));
+            }
+            (lo, s_lo) = (hi, s_hi);
+            hi = (hi + step).min(max_log_mu);
+            step *= 2.0;
+            s_hi = degree_and_slope(hi).0;
+        }
     }
 
-    for _ in 0..32 {
-        let mid = f64::midpoint(lo, hi);
-        let deg = expected_deg(mid);
-        if deg < avg_degree {
-            lo = mid;
-        } else {
-            hi = mid;
+    // First guess: ln S interpolated linearly between the bracket ends.
+    let mut log_mu = ((avg_degree.ln() - s_lo.ln()) / (s_hi.ln() - s_lo.ln())).mul_add(hi - lo, lo);
+    if !(log_mu > lo && log_mu < hi) {
+        log_mu = f64::midpoint(lo, hi);
+    }
+    for _ in 0..CALIBRATION_STEPS {
+        let (degree, slope) = degree_and_slope(log_mu);
+        if (degree - avg_degree).abs() <= 1e-4 * avg_degree {
+            break;
         }
-        if (deg - avg_degree).abs() <= 1e-3 * avg_degree {
-            return mid.exp();
+        if degree < avg_degree {
+            lo = log_mu;
+        } else {
+            hi = log_mu;
+        }
+        let newton = log_mu + (avg_degree.ln() - degree.ln()) * degree / slope;
+        log_mu = if newton > lo && newton < hi {
+            newton
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        if hi - lo <= 1e-12 * (1.0 + log_mu.abs()) {
+            break;
         }
     }
-    f64::midpoint(lo, hi).exp()
+    Ok(log_mu)
 }
 
 struct Cell {
@@ -526,6 +653,24 @@ mod tests {
         assert!(
             cc_cold > 0.4 && cc_cold > 3.0 * cc_hot,
             "cold hyperbolic graph should have much higher clustering: cold={cc_cold}, hot={cc_hot}"
+        );
+    }
+
+    #[test]
+    fn hyperbolic_calibrates_mu_below_the_old_search_bound() {
+        // T = 80 needs ln(mu) near -300; the search used to stop at -200 and overshoot.
+        let hot = generate_hyperbolic_core(200, 4.0, 2.5, 80.0, Some(3)).unwrap();
+        assert!(hot.mu.ln() < -200.0, "mu = {}", hot.mu);
+        let deg = 2.0 * count_to_f64(hot.edges.len()) / 200.0;
+        assert!((3.0..=5.0).contains(&deg), "mean degree {deg}");
+    }
+
+    #[test]
+    fn hyperbolic_refuses_a_temperature_no_mu_can_calibrate() {
+        let err = generate_hyperbolic_core(100, 4.0, 2.5, 1e300, Some(1)).unwrap_err();
+        assert!(
+            matches!(&err, SynthGraphError::InvalidParameter(msg) if msg.contains("no mu gives")),
+            "{err}"
         );
     }
 
