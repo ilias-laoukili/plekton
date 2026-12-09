@@ -828,7 +828,11 @@ class DiscreteGraphDiffusion:
         return _tensors_to_graphs(adj_t, x_t, sizes, self._label_values, used_seed)
 
     def save(self, path: str | Path) -> Path:
-        """Persist a fitted diffusion model to ``path`` (signed ``plekton.diffusion/v1``)."""
+        """Persist a fitted diffusion model to ``path`` as a ``plekton.diffusion/v1`` checkpoint.
+
+        The file carries a schema tag, not a signature; :meth:`load` reads it with
+        ``weights_only=True``.
+        """
         if self._model is None:
             msg = "cannot save an unfitted DiscreteGraphDiffusion model"
             raise RuntimeError(msg)

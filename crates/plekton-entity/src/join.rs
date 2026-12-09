@@ -4,12 +4,9 @@
 //!
 //! # The reservation this implements against
 //!
-//! `docs/internal/cross-domain-graphs.md` names the co-occurrence join and refuses it:
-//! *"never, on co-occurrence alone — this is the seductive one and it is fabrication."* The
+//! An edge drawn on co-occurrence alone is the seductive join, and it can be fabrication. The
 //! reservation was raised, the choice was reaffirmed, and this implements it as asked: **the
-//! edge is emitted every time, with no blocking threshold.** The note is amended in the same
-//! batch, because normative prose contradicting shipped code leaves nobody able to say which
-//! governs.
+//! edge is emitted every time, with no blocking threshold.**
 //!
 //! What the edge means is therefore carried by its own `kind` and by [`co_occurrence`]'s
 //! output, not by a filter:
@@ -33,7 +30,7 @@
 //! **An unqualified id.** The core treats equal ids as the same thing, so a bare `0x0201` from
 //! CAN and from Zigbee would already have merged before this ran. See [`crate::namespace`].
 //!
-//! # The budget, which is the `complement.rs` pattern and not a new one
+//! # The budget, the repository's pattern for quadratic structures and not a new one
 //!
 //! A windowed join is quadratic in window density, and this repository carries the record of a
 //! 120 GB projection taking out a 26 GB machine. So: **project the edge count first, refuse

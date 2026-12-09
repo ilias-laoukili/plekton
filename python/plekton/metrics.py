@@ -415,7 +415,8 @@ def evaluate_generation(
 ) -> dict[str, Any]:
     """Evaluate generated graphs against reference graphs, metric by metric.
 
-    Works with any generator, in pure NumPy. Compares distributions of
+    Works with the undirected output of any generator, in pure NumPy (a directed
+    graph raises :class:`ValueError`). Compares distributions of
     ``density``, ``mean_degree``, ``clustering``, ``transitivity``,
     ``assortativity``, and (when labelled) ``homophily`` via exact 1D two-sample
     KS and Wasserstein-1 distances, plus ``uniqueness`` and ``novelty`` based on

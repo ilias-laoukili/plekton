@@ -7,15 +7,21 @@ The base package is deliberately lean: ``import plekton`` pulls only ``numpy``
 :class:`plekton.Graph`: ``n_nodes`` nodes and an ``(E, 2)`` int64 edge array,
 plus optional labels, features, per-edge attributes and metadata. It exposes:
 
-- ``Graph``, with ``Graph.from_edge_index`` (PyG) and ``Graph.from_json``.
+- ``Graph``, with ``Graph.from_edge_index`` (PyG), ``Graph.from_json``, and
+  ``Graph.save_npz`` / ``Graph.from_npz``.
 - Synthetic graph generators, each returning a ``Graph``: ``generate_sbm``,
-  ``generate_sbm_from_fit``, ``generate_csbm``, ``generate_ba``, ``mixing_graph``.
+  ``generate_sbm_from_fit``, ``generate_overlapping_sbm``, ``generate_csbm``,
+  ``generate_ba``, ``mixing_graph``, ``generate_bter``, ``generate_bter_from_fit``,
+  ``generate_hyperbolic``, ``generate_agm``, ``generate_agm_from_communities``.
 - Canonical JSON: ``to_json(graph)``, and the JSON-to-JSON contract entry points
   ``generate_from_config`` and ``generate_mixing_graph_json``.
 - Blockmodel estimation & community detection: ``plekton.fit``.
-- Structural graph metrics: ``plekton.metrics``.
-- Edge scoring (similarities, approximate effective resistance) and score-based or
-  metric-backbone sparsification: ``plekton.sparsify``.
+- Structural graph metrics and generation evaluation: ``plekton.metrics``.
+- Degree-preserving null models and null distributions: ``plekton.null``.
+- Temporal graphs (node signals, event streams, snapshot sequences), with their
+  generators and fits: ``plekton.temporal``.
+- Edge scoring (similarities, approximate effective resistance) and score-based,
+  metric-backbone, spectral or disparity-filter sparsification: ``plekton.sparsify``.
 - Leakage-free group & temporal ML splitters: ``plekton.splits``.
 
 Every randomised function takes ``seed=None`` by default, which draws a seed; the
@@ -27,6 +33,7 @@ Optional extras::
     from plekton.hetero import to_hetero_data   # pip install plekton[pyg]
     from plekton.nx import to_networkx          # pip install plekton[networkx]
     from plekton.scipy import to_scipy_sparse   # pip install plekton[scipy]
+    from plekton.diffusion import DiscreteGraphDiffusion  # pip install plekton[diffusion]
     from plekton.presets import get_preset, list_presets
     from plekton.sweep import sweep
     from plekton.distributions import fit_from_dataset, generate_realistic
