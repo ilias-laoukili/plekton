@@ -404,10 +404,9 @@ fn allocate_streaming_batch(n_nodes: usize, k: usize) -> Result<(usize, Vec<f64>
         return Err(too_large());
     }
     let batch_cap = k.min(STREAM_BATCH_COLS);
-    let batch_entries = n_nodes.checked_mul(batch_cap).ok_or_else(too_large)?;
-    if batch_entries > MAX_PROJECTION_ENTRIES {
-        return Err(too_large());
-    }
+    let batch_entries =
+        plekton_kernels::budget::check_product_budget(n_nodes, batch_cap, MAX_PROJECTION_ENTRIES)
+            .ok_or_else(too_large)?;
     let mut batch: Vec<f64> = Vec::new();
     batch
         .try_reserve_exact(batch_entries)

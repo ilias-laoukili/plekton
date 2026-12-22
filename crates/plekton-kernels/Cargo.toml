@@ -1,0 +1,20 @@
+[package]
+name         = "plekton-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+description  = "Formally verified (Verus / Z3, ∀ N) zero-dependency discrete graph kernels: upper-triangle bijection, Erdős–Gallai graphicability, union-find disjoint sets, CSR offsets, edge canonicalisation, and overflow-free capacity budgets."
+license.workspace = true
+keywords     = ["graph", "verification", "verus", "combinatorics", "union-find"]
+categories   = ["algorithms", "data-structures", "science"]
+readme       = "README.md"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+
+[lints]
+workspace = true

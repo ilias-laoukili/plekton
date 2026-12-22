@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/plekton-kernels",
     "crates/plekton-core",
     "crates/plekton-metrics",
     "crates/plekton-fit",
@@ -11,6 +12,7 @@ members = [
 # right link flags), not plain cargo; keeping it out of the defaults avoids
 # macOS linker hacks. `cargo check -p plekton-python` still checks it.
 default-members = [
+    "crates/plekton-kernels",
     "crates/plekton-core",
     "crates/plekton-metrics",
     "crates/plekton-fit",

@@ -1,0 +1,51 @@
+name: Verus
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/plekton-kernels/**"
+      - "crates/plekton-verus/**"
+      - "scripts/verify_verus_sync.py"
+      - ".github/workflows/verus.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/plekton-kernels/**"
+      - "crates/plekton-verus/**"
+      - "scripts/verify_verus_sync.py"
+      - ".github/workflows/verus.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERUS_VERSION: "0.2026.12.20.7c69201"
+  VERUS_RUST_TOOLCHAIN: "1.100.1-x86_64-unknown-linux-gnu"
+
+jobs:
+  verify:
+    name: Verus formal verification (∀ N)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Audit TCB hygiene and executable sync
+        run: python3 scripts/verify_verus_sync.py
+      - name: Install Rust toolchain required by Verus
+        run: rustup toolchain install "${VERUS_RUST_TOOLCHAIN}"
+      - name: Download Verus release archive
+        run: |
+          ARCHIVE="verus-${VERUS_VERSION}-x86-linux.zip"
+          URL="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/${ARCHIVE}"
+          curl -fsSL -o verus.zip "${URL}"
+          unzip -q verus.zip -d verus-bin
+      - name: Verify all discrete kernels with Z3
+        run: |
+          ./verus-bin/verus-x86-linux/verus \
+            --triggers-mode silent \
+            --crate-type=lib \
+            crates/plekton-verus/src/lib.rs

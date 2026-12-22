@@ -15,8 +15,9 @@ readme      = "README.md"
 crate-type = ["rlib"]
 
 [dependencies]
-rand        = "0.8"
-rand_chacha = "0.3"
+plekton-kernels = { path = "../plekton-kernels", version = "0.2.0" }
+rand            = "0.8"
+rand_chacha     = "0.3"
 
 [lints]
 workspace = true

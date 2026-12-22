@@ -16,12 +16,16 @@ Guide for coding agents and contributors working in the `plekton` repository.
 
 ```text
 crates/
+  plekton-kernels   (zero-dep leaf crate — Verus-verified ∀ N discrete kernels: upper_tri, Erdős–Gallai, union-find, CSR, budgets, canonical edges)
+  plekton-verus     (outside workspace members, publish = false — Verus / Z3 formal proofs for plekton-kernels, zero assume/admit)
   plekton-metrics   (leaf crate — structural metrics & edge similarities over `&[(usize, usize)]`)
-  plekton-fit       (leaf crate — DC-SBM estimation & SLPA overlapping communities; `rand` only)
-  plekton-sparsify  (depends on: plekton-metrics — approx-ER scores, metric backbone, selection)
+  plekton-fit       (depends on: plekton-kernels, `rand` — DC-SBM & BTER estimation, SLPA overlapping communities)
+  plekton-sparsify  (depends on: plekton-kernels, plekton-metrics — weighted approx-ER, spectral sparsification, disparity filter, metric backbone, Guard::Forest)
   plekton-entity    (depends on: plekton-metrics — generic CSV/JSONL → heterogeneous entity graph)
-  plekton-core      (lib `plekton`, depends on: plekton-metrics — SBM, O(E) DC-SBM, cSBM, BA, mixing_graph)
+  plekton-core      (lib `plekton`, depends on: plekton-kernels, plekton-metrics — SBM, O(E) DC-SBM, cSBM, BA, mixing_graph, BTER, hyperbolic, AGM, null models, temporal)
   plekton-python    (cdylib `_plekton`, depends on core/fit/metrics/sparsify — PyO3 abi3-py311)
+scripts/
+  verify_verus_sync.py (TCB audit banning assume/admit/external_body/unsafe + token-level sync between plekton-verus and plekton-kernels)
 python/
   plekton/          (lean Python package: numpy-only base + optional `pyg`, `networkx`, `bench` extras)
   tests/             (pytest suites; torch/pyg/networkx tests skip cleanly when extras are absent)
@@ -41,6 +45,9 @@ cargo clippy --workspace --exclude plekton-python --all-targets -- -D warnings
 cargo test --workspace --exclude plekton-python
 cargo test --doc --workspace --exclude plekton-python
 cargo check -p plekton-python
+python3 scripts/verify_verus_sync.py
+# With Verus installed locally (e.g. .tools/verus-arm64-macos/verus):
+# verus --triggers-mode silent --crate-type=lib crates/plekton-verus/src/lib.rs
 ```
 
 ### Python (requires a venv with `maturin`, `numpy`, `pytest`, `ruff`, `mypy`)

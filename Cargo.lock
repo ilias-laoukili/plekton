@@ -658,6 +658,7 @@ dependencies = [
  "jsonschema",
  "plekton-entity",
  "plekton-fit",
+ "plekton-kernels",
  "plekton-metrics",
  "rand",
  "rand_chacha",
@@ -684,9 +685,14 @@ dependencies = [
 name = "plekton-fit"
 version = "0.2.0"
 dependencies = [
+ "plekton-kernels",
  "rand",
  "rand_chacha",
 ]
+
+[[package]]
+name = "plekton-kernels"
+version = "0.2.0"
 
 [[package]]
 name = "plekton-metrics"
@@ -714,6 +720,7 @@ dependencies = [
 name = "plekton-sparsify"
 version = "0.2.0"
 dependencies = [
+ "plekton-kernels",
  "plekton-metrics",
  "rand",
  "rand_chacha",

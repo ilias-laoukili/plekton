@@ -110,6 +110,7 @@ max-args = 8
 "python/plekton/*.pyi" = ["E501", "FBT001", "FBT002", "PLR0913", "PYI021", "RUF001", "RUF002", "RUF003"]
 "python/tests/*" = ["E402", "INP001", "S101", "RUF001", "RUF002", "RUF003", "PLR2004"]
 "benchmarks/bench.py" = ["INP001", "PLR2004", "RUF001", "RUF002", "RUF003"]
+"scripts/verify_verus_sync.py" = ["INP001"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]

@@ -461,39 +461,13 @@ fn restore_isolates(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], ma
 
 /// [`Guard::Forest`]: restore a maximum-score spanning forest across any
 /// connected components broken by the selection (Kruskal's algorithm with
-/// deterministic tie-breaking by ascending edge index).
+/// deterministic tie-breaking by ascending edge index, backed by the
+/// Verus-verified [`plekton_kernels::union_find::DisjointSet`]).
 fn restore_forest(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], mask: &mut [bool]) {
-    const fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            let grand = parent[parent[x]];
-            parent[x] = grand;
-            x = grand;
-        }
-        x
-    }
-
     if n_nodes == 0 || edges.is_empty() {
         return;
     }
-    let mut parent: Vec<usize> = (0..n_nodes).collect();
-    let mut rank = vec![0u8; n_nodes];
-
-    let mut union = |a: usize, b: usize| -> bool {
-        let ra = find(&mut parent, a);
-        let rb = find(&mut parent, b);
-        if ra == rb {
-            return false;
-        }
-        if rank[ra] < rank[rb] {
-            parent[ra] = rb;
-        } else {
-            parent[rb] = ra;
-            if rank[ra] == rank[rb] {
-                rank[ra] = rank[ra].saturating_add(1);
-            }
-        }
-        true
-    };
+    let mut ds = plekton_kernels::union_find::DisjointSet::new(n_nodes);
 
     let mut unselected: Vec<usize> = Vec::new();
     for (idx, &(u, v)) in edges.iter().enumerate() {
@@ -501,7 +475,7 @@ fn restore_forest(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], mask
             continue;
         }
         if mask[idx] {
-            union(u, v);
+            ds.union(u, v);
         } else {
             unselected.push(idx);
         }
@@ -510,7 +484,7 @@ fn restore_forest(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], mask
     unselected.sort_by(|&a, &b| ops::cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b)));
     for idx in unselected {
         let (u, v) = edges[idx];
-        if union(u, v) {
+        if ds.union(u, v) {
             mask[idx] = true;
         }
     }

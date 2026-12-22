@@ -73,6 +73,7 @@ nav:
   # The Rust crates' rustdoc, built next to these pages by docs/build.py.
   - Rust API:
       - plekton: /rust/plekton/
+      - plekton-kernels: /rust/plekton_kernels/
       - plekton-metrics: /rust/plekton_metrics/
       - plekton-fit: /rust/plekton_fit/
       - plekton-sparsify: /rust/plekton_sparsify/

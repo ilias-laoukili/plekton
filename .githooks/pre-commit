@@ -53,10 +53,12 @@ run_py_tool() {
     fi
 }
 
-run_py_tool ruff format --check python benchmarks \
-    || refuse "Python formatting check failed (run: ruff format python benchmarks)."
-run_py_tool ruff check python benchmarks \
+run_py_tool ruff format --check python benchmarks scripts \
+    || refuse "Python formatting check failed (run: ruff format python benchmarks scripts)."
+run_py_tool ruff check python benchmarks scripts \
     || refuse "ruff check failed."
+run_py_tool python scripts/verify_verus_sync.py \
+    || refuse "Verus TCB / sync check failed."
 run_py_tool mypy \
     || refuse "mypy failed."
 run_py_tool pytest -q \

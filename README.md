@@ -12,6 +12,7 @@
 
   <p>
     <a href="https://github.com/ilias-laoukili/plekton/actions/workflows/ci.yml"><img src="https://github.com/ilias-laoukili/plekton/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://github.com/ilias-laoukili/plekton/actions/workflows/verus.yml"><img src="https://github.com/ilias-laoukili/plekton/actions/workflows/verus.yml/badge.svg" alt="Verus"></a>
     <a href="https://pypi.org/project/plekton/"><img src="https://img.shields.io/pypi/v/plekton" alt="PyPI"></a>
     <a href="https://crates.io/crates/plekton"><img src="https://img.shields.io/crates/v/plekton" alt="crates.io"></a>
     <a href="https://github.com/ilias-laoukili/plekton/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
@@ -106,6 +107,7 @@ More recipes (cSBM + PyG, fit → regenerate → sparsify, SLPA + leakage-free s
 - **Zero-copy** — canonical edges, labels, and features cross from Rust without copying (16 B/edge; PyG `edge_index` built on demand).
 - **Simple graphs** — SBM, DC-SBM, cSBM, BA, BTER, Hyperbolic, AGM, and configuration-model generators emit simple undirected graphs; `plekton.Graph` refuses self-loops, duplicates, non-positive/non-finite weights, non-finite features, and bad dtypes.
 - **Honest metrics** — undefined or threshold-skipped quantities return `None`, never a fabricated `0.0` ([trade-offs](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md#guarantees-and-trade-offs)).
+- **Formally verified discrete kernels (`plekton-kernels`)** — six combinatorial kernels (upper-triangle pair bijection, `O(N)` Erdős–Gallai graphicability, `Guard::Forest` union-find, CSR offsets, overflow-free capacity budgets, and edge canonicalisation) are proven for all `N` (`∀ N`) in [Verus](https://github.com/verus-lang/verus) (Z3, zero `assume`/`admit`/`external_body`/`unsafe`, token-level sync enforced in CI; [details & scope](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md#formal-verification-verus)).
 
 ## Documentation & Development
 

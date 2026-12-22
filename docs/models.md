@@ -100,6 +100,24 @@ ChaCha8 replaced `SmallRng`, which rand does not promise to be reproducible acro
 - **Floating point on untested platforms.** Geometric skips, Pareto θ and Gaussian features evaluate transcendental functions, whose results rand notes "vary from platform to platform"; CI covers x86-64 Linux, x86-64 Windows and arm64 macOS, not Linux or Windows on ARM, nor macOS on Intel.
 - **Other minor versions of `rand` or `rand_distr`,** which may change sampled values. `Cargo.lock` pins the versions the goldens were frozen with.
 
+## Formal Verification (Verus)
+
+Six pure-integer discrete kernels shared by `plekton-core`, `plekton-fit`, and `plekton-sparsify` are isolated in the zero-dependency leaf crate `plekton-kernels` and formally verified for **all** `N` (`∀ N`) using [Verus](https://github.com/verus-lang/verus) (Z3 SMT solver) in `crates/plekton-verus`:
+
+| Module | Production callers | Properties proven `∀ N` (zero `assume` / `admit`) |
+|---|---|---|
+| `upper_tri` | `plekton-core` (`decode_upper_tri` in geometric skip sampling) | Overflow-free binary search, termination, exact bijection `0..N(N-1)/2 ↔ {(r, c) \| 0 <= r < c < N}` for all `N >= 2` |
+| `graphical` | `plekton-core` (`is_graphical` Erdős–Gallai test) | Termination, `u128` overflow freedom, exact equivalence between the `O(N)` suffix-sum + moving-pointer algorithm and the textbook Erdős–Gallai theorem |
+| `union_find` | `plekton-sparsify` (`Guard::Forest` Kruskal spanning forest) | Acyclicity by strict rank ordering, termination under path halving, exact component-partition preservation under `find`, exact component merging and `n_components` accounting under `union` |
+| `budget` | `plekton-fit` (`K² <= MAX_MIXING_ENTRIES`), `plekton-sparsify` (`n_nodes * k`) | Exact unbounded-integer `a * b <= max_total` capacity guard (never wraps `usize`) |
+| `canonical` | `plekton-core`, `plekton-fit` | Symmetry, ordering (`u <= v`), idempotence, and simple-edge validity over `0..n_nodes` |
+| `csr` | `plekton-core` (`SnapshotGraph` CSR offsets) | Overflow-free prefix sum, monotonicity (`offsets[i] <= offsets[j]`), and exact slice lengths (`offsets[i+1] - offsets[i] == counts[i]`) |
+
+**Trusted Computing Base (TCB) & Scope Boundary:**
+
+- **Automated TCB & sync gate**: CI (`.github/workflows/verus.yml` and `.github/workflows/ci.yml`) runs `scripts/verify_verus_sync.py`, which rejects any occurrence of `assume`, `admit`, `external_body`, `external_*_specification`, `unsafe`, `unwrap`, `expect`, `todo`, `unimplemented`, or `panic` in `crates/plekton-verus/src/`, and verifies token-level executable identity between `crates/plekton-verus` and `crates/plekton-kernels`. `plekton-kernels` itself stays zero-dependency on standard stable Rust (MSRV 1.89) and crates.io.
+- **What Verus does *not* prove here**: floating-point (`f64`/`f32`) linear algebra (Cholesky, IPF, Jacobi-PCG effective resistance, Dirichlet energy, beta-incomplete disparity p-values) and probabilistic sampling distributions (SBM, DC-SBM, BTER, Hyperbolic, AGM, Hawkes, Markovian snapshots, discrete diffusion). Those components are verified through analytical/unit tests, schema contract tests, and cross-OS determinism goldens rather than SMT proofs.
+
 ## Ecosystem Positioning
 
 | Capability | `plekton` | `NetworkX` | `python-igraph` | `graph-tool` | `NetworKit` | `rustworkx` |

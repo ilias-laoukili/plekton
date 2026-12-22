@@ -210,7 +210,7 @@ fn canonicalise(edges: &[(usize, usize)], n_nodes: usize) -> Result<Vec<(usize, 
             }
         }
         if source != target {
-            canonical.push((source.min(target), source.max(target)));
+            canonical.push(plekton_kernels::canonical::canon_edge(source, target));
         }
     }
     canonical.sort_unstable();
@@ -360,15 +360,15 @@ pub fn fit(
         return Err(FitError::NoBlocks);
     }
 
-    // Projection before allocation. A partition of one node per block asks for
-    // n×n entries, and on a large graph that is the whole machine.
-    let projected = n_blocks.saturating_mul(n_blocks);
-    if projected > MAX_MIXING_ENTRIES {
+    // Projection before allocation (Verus-verified exact quadratic bound).
+    let Some(projected) =
+        plekton_kernels::budget::check_quadratic_budget(n_blocks, MAX_MIXING_ENTRIES)
+    else {
         return Err(FitError::MixingMatrixTooLarge {
             n_blocks,
-            projected,
+            projected: n_blocks.saturating_mul(n_blocks),
         });
-    }
+    };
 
     let mut block_sizes = vec![0usize; n_blocks];
     for &label in labels {

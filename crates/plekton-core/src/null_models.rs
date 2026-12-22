@@ -142,55 +142,15 @@ pub struct NullDistributionResult {
 /// ```
 #[must_use]
 pub fn is_graphical(degrees: &[usize]) -> bool {
-    let n = degrees.len();
-    if n == 0 {
-        return true;
-    }
-    let mut sum: u128 = 0;
-    for &d in degrees {
-        if d >= n {
-            return false;
-        }
-        sum += u128::from(d as u64);
-    }
-    if !sum.is_multiple_of(2) {
-        return false;
-    }
-
     let mut sorted = degrees.to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
-
-    // Precompute suffix sums so Σ_{i=k}^{n-1} min(d_i, k) is O(1) via a monotone pointer.
-    let mut suffix = vec![0u128; n + 1];
-    for i in (0..n).rev() {
-        suffix[i] = suffix[i + 1] + u128::from(sorted[i] as u64);
-    }
-
-    let mut prefix: u128 = 0;
-    let mut split = n; // smallest index where sorted[split] < k (for current k)
-    for k in 1..=n {
-        prefix += u128::from(sorted[k - 1] as u64);
-        while split > 0 && sorted[split - 1] < k {
-            split -= 1;
-        }
-        let ge_count = u128::from(split.saturating_sub(k) as u64);
-        let k_u128 = u128::from(k as u64);
-        let rhs = k_u128 * (k_u128 - 1) + ge_count * k_u128 + suffix[split.max(k)];
-        if prefix > rhs {
-            return false;
-        }
-    }
-    true
+    plekton_kernels::graphical::is_graphical_sorted_desc(&sorted)
 }
 
 /// Canonicalise an undirected edge pair `(u, v)` as `(min, max)`.
 #[inline]
 const fn canon(u: usize, v: usize) -> (usize, usize) {
-    if u < v {
-        (u, v)
-    } else {
-        (v, u)
-    }
+    plekton_kernels::canonical::canon_edge(u, v)
 }
 
 /// Validate that `edges` forms a simple undirected graph over `0..n_nodes` and

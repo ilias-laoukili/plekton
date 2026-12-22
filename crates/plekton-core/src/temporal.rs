@@ -985,10 +985,9 @@ pub fn generate_temporal_snapshots_core(
     current_edges.sort_unstable();
 
     let mut all_edges: Vec<(usize, usize)> = Vec::new();
-    let mut offsets: Vec<usize> = Vec::with_capacity(n_steps + 1);
-    offsets.push(0);
+    let mut step_counts: Vec<usize> = Vec::with_capacity(n_steps);
     all_edges.extend_from_slice(&current_edges);
-    offsets.push(all_edges.len());
+    step_counts.push(current_edges.len());
 
     let mut labels_per_step: Vec<usize> = Vec::with_capacity(n_steps * n_nodes);
     labels_per_step.extend_from_slice(&labels);
@@ -1054,10 +1053,15 @@ pub fn generate_temporal_snapshots_core(
         current_edges.sort_unstable();
 
         all_edges.extend_from_slice(&current_edges);
-        offsets.push(all_edges.len());
+        step_counts.push(current_edges.len());
         labels_per_step.extend_from_slice(&labels);
     }
 
+    let offsets = plekton_kernels::csr::build_csr_offsets(&step_counts).ok_or_else(|| {
+        SynthGraphError::InvalidParameter(
+            "total temporal snapshot edge count overflows usize".into(),
+        )
+    })?;
     let times: Vec<f64> = (0..n_steps).map(count_to_f64).collect();
     Ok(TemporalSnapshotsResult {
         n_nodes,
