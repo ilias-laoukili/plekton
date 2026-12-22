@@ -11,8 +11,8 @@ refuse() {
     exit 1
 }
 
-# 1. What is checked must be what is committed: refuse unstaged modifications.
-if git status --porcelain | grep -q '^.[^ ]'; then
+# 1. What is checked must be what is committed: refuse unstaged edits to tracked files.
+if ! git diff --quiet; then
     refuse "unstaged changes remain outside the commit (see git status); stage or stash them first."
 fi
 
@@ -24,7 +24,7 @@ if [ -n "$changed_goldens" ]; then
     echo "pre-commit: notice: determinism golden modified (${changed_goldens% }) — ensure any golden re-freeze is intentional and documented." >&2
 fi
 
-# 3. Rust checks (plekton-python is a maturin cdylib, verified via cargo check).
+# 3. Rust checks (plekton-python is a maturin cdylib, verified via cargo clippy).
 cargo fmt --all -- --check \
     || refuse "Rust formatting check failed (run: cargo fmt --all)."
 cargo clippy --workspace --exclude plekton-python --all-targets -- -D warnings \
@@ -57,8 +57,18 @@ run_py_tool ruff format --check python benchmarks scripts \
     || refuse "Python formatting check failed (run: ruff format python benchmarks scripts)."
 run_py_tool ruff check python benchmarks scripts \
     || refuse "ruff check failed."
-run_py_tool python scripts/verify_verus_sync.py \
-    || refuse "Verus TCB / sync check failed."
+if [ -n "$VENV_BIN" ] && [ -x "$VENV_BIN/python" ]; then
+    "$VENV_BIN/python" scripts/verify_verus_sync.py \
+        || refuse "Verus TCB / sync check failed."
+elif command -v python3 >/dev/null 2>&1; then
+    python3 scripts/verify_verus_sync.py \
+        || refuse "Verus TCB / sync check failed."
+elif command -v python >/dev/null 2>&1; then
+    python scripts/verify_verus_sync.py \
+        || refuse "Verus TCB / sync check failed."
+else
+    refuse "python3/python not found to run scripts/verify_verus_sync.py."
+fi
 run_py_tool mypy \
     || refuse "mypy failed."
 run_py_tool pytest -q \

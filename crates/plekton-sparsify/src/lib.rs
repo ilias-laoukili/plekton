@@ -259,7 +259,14 @@ pub fn score_edges(
                     expected,
                 });
             }
-            similarity::feature_cosine_scores(edges, feature_rows, feat_dim)
+            similarity::feature_cosine_scores(edges, feature_rows, feat_dim).map_err(|err| {
+                match err {
+                    similarity::SimilarityError::ZeroFeatureDim => SparsifyError::ZeroFeatureDim,
+                    similarity::SimilarityError::FeatureLengthMismatch { actual, .. } => {
+                        SparsifyError::FeatureLengthMismatch { actual, expected }
+                    }
+                }
+            })?
         }
     };
     Ok(scores)

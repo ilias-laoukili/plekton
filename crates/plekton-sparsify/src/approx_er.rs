@@ -50,7 +50,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use plekton_metrics::{components::count_components, count_to_f64};
+use plekton_metrics::count_to_f64;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
@@ -208,7 +208,9 @@ pub fn approx_er_scores_weighted(
         });
     }
 
-    let lap = build_weighted_laplacian(n_nodes, edges, weights);
+    let (weight_scale, scaled_weights) = scale_positive_weights(edges, weights);
+
+    let lap = build_weighted_laplacian(n_nodes, edges, scaled_weights.as_deref());
     let k = jl_dimension(n_nodes, config);
     let (batch_cap, mut batch) = allocate_streaming_batch(n_nodes, k)?;
 
@@ -217,10 +219,13 @@ pub fn approx_er_scores_weighted(
         reason = "k <= MAX_PROJECTION_COLS; 1/sqrt(k) scale is inherently floating-point"
     )]
     let scale = 1.0 / (k as f64).sqrt();
-    let sqrt_weights: Option<Vec<f64>> = weights.map(|ws| ws.iter().map(|w| w.sqrt()).collect());
+    let sqrt_weights: Option<Vec<f64>> = scaled_weights
+        .as_deref()
+        .map(|ws| ws.iter().map(|w| w.sqrt()).collect());
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     let mut scores = vec![0.0_f64; n_edges];
-    let is_connected = n_nodes >= 2 && count_components(n_nodes, edges) == 1;
+    let is_connected =
+        n_nodes >= 2 && lap.comp_offsets.len() == 2 && lap.comp_members.len() == n_nodes;
     let mut trace_acc = 0.0_f64;
     let unconverged_cols = AtomicUsize::new(0);
     let max_iters_reached = AtomicUsize::new(0);
@@ -260,11 +265,22 @@ pub fn approx_er_scores_weighted(
 
     for (score, &(u, v)) in scores.iter_mut().zip(edges.iter()) {
         if u != v {
-            *score = score.max(lap.resistance_floor);
+            let unscaled = score.max(lap.resistance_floor);
+            *score = weight_scale.map_or(unscaled, |m| {
+                let res = unscaled / m;
+                if res > 0.0 {
+                    res
+                } else {
+                    f64::MIN_POSITIVE
+                }
+            });
         }
     }
     let unconverged = unconverged_cols.into_inner();
-    let total_effective_resistance = is_connected.then(|| count_to_f64(n_nodes) * trace_acc);
+    let total_effective_resistance = is_connected.then(|| {
+        let raw = count_to_f64(n_nodes) * trace_acc;
+        weight_scale.map_or(raw, |m| raw / m)
+    });
     Ok(ApproxErOutput {
         scores,
         total_effective_resistance,
@@ -275,6 +291,25 @@ pub fn approx_er_scores_weighted(
             projection_dim: k,
         },
     })
+}
+
+fn scale_positive_weights(
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+) -> (Option<f64>, Option<Vec<f64>>) {
+    let Some(ws) = weights else {
+        return (None, None);
+    };
+    let max_w = edges
+        .iter()
+        .zip(ws.iter())
+        .filter_map(|(&(u, v), &w)| (u != v).then_some(w))
+        .fold(0.0_f64, f64::max);
+    if max_w > 0.0 {
+        (Some(max_w), Some(ws.iter().map(|&w| w / max_w).collect()))
+    } else {
+        (None, None)
+    }
 }
 
 fn validate_er_inputs(
@@ -538,6 +573,10 @@ fn pcg_jacobi_into(
     scratch.residual.copy_from_slice(b);
     lap.project_range(&mut scratch.residual);
     let b_norm = dot(&scratch.residual, &scratch.residual).sqrt();
+    if !b_norm.is_finite() {
+        b.copy_from_slice(&scratch.x);
+        return (0, false);
+    }
     if b_norm == 0.0 {
         b.copy_from_slice(&scratch.x);
         return (0, true);
@@ -946,5 +985,41 @@ mod tests {
             .map(|(_, &s)| s)
             .fold(0.0_f64, f64::max);
         assert!(bridge > triangle_max);
+    }
+
+    #[test]
+    fn extreme_finite_weights_converge_without_overflow_or_zero_scores() {
+        // 3-node path with 1e308 weights: degree[1] = 2e308 would overflow without max_w scaling.
+        let edges = [(0, 1), (1, 2)];
+        let huge = [1e308, 1e308];
+        let cfg = ApproxErConfig {
+            epsilon: 0.1,
+            seed: 7,
+            max_dim: Some(128),
+            ..ApproxErConfig::default()
+        };
+        let out_huge = approx_er_scores_weighted(3, &edges, Some(&huge), &cfg).unwrap();
+        assert!(out_huge.diagnostics.converged);
+        for &s in &out_huge.scores {
+            assert!(s.is_finite() && s > 0.0, "got {s}");
+            // Expected R_eff on a path edge of weight 1e308 is ~1e-308.
+            assert!(
+                s.mul_add(1e308, -1.0).abs() < 0.35,
+                "scaled score={}",
+                s * 1e308
+            );
+        }
+        let tot_huge = out_huge.total_effective_resistance.unwrap();
+        assert!(tot_huge.is_finite() && tot_huge > 0.0);
+
+        // Star with 1e307 weights (previously triggered +inf <= +inf false convergence).
+        let star = [(0, 1), (0, 2), (0, 3), (0, 4)];
+        let w_star = [1e307; 4];
+        let out_star = approx_er_scores_weighted(5, &star, Some(&w_star), &cfg).unwrap();
+        assert!(out_star.diagnostics.converged);
+        assert!(out_star
+            .scores
+            .iter()
+            .all(|&s| s.is_finite() && s.mul_add(1e307, -1.0).abs() < 0.35));
     }
 }

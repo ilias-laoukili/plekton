@@ -675,6 +675,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "csv",
+ "plekton-kernels",
  "plekton-metrics",
  "serde",
  "serde_json",
@@ -711,6 +712,7 @@ dependencies = [
  "numpy",
  "plekton",
  "plekton-fit",
+ "plekton-kernels",
  "plekton-metrics",
  "plekton-sparsify",
  "pyo3",

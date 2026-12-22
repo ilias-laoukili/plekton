@@ -44,8 +44,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use plekton_kernels::canonical::canon_edge as pair;
 use plekton_metrics::{
-    mixing::attribute_mixing, skipped::SkippedMetric, transitivity::transitivity,
+    count_to_f64 as to_f64, mixing::attribute_mixing, skipped::SkippedMetric,
+    transitivity::transitivity,
 };
 use rand::{distributions::WeightedIndex, seq::SliceRandom, Rng};
 use rand_chacha::ChaCha8Rng;
@@ -375,13 +377,27 @@ fn target_within(target: &MixingTarget, names: &[String]) -> f64 {
     if let Some(w) = target.within {
         return w;
     }
+    let max_entry = target
+        .matrix
+        .iter()
+        .flatten()
+        .flat_map(|(u, row)| {
+            row.iter()
+                .filter(|(v, _)| names.contains(u) && names.contains(v))
+                .map(|(_, &x)| x)
+        })
+        .fold(0.0_f64, f64::max);
+    if max_entry <= 0.0 {
+        return 0.0;
+    }
     let (mut diagonal, mut total) = (0.0, 0.0);
     for (u, row) in target.matrix.iter().flatten() {
-        for (v, x) in row {
+        for (v, &x) in row {
             if names.contains(u) && names.contains(v) {
-                total += x;
+                let scaled = x / max_entry;
+                total += scaled;
                 if u == v {
-                    diagonal += x;
+                    diagonal += scaled;
                 }
             }
         }
@@ -562,17 +578,33 @@ fn target_matrix(
             .enumerate()
             .map(|(i, s)| (s.as_str(), i))
             .collect();
+        let max_entry = matrix
+            .iter()
+            .flat_map(|(u, row)| {
+                row.iter()
+                    .filter(|(v, _)| {
+                        index.contains_key(u.as_str()) && index.contains_key(v.as_str())
+                    })
+                    .map(|(_, &x)| x)
+            })
+            .fold(0.0_f64, f64::max);
+        if max_entry <= 0.0 {
+            return Err(SynthGraphError::InvalidParameter(
+                "a mixing matrix names no category present in the nodes".into(),
+            ));
+        }
         let mut m = vec![vec![0.0; c]; c];
         for (u, row) in matrix {
-            for (v, x) in row {
+            for (v, &x) in row {
                 if let (Some(&i), Some(&j)) = (index.get(u.as_str()), index.get(v.as_str())) {
-                    m[i][j] += x / 2.0;
-                    m[j][i] += x / 2.0;
+                    let half = (x / max_entry) / 2.0;
+                    m[i][j] += half;
+                    m[j][i] += half;
                 }
             }
         }
         let total: f64 = m.iter().flatten().sum();
-        if total <= 0.0 {
+        if total <= 0.0 || !total.is_finite() {
             return Err(SynthGraphError::InvalidParameter(
                 "a mixing matrix names no category present in the nodes".into(),
             ));
@@ -986,18 +1018,6 @@ fn add_tie(
     placed[i][j] += 1.0;
 }
 
-const fn pair(u: usize, v: usize) -> (usize, usize) {
-    if u < v {
-        (u, v)
-    } else {
-        (v, u)
-    }
-}
-
-const fn to_f64(n: usize) -> f64 {
-    plekton_metrics::count_to_f64(n)
-}
-
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -1248,10 +1268,79 @@ impl Follow<'_> {
     }
 }
 
+fn build_directed_goal_matrix(
+    names: &[String],
+    matrix: &BTreeMap<String, BTreeMap<String, f64>>,
+) -> Result<Vec<Vec<f64>>, SynthGraphError> {
+    let c = names.len();
+    let index: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    let max_entry = matrix
+        .iter()
+        .flat_map(|(u, row)| {
+            row.iter()
+                .filter(|(v, _)| index.contains_key(u.as_str()) && index.contains_key(v.as_str()))
+                .map(|(_, &x)| x)
+        })
+        .fold(0.0_f64, f64::max);
+    if max_entry <= 0.0 {
+        return Err(SynthGraphError::InvalidParameter(
+            "a mixing matrix names no category present in the nodes".into(),
+        ));
+    }
+    let mut m = vec![vec![0.0; c]; c];
+    for (u, row) in matrix {
+        for (v, &x) in row {
+            if let (Some(&i), Some(&j)) = (index.get(u.as_str()), index.get(v.as_str())) {
+                m[i][j] += x / max_entry;
+            }
+        }
+    }
+    let goal_total: f64 = m.iter().flatten().sum();
+    if goal_total <= 0.0 || !goal_total.is_finite() {
+        return Err(SynthGraphError::InvalidParameter(
+            "a mixing matrix names no category present in the nodes".into(),
+        ));
+    }
+    Ok(m)
+}
+
 /// Directed ties: each node follows its wanted degree of others in its group,
 /// drawn without replacement with weight `popularity[v] x factors(u, v)`.
 /// The factors (one per targeted attribute and pair of categories, follower
 /// first) are fitted so that the expected ties meet every target.
+fn build_directed_follows<'a>(
+    request: &MixingRequest,
+    codes: &'a Codes<'_>,
+) -> Result<Vec<Follow<'a>>, SynthGraphError> {
+    let mut targeted = Vec::with_capacity(request.mixing.len());
+    for (name, target) in &request.mixing {
+        let (names, per_node) = &codes[name.as_str()];
+        let c = names.len();
+        if plekton_kernels::budget::check_quadratic_budget(c, MAX_MIXING_BLOCKS_SQ).is_none() {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "directed mixing attribute '{name}' has {c} categories ({} matrix entries > {MAX_MIXING_BLOCKS_SQ})",
+                c.saturating_mul(c)
+            )));
+        }
+        let goal = target
+            .matrix
+            .as_ref()
+            .map(|matrix| build_directed_goal_matrix(names, matrix))
+            .transpose()?;
+        targeted.push(Follow {
+            labels: per_node,
+            within: target.within,
+            goal,
+            factors: vec![vec![1.0; c]; c],
+        });
+    }
+    Ok(targeted)
+}
+
 fn directed_ties(
     request: &MixingRequest,
     codes: &Codes<'_>,
@@ -1275,50 +1364,33 @@ fn directed_ties(
         }
     }
 
-    let mut targeted = Vec::new();
-    for (name, target) in &request.mixing {
-        let (names, per_node) = &codes[name.as_str()];
-        let c = names.len();
-        let goal = match target.matrix.as_ref() {
-            Some(matrix) => {
-                let mut m = vec![vec![0.0; c]; c];
-                for (u, row) in matrix {
-                    for (v, x) in row {
-                        if let (Some(i), Some(j)) = (
-                            names.iter().position(|s| s == u),
-                            names.iter().position(|s| s == v),
-                        ) {
-                            m[i][j] += x;
-                        }
-                    }
-                }
-                let goal_total: f64 = m.iter().flatten().sum();
-                if goal_total <= 0.0 {
-                    return Err(SynthGraphError::InvalidParameter(
-                        "a mixing matrix names no category present in the nodes".into(),
-                    ));
-                }
-                Some(m)
-            }
-            None => None,
-        };
-        targeted.push(Follow {
-            labels: per_node,
-            within: target.within,
-            goal,
-            factors: vec![vec![1.0; c]; c],
-        });
-    }
+    let mut targeted = build_directed_follows(request, codes)?;
     let weight = |targeted: &[Follow<'_>], u: usize, v: usize| {
         targeted
             .iter()
             .fold(popularity[v], |w, t| w * t.factor(u, v))
     };
 
+    if !targeted.is_empty() {
+        let within_group_pairs: usize = in_group
+            .values()
+            .map(|members| {
+                members
+                    .len()
+                    .saturating_mul(members.len().saturating_sub(1))
+            })
+            .fold(0usize, usize::saturating_add);
+        if within_group_pairs > MAX_MIXING_BLOCKS_SQ {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "directed mixing_graph IPF over {within_group_pairs} within-group pairs exceeds budget ({MAX_MIXING_BLOCKS_SQ}); supply smaller groups or fewer nodes"
+            )));
+        }
+    }
+
     // shortcut: IPF refit iterates over within-group pairs; caching per-node weights avoids
     // evaluating `weight()` twice per pair while keeping the simple O(FIT_ROUNDS * sum |g|^2) form.
     let mut pair_weights: Vec<(usize, f64)> = Vec::new();
-    for _ in 0..FIT_ROUNDS {
+    for _ in 0..if targeted.is_empty() { 0 } else { FIT_ROUNDS } {
         let mut now: Vec<Vec<Vec<f64>>> = targeted
             .iter()
             .map(|t| vec![vec![0.0; t.factors.len()]; t.factors.len()])

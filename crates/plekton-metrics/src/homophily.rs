@@ -175,39 +175,7 @@ pub fn adjusted_homophily(
     edges: &[(usize, usize)],
     labels: &[usize],
 ) -> Result<Option<f64>, MissingLabel> {
-    if edges.is_empty() {
-        return Ok(None);
-    }
-    let mut class_deg: HashMap<usize, usize> = HashMap::new();
-    let mut same_edges = 0usize;
-    for &(u, v) in edges {
-        let lu = label_of(labels, u)?;
-        let lv = label_of(labels, v)?;
-        *class_deg.entry(lu).or_insert(0) += 1;
-        *class_deg.entry(lv).or_insert(0) += 1;
-        if lu == lv {
-            same_edges += 1;
-        }
-    }
-    if class_deg.len() < 2 {
-        return Ok(None);
-    }
-    let mut ordered: Vec<(usize, usize)> = class_deg.into_iter().collect();
-    ordered.sort_unstable_by_key(|&(cat, _)| cat);
-    let two_e = crate::count_to_f64(2 * edges.len());
-    let random: f64 = ordered
-        .iter()
-        .map(|&(_, d)| {
-            let share = crate::count_to_f64(d) / two_e;
-            share * share
-        })
-        .sum();
-    let denom = 1.0 - random;
-    if denom <= 0.0 {
-        return Ok(None);
-    }
-    let h_edge = crate::count_to_f64(same_edges) / crate::count_to_f64(edges.len());
-    Ok(Some((h_edge - random) / denom))
+    Ok(crate::mixing::attribute_mixing(edges, labels)?.and_then(|m| m.r))
 }
 
 /// Compute label informativeness `LI = I(y_u; y_v) / H(y)` over the degree-weighted

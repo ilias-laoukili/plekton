@@ -66,22 +66,29 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
         return None;
     }
 
-    // Per-node degree — accumulated from edges in [0, n_nodes).
-    let mut degree = vec![0usize; n_nodes];
-    let mut valid_edges = 0usize;
-    for &(source, target) in edges {
-        if source >= n_nodes || target >= n_nodes {
-            continue;
+    // Canonicalise to simple undirected edges in input order (ignore self-loops,
+    // OOB, duplicates) so simple graphs keep bit-identical summation order.
+    let mut seen: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::with_capacity(edges.len());
+    let mut simple: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
+    for &(u, v) in edges {
+        if let Some(edge) = plekton_kernels::canonical::canon_simple_edge(n_nodes, u, v) {
+            if seen.insert(edge) {
+                simple.push(edge);
+            }
         }
-        degree[source] += 1;
-        degree[target] += 1;
-        valid_edges += 1;
     }
-    if valid_edges == 0 {
+    if simple.is_empty() {
         return None;
     }
 
-    let edge_count = crate::count_to_f64(valid_edges);
+    let mut degree = vec![0usize; n_nodes];
+    for &(source, target) in &simple {
+        degree[source] += 1;
+        degree[target] += 1;
+    }
+
+    let edge_count = crate::count_to_f64(simple.len());
 
     // Newman (2002) r in two-pass mean-centered form to avoid catastrophic
     // cancellation on large near-regular graphs:
@@ -90,10 +97,7 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
     //   var  = Σ_i ((j_i - mean)² + (k_i - mean)²) / 2
     // Plain IEEE ops (no fused mul_add) keep rounding identical across OS/CPU targets.
     let mut sum_half_degree = 0.0f64;
-    for &(source, target) in edges {
-        if source >= n_nodes || target >= n_nodes {
-            continue;
-        }
+    for &(source, target) in &simple {
         let d_s = crate::count_to_f64(degree[source]);
         let d_t = crate::count_to_f64(degree[target]);
         sum_half_degree += f64::midpoint(d_s, d_t);
@@ -105,10 +109,7 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
         clippy::suboptimal_flops,
         reason = "plain IEEE rounding keeps JSON digests identical across OS/CPU targets"
     )]
-    for &(source, target) in edges {
-        if source >= n_nodes || target >= n_nodes {
-            continue;
-        }
+    for &(source, target) in &simple {
         let dj = crate::count_to_f64(degree[source]) - mean;
         let dk = crate::count_to_f64(degree[target]) - mean;
         cov += dj * dk;
@@ -203,6 +204,30 @@ mod tests {
         assert!(
             assortativity_value.is_some_and(|r| (-1.0..=1.0).contains(&r)),
             "r={assortativity_value:?} outside [-1, 1]",
+        );
+    }
+
+    #[test]
+    fn self_loops_and_duplicate_edges_do_not_corrupt_assortativity() {
+        let clean = vec![(0, 1), (1, 2), (2, 3), (3, 4)];
+        let dirty = vec![
+            (0, 1),
+            (1, 0),
+            (1, 2),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (0, 0),
+            (2, 2),
+        ];
+        assert_eq!(
+            degree_assortativity(5, &dirty),
+            degree_assortativity(5, &clean)
+        );
+        // Path 0-1-2 (star S_3) has r = -1.0 once the self-loop is ignored.
+        assert_eq!(
+            degree_assortativity(3, &[(0, 1), (1, 2), (0, 0)]),
+            Some(-1.0)
         );
     }
 }

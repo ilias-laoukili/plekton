@@ -26,7 +26,7 @@ Quick start
 from __future__ import annotations
 
 import math
-from importlib.metadata import PackageNotFoundError, version
+import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +34,8 @@ import numpy as np
 
 from plekton._graph import Graph, trusted_graph
 from plekton._seed import resolve_seed
+from plekton._validate import PKG_VERSION as _PKG_VERSION
+from plekton._validate import check_float, check_int
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Sequence
@@ -46,11 +48,6 @@ __all__ = [
 ]
 
 DIFFUSION_SCHEMA = "plekton.diffusion/v1"
-
-try:
-    _PKG_VERSION: str = version("plekton")
-except PackageNotFoundError:  # pragma: no cover - editable source tree
-    _PKG_VERSION = "0.0.0+unknown"
 
 _EPS = 1e-12
 _PROB_CLAMP = 1e-4
@@ -81,28 +78,11 @@ def _resolve_device(device: str) -> _torch.device:
 
 
 def _check_pos_int(name: str, value: object, *, minimum: int = 1) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        msg = f"{name} must be an integer, got {type(value).__name__}"
-        raise TypeError(msg)
-    val = int(value)
-    if val < minimum:
-        msg = f"{name} must be >= {minimum}, got {val}"
-        raise ValueError(msg)
-    return val
+    return check_int(name, value, minimum=minimum)
 
 
 def _check_pos_float(name: str, value: object) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value,
-        (int, float, np.integer, np.floating),
-    ):
-        msg = f"{name} must be a real number, got {type(value).__name__}"
-        raise TypeError(msg)
-    val = float(value)
-    if not math.isfinite(val) or val <= 0.0:
-        msg = f"{name} must be finite and > 0, got {value}"
-        raise ValueError(msg)
-    return val
+    return check_float(name, value, strictly_positive=True)
 
 
 def _cosine_schedule(n_steps: int, s: float = 0.008) -> tuple[np.ndarray, np.ndarray]:
@@ -493,6 +473,7 @@ class DiscreteGraphDiffusion:
 
         has_labels = graph_list[0].labels is not None
         label_set: set[int] = set()
+        min_nodes = 1 if has_labels else 2
         for idx, g in enumerate(graph_list):
             if not isinstance(g, Graph):
                 msg = f"graphs[{idx}] must be a plekton.Graph, got {type(g).__name__}"
@@ -503,10 +484,11 @@ class DiscreteGraphDiffusion:
                     "undirected graphs"
                 )
                 raise ValueError(msg)
-            if g.n_nodes < 1 or g.n_nodes > self.max_nodes:
+            if g.n_nodes < min_nodes or g.n_nodes > self.max_nodes:
                 msg = (
-                    f"graphs[{idx}] has n_nodes={g.n_nodes}, outside [1, {self.max_nodes}]; "
-                    "raise max_nodes explicitly if you have memory for O(N^2) diffusion"
+                    f"graphs[{idx}] has n_nodes={g.n_nodes}, outside [{min_nodes}, "
+                    f"{self.max_nodes}]; raise max_nodes explicitly if you have memory "
+                    "for O(N^2) diffusion"
                 )
                 raise ValueError(msg)
             if (g.labels is not None) != has_labels:
@@ -779,6 +761,7 @@ class DiscreteGraphDiffusion:
 
         used_seed = resolve_seed(seed)
         dev = _resolve_device(self._device_str if device is None else device)
+        self._device_str = str(dev)
         model = self._model.to(dev)
         model.eval()
 
@@ -868,16 +851,22 @@ class DiscreteGraphDiffusion:
             },
             "state_dict": {k: v.detach().cpu() for k, v in self._model.state_dict().items()},
         }
-        torch.save(payload, out_path)
+        tmp = out_path.with_name(f".{out_path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            with tmp.open("xb") as handle:
+                torch.save(payload, handle)
+            tmp.replace(out_path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return out_path
 
     @classmethod
     def load(cls, path: str | Path, *, device: str = "cpu") -> DiscreteGraphDiffusion:
         """Load a ``plekton.diffusion/v1`` checkpoint safely (``weights_only=True``).
 
-        A size prior outside ``[1, max_nodes]`` raises :class:`ValueError`: ``fit``
-        never writes one, so the file was edited or comes from elsewhere, and
-        :meth:`sample` would build ``O(N^2)`` masks for it.
+        Validates schema, config, size/edge/node priors, and state dict before
+        allocating model tensors.
         """
         _require_torch()
         import torch  # noqa: PLC0415 - optional extra, deferred until use
@@ -888,31 +877,43 @@ class DiscreteGraphDiffusion:
             msg = f"invalid diffusion checkpoint schema {schema!r}; expected {DIFFUSION_SCHEMA!r}"
             raise ValueError(msg)
 
-        cfg = payload["config"]
-        priors = payload["priors"]
-        obj = cls(
-            n_steps=int(cfg["n_steps"]),
-            hidden_dim=int(cfg["hidden_dim"]),
-            n_layers=int(cfg["n_layers"]),
-            n_heads=int(cfg["n_heads"]),
-            max_nodes=int(cfg["max_nodes"]),
-            lambda_edge=float(cfg["lambda_edge"]),
-            seed=int(cfg["seed"]),
-        )
-        obj._size_values = [int(x) for x in priors["size_values"]]
-        outside = [n for n in obj._size_values if not 1 <= n <= obj.max_nodes]
-        if outside:
-            msg = (
-                f"checkpoint size prior has n_nodes={outside[0]}, outside [1, {obj.max_nodes}] "
-                "(max_nodes); plekton never writes such a checkpoint"
+        try:
+            cfg = payload["config"]
+            priors = payload["priors"]
+            state_dict = payload["state_dict"]
+            obj = cls(
+                n_steps=int(cfg["n_steps"]),
+                hidden_dim=int(cfg["hidden_dim"]),
+                n_layers=int(cfg["n_layers"]),
+                n_heads=int(cfg["n_heads"]),
+                max_nodes=int(cfg["max_nodes"]),
+                lambda_edge=float(cfg["lambda_edge"]),
+                seed=int(cfg["seed"]),
             )
-            raise ValueError(msg)
-        obj._size_probs = [float(x) for x in priors["size_probs"]]
-        obj._m_edge = [float(x) for x in priors["m_edge"]]
-        obj._m_node = None if priors["m_node"] is None else [float(x) for x in priors["m_node"]]
-        obj._label_values = (
-            None if priors["label_values"] is None else [int(x) for x in priors["label_values"]]
+            size_values = [int(x) for x in priors["size_values"]]
+            size_probs = [float(x) for x in priors["size_probs"]]
+            m_edge = [float(x) for x in priors["m_edge"]]
+            m_node = None if priors["m_node"] is None else [float(x) for x in priors["m_node"]]
+            label_values = (
+                None if priors["label_values"] is None else [int(x) for x in priors["label_values"]]
+            )
+        except (KeyError, TypeError) as exc:
+            msg = f"malformed diffusion checkpoint: {exc}"
+            raise ValueError(msg) from exc
+
+        _validate_loaded_priors(
+            max_nodes=obj.max_nodes,
+            size_values=size_values,
+            size_probs=size_probs,
+            m_edge=m_edge,
+            m_node=m_node,
+            label_values=label_values,
         )
+        obj._size_values = size_values
+        obj._size_probs = size_probs
+        obj._m_edge = m_edge
+        obj._m_node = m_node
+        obj._label_values = label_values
         n_classes = 0 if obj._label_values is None else len(obj._label_values)
 
         dev = _resolve_device(device)
@@ -923,8 +924,57 @@ class DiscreteGraphDiffusion:
             n_heads=obj.n_heads,
             n_classes=n_classes,
         )
-        model.load_state_dict(payload["state_dict"])
+        model.load_state_dict(state_dict)
         model.to(dev)
         model.eval()
         obj._model = model
         return obj
+
+
+def _validate_loaded_priors(
+    *,
+    max_nodes: int,
+    size_values: list[int],
+    size_probs: list[float],
+    m_edge: list[float],
+    m_node: list[float] | None,
+    label_values: list[int] | None,
+) -> None:
+    if not size_values or len(size_values) != len(size_probs):
+        msg = "checkpoint size_values and size_probs must be non-empty and equal length"
+        raise ValueError(msg)
+    outside = [n for n in size_values if not 1 <= n <= max_nodes]
+    if outside:
+        msg = (
+            f"checkpoint size prior has n_nodes={outside[0]}, outside [1, {max_nodes}] "
+            "(max_nodes); plekton never writes such a checkpoint"
+        )
+        raise ValueError(msg)
+    if any(not math.isfinite(p) or p < 0.0 for p in size_probs) or not math.isclose(
+        sum(size_probs), 1.0, abs_tol=1e-4
+    ):
+        msg = "checkpoint size_probs must be non-negative finite probabilities summing to 1"
+        raise ValueError(msg)
+    edge_prior_len = 2
+    if (
+        len(m_edge) != edge_prior_len
+        or any(not math.isfinite(p) or p < 0.0 for p in m_edge)
+        or not math.isclose(sum(m_edge), 1.0, abs_tol=1e-4)
+    ):
+        msg = "checkpoint m_edge must be a 2-element probability distribution"
+        raise ValueError(msg)
+    if (m_node is None) != (label_values is None):
+        msg = "checkpoint m_node and label_values must both be present or both None"
+        raise ValueError(msg)
+    if (
+        m_node is not None
+        and label_values is not None
+        and (
+            not m_node
+            or len(m_node) != len(label_values)
+            or any(not math.isfinite(p) or p < 0.0 for p in m_node)
+            or not math.isclose(sum(m_node), 1.0, abs_tol=1e-4)
+        )
+    ):
+        msg = "checkpoint m_node must be a valid probability distribution matching label_values"
+        raise ValueError(msg)

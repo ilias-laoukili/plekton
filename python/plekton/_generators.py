@@ -12,7 +12,6 @@ then ``None``, and ``metadata["metrics_skipped"]`` says why, as in the JSON.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +20,8 @@ import numpy as np
 from plekton import _plekton as _ext
 from plekton._graph import Graph, trusted_graph
 from plekton._seed import resolve_seed
+from plekton._validate import check_float as _check_float
+from plekton._validate import check_int as _check_int
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import numpy.typing as npt
@@ -198,31 +199,6 @@ def generate_csbm(  # noqa: PLR0913 - the cSBM keyword surface, one argument per
     )
 
 
-def _check_int(name: str, value: object, *, minimum: int = 0) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        msg = f"{name} must be an integer, got {type(value).__name__}"
-        raise TypeError(msg)
-    val = int(value)
-    if val < minimum:
-        msg = f"{name} must be >= {minimum}, got {val}"
-        raise ValueError(msg)
-    return val
-
-
-def _check_float(name: str, value: object) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value,
-        (int, float, np.integer, np.floating),
-    ):
-        msg = f"{name} must be a real number, got {type(value).__name__}"
-        raise TypeError(msg)
-    val = float(value)
-    if not math.isfinite(val):
-        msg = f"{name} must be finite, got {value}"
-        raise ValueError(msg)
-    return val
-
-
 def generate_bter(
     degree_counts: Mapping[int, int] | Sequence[tuple[int, int]],
     clustering_by_degree: Mapping[int, float] | Sequence[tuple[int, float]] = (),
@@ -359,7 +335,7 @@ def generate_agm(
         nz = np.flatnonzero(f_mat[:, c] > 0.0)
         comm_members.append([(int(u), float(f_mat[u, c])) for u in nz])
     used = resolve_seed(seed)
-    edges, labels, _ = _ext.generate_agm(n_nodes, comm_members, bg, used)
+    edges, labels = _ext.generate_agm(n_nodes, comm_members, bg, used)
     return trusted_graph(
         edges,
         n_nodes,
@@ -405,7 +381,7 @@ def generate_agm_from_communities(
             clean.append((uid, strength))
         ordered_comms.append(clean)
     used = resolve_seed(seed)
-    edges, labels, _ = _ext.generate_agm(n, ordered_comms, bg, used)
+    edges, labels = _ext.generate_agm(n, ordered_comms, bg, used)
     return trusted_graph(
         edges,
         n,
@@ -441,7 +417,7 @@ def generate_overlapping_sbm(
     strength = _check_float("affiliation_strength", affiliation_strength)
     bg = _check_float("background_prob", background_prob)
     used = resolve_seed(seed)
-    edges, labels, _ = _ext.generate_overlapping_sbm(n, k, avg_m, strength, bg, used)
+    edges, labels = _ext.generate_overlapping_sbm(n, k, avg_m, strength, bg, used)
     return trusted_graph(
         edges,
         n,

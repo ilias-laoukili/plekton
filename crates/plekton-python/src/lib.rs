@@ -46,11 +46,44 @@ mod temporal_py;
 
 use edges_py::{pairs_to_array2, read_labels, to_i64, try_to_i64};
 
-fn err(e: SynthGraphError) -> PyErr {
+pub(crate) fn err(e: SynthGraphError) -> PyErr {
     match e {
         SynthGraphError::Io(io_err) => io_err.into(),
         other => PyValueError::new_err(other.to_string()),
     }
+}
+
+fn write_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".plekton-json-{pid}-{seq}.tmp"));
+    let write_res = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(io_err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err);
+    }
+    if let Err(io_err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err);
+    }
+    Ok(())
 }
 
 /// `(edges [E, 2], labels [N], effective_h)`; `effective_h` is `None` without edges.
@@ -414,7 +447,7 @@ fn graph_to_json<'py>(
         }
         let json = serde_json::to_string_pretty(&graph).map_err(SynthGraphError::Serialization)?;
         if let Some(out_path) = path_owned {
-            fs::write(out_path, &json).map_err(SynthGraphError::Io)?;
+            write_atomic(&out_path, &json).map_err(SynthGraphError::Io)?;
         }
         Ok(json)
     })
@@ -549,19 +582,51 @@ fn parse_graph_json(json_str: &str) -> Result<ParsedGraph, String> {
         None => None,
     };
 
+    let n_nodes = graph.nodes.len();
     let GraphOutput { edges, .. } = graph;
+    let edges = validate_json_edges(
+        edges.into_iter().map(|e| (e.source, e.target)),
+        n_nodes,
+        directed,
+    )?;
+    let weights = weights_vec.map(Array1::from);
+    Ok((edges, labels, x, weights, directed, metadata))
+}
+
+fn validate_json_edges(
+    edges: impl ExactSizeIterator<Item = (usize, usize)>,
+    n_nodes: usize,
+    directed: bool,
+) -> Result<Array2<i64>, String> {
+    let mut seen: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::with_capacity(edges.len());
     let pairs = edges
-        .into_iter()
-        .map(|edge| {
+        .map(|(source, target)| {
+            if source >= n_nodes || target >= n_nodes {
+                return Err(format!(
+                    "edge ({source}, {target}) references a node outside 0..{n_nodes}"
+                ));
+            }
+            if source == target {
+                return Err(format!("self-loop ({source}, {target}) is not allowed"));
+            }
+            let key = if directed {
+                (source, target)
+            } else {
+                plekton_kernels::canonical::canon_edge(source, target)
+            };
+            if !seen.insert(key) {
+                return Err(format!(
+                    "duplicate edge ({source}, {target}) is not allowed"
+                ));
+            }
             Ok([
-                try_to_i64(edge.source, "edge source")?,
-                try_to_i64(edge.target, "edge target")?,
+                try_to_i64(source, "edge source")?,
+                try_to_i64(target, "edge target")?,
             ])
         })
         .collect::<Result<Vec<[i64; 2]>, String>>()?;
-    let edges = pairs_to_array2(pairs)?;
-    let weights = weights_vec.map(Array1::from);
-    Ok((edges, labels, x, weights, directed, metadata))
+    pairs_to_array2(pairs)
 }
 
 // ─── Config-driven dispatch ──────────────────────────────────────────────────

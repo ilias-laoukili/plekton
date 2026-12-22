@@ -146,3 +146,75 @@ fn property_json_v2_roundtrip_is_lossless_on_pathological_weights_and_sizes() {
         }
     }
 }
+
+#[test]
+fn audit_regressions_budgets_hawkes_welford_mixing_hyperbolic_and_config() {
+    use plekton::{
+        fit_hawkes_params_core, fit_hawkes_params_undirected_core, generate_coupled_signals_core,
+        generate_from_config_native, generate_mixing_graph_json, null_distribution,
+        rewire_degree_preserving_batch, summarise_null_samples, NullMetric,
+    };
+
+    // #2: n_nodes = 0 with huge n_steps must be rejected, not OOM.
+    assert!(
+        generate_coupled_signals_core(0, &[], None, false, 1 << 50, 1, 0.1, 0.5, 1.0, Some(1))
+            .is_err()
+    );
+    assert!(fit_hawkes_params_core(usize::MAX, &[0, 0, 0, 0], &[0.0, 1.0, 2.0, 3.0], 4.0).is_err());
+    assert!(rewire_degree_preserving_batch(usize::MAX, &[], 1, None, 1).is_err());
+    assert!(
+        null_distribution(usize::MAX, &[], None, NullMetric::Assortativity, 1, None, 1).is_err()
+    );
+    assert!(arrays_to_graph_output_v2(usize::MAX, &[], None, None, None, false, None).is_err());
+
+    // #8: Unsorted or overflowing-span Hawkes timestamps are rejected.
+    assert!(fit_hawkes_params_core(2, &[0, 0, 1, 1], &[10.0, 1.0, 2.0, 3.0], 10.0).is_err());
+    assert!(fit_hawkes_params_undirected_core(
+        2,
+        &[(0, 1), (0, 1), (0, 1), (0, 1)],
+        &[-1e308, 1e308, 1e308, 1e308],
+        10.0,
+    )
+    .is_err());
+
+    // Welford extreme finite values must never return std = Some(NaN).
+    let summary = summarise_null_samples(Some(0.0), vec![Some(1e308), Some(-1e308)]);
+    assert!(summary.std.is_none_or(f64::is_finite));
+
+    // #7: mixing_graph 1e308 matrix entries must not overflow to NaN / 0 edges.
+    let mix_req = r#"{
+        "nodes": 4,
+        "attributes": {"x": ["a", "a", "b", "b"]},
+        "mean_degree": 1.0,
+        "mixing": {"x": {"matrix": {"a": {"a": 1e308}, "b": {"b": 1e308}}}},
+        "seed": 1
+    }"#;
+    let mix_out: serde_json::Value =
+        serde_json::from_str(&generate_mixing_graph_json(mix_req).unwrap()).unwrap();
+    assert_ne!(mix_out["edges"].as_array().unwrap().len(), 0);
+    assert!(mix_out["mixing"]["x"]["target"].as_f64().is_some());
+
+    // #14: hyperbolic rejects subnormal temperature and runs dyadic path cleanly for N > 4096.
+    assert!(generate_hyperbolic_core(10, 4.0, 2.5, 1e-320, Some(1)).is_err());
+    let big_hyp = generate_hyperbolic_core(5_000, 6.0, 2.7, 0.4, Some(42)).unwrap();
+    assert_simple_canonical(big_hyp.n_nodes, &big_hyp.edges);
+    let mean_deg = 2.0 * f64::from(u32::try_from(big_hyp.edges.len()).unwrap())
+        / f64::from(u32::try_from(big_hyp.n_nodes).unwrap());
+    assert!(
+        (mean_deg - 6.0).abs() < 2.0,
+        "dyadic hyperbolic mean_deg drifted: {mean_deg}"
+    );
+
+    // Config b_matrix overrides homophily/avg_degree on SBM path.
+    let cfg = r#"{
+        "model_type": "sbm",
+        "seed": 7,
+        "parameters": {
+            "n_nodes": 20,
+            "n_communities": 2,
+            "b_matrix": [0.8, 0.1, 0.1, 0.8],
+            "homophily": -1.0
+        }
+    }"#;
+    assert!(generate_from_config_native(cfg).is_ok());
+}

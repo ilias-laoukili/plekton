@@ -43,7 +43,6 @@ Optional extras::
 from __future__ import annotations
 
 import json
-from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -61,12 +60,13 @@ from plekton._generators import (
     generate_sbm,
     generate_sbm_from_fit,
 )
-from plekton._graph import Graph, thaw_metadata
+from plekton._graph import Graph, require_plain_edges, thaw_metadata
 from plekton._plekton import generate_from_config as _generate_from_config
 from plekton._plekton import (
     graph_to_json as _graph_to_json,
 )
 from plekton._seed import resolve_seed
+from plekton._validate import PKG_VERSION
 from plekton.mixing import generate_mixing_graph_json, mixing_graph
 
 if TYPE_CHECKING:
@@ -114,13 +114,12 @@ def to_json(
             "plekton.Graph(edges, n_nodes=...) or plekton.Graph.from_edge_index(...)"
         )
         raise TypeError(msg)
-    if graph.edge_attrs and not drop_edge_attrs:
-        names = ", ".join(sorted(graph.edge_attrs))
-        msg = (
-            f"plekton.graph/v2 does not carry arbitrary edge_attrs ({names}); pass "
-            "drop_edge_attrs=True to write without them (or use Graph.save_npz)"
-        )
-        raise ValueError(msg)
+    require_plain_edges(
+        graph,
+        target="plekton.graph/v2",
+        verb="write",
+        drop_edge_attrs=drop_edge_attrs,
+    )
 
     x = None if graph.x is None else np.ascontiguousarray(graph.x, dtype=np.float64)
     metadata_json = json.dumps(thaw_metadata(graph.metadata), sort_keys=True, allow_nan=False)
@@ -147,10 +146,7 @@ def to_json(
     )
 
 
-try:
-    __version__: str = version("plekton")
-except PackageNotFoundError:  # pragma: no cover - editable source tree without dist-info
-    __version__ = "0.0.0+unknown"
+__version__: str = PKG_VERSION
 
 __all__ = [
     "Graph",

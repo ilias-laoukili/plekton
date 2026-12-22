@@ -25,6 +25,9 @@ import numpy as np
 from plekton._graph import Graph, as_graph, node_labels, trusted_graph
 from plekton._plekton import null as _ext
 from plekton._seed import resolve_seed
+from plekton._validate import check_int
+
+_CUSTOM_BATCH_SIZE = 32
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Callable
@@ -94,14 +97,7 @@ def _check_degrees(degrees: npt.ArrayLike) -> tuple[np.ndarray, bool]:
 def _check_nonneg_int(name: str, value: int | np.integer | None, *, minimum: int = 0) -> int | None:
     if value is None:
         return None
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        msg = f"{name} must be an integer, got {type(value).__name__}"
-        raise TypeError(msg)
-    val = int(value)
-    if val < minimum:
-        msg = f"{name} must be >= {minimum}, got {val}"
-        raise ValueError(msg)
-    return val
+    return check_int(name, value, minimum=minimum)
 
 
 def is_graphical(degrees: npt.ArrayLike) -> bool:
@@ -249,15 +245,21 @@ def null_distribution(
     )
     obs_graph = trusted_graph(g.edges, g.n_nodes, labels=lbls_opt, x=g.x)
     observed = _coerce_scalar(metric(obs_graph))
-    batch_edges = _ext.rewire_degree_preserving_batch(
-        g.n_nodes,
-        g.edges,
-        checked_samples,
-        swaps,
-        resolved,
-    )
-    sample_vals = [
-        _coerce_scalar(metric(trusted_graph(e, g.n_nodes, labels=lbls_opt, x=g.x)))
-        for e in batch_edges
-    ]
+    sample_vals: list[float | None] = []
+    done = 0
+    while done < checked_samples:
+        take = min(checked_samples - done, _CUSTOM_BATCH_SIZE)
+        batch_edges = _ext.rewire_degree_preserving_batch(
+            g.n_nodes,
+            g.edges,
+            take,
+            swaps,
+            resolved,
+            done,
+        )
+        sample_vals.extend(
+            _coerce_scalar(metric(trusted_graph(e, g.n_nodes, labels=lbls_opt, x=g.x)))
+            for e in batch_edges
+        )
+        done += take
     return _ext.summarise_samples(observed, sample_vals, resolved)

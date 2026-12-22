@@ -32,13 +32,38 @@ const PALETTE: [&str; 8] = [
     "#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#b07aa1", "#76b7b2", "#edc948", "#9c755f",
 ];
 
-/// Escape a string for a DOT quoted identifier.
+/// Escape a string for a DOT quoted identifier (used when `text` contains no `\`).
 fn escape(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\r', "\\r")
         .replace('\n', "\\n")
         .replace('\0', "\\0")
+}
+
+/// Format any string safely as a DOT attribute value (`"..."` normally, or HTML-like `<...>`
+/// when the text contains `\`, because `GraphViz`'s `scan.l` treats only `\"` as an escape and
+/// fails to close quoted strings ending in a backslash).
+fn dot_value(text: &str) -> String {
+    if !text.contains('\\') {
+        return format!("\"{}\"", escape(text));
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('<');
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str("<BR/>"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('>');
+    out
 }
 
 /// The part of an id a reader reads, for the label.
@@ -140,13 +165,13 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
         // domain and a kind glued to the front of it — and every node wearing one is what made
         // the drawing unreadable on real data. The kind moves into the tooltip beside it, where
         // it says more than it did alone: the colour and the legend already carry the kind.
+        let tooltip = format!("{} ({})", entity.id, entity.kind);
         let _ = writeln!(
             out,
-            "  n{index} [label=\"{}\", fillcolor=\"{}\", tooltip=\"{} ({})\"];",
-            escape(short_label(&entity.id)),
+            "  n{index} [label={}, fillcolor=\"{}\", tooltip={}];",
+            dot_value(short_label(&entity.id)),
             colour_of(&entity.kind),
-            escape(&entity.id),
-            escape(&entity.kind),
+            dot_value(&tooltip),
         );
     }
     out.push('\n');
@@ -170,8 +195,8 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
         };
         let _ = writeln!(
             out,
-            "  n{src} -- n{dst} [label=\"{}\"];",
-            escape(&relation.kind)
+            "  n{src} -- n{dst} [label={}];",
+            dot_value(&relation.kind)
         );
     }
 
@@ -183,8 +208,8 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
         for (index, kind) in kinds.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "    legend{index} [label=\"{}\", fillcolor=\"{}\", shape=box];",
-                escape(kind),
+                "    legend{index} [label={}, fillcolor=\"{}\", shape=box];",
+                dot_value(kind),
                 PALETTE[index % PALETTE.len()]
             );
         }
@@ -376,5 +401,31 @@ mod tests {
             !dot.lines().any(|line| line.starts_with("injected")),
             "newline broke out of comment or quoted attribute:\n{dot}"
         );
+    }
+
+    #[test]
+    fn trailing_backslashes_use_html_labels_and_never_break_dot_quotes() {
+        let graph = build(
+            Extraction {
+                entities: vec![
+                    Entity::new(r"win:path:C:\temp\", "path"),
+                    Entity::new(r#"win:path:D:\a\"b\"#, "path"),
+                ],
+                relations: vec![Relation::new(
+                    r"win:path:C:\temp\",
+                    r#"win:path:D:\a\"b\"#,
+                    r"rel\",
+                )],
+                records_parsed: 1,
+                ..Extraction::default()
+            },
+            DEFAULT_TOP_HUBS,
+        );
+        let dot = to_dot(&graph);
+        assert!(dot.contains(r"label=<C:\temp\>"), "{dot}");
+        assert!(dot.contains(r"label=<rel\>"), "{dot}");
+        // Must never emit an unclosed quoted string ending in `\"`.
+        assert!(!dot.contains(r#"\"","#), "{dot}");
+        assert!(!dot.contains(r#"\"]"#), "{dot}");
     }
 }

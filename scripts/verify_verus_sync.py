@@ -26,6 +26,7 @@ KERNELS_SRC = ROOT / "crates" / "plekton-kernels" / "src"
 FORBIDDEN_TCB_TOKENS: frozenset[str] = frozenset(
     {
         "assume",
+        "assume_specification",
         "admit",
         "external_body",
         "external_fn_specification",
@@ -43,13 +44,17 @@ FORBIDDEN_TCB_TOKENS: frozenset[str] = frozenset(
 
 _TOKEN_RE = re.compile(
     r"""
+    \s+                                       | # whitespace
     //[^\n]*                                  | # line comment
     /\*[\s\S]*?\*/                            | # block comment
     "(?:\\.|[^"\\])*"                         | # string literal
+    '(?:\\.|[^'\\])'                          | # char literal
+    '[A-Za-z_][A-Za-z0-9_]*                   | # lifetime
     [A-Za-z_][A-Za-z0-9_]*                    | # identifier / keyword
     [0-9][0-9_]*(?:u128|u64|u32|u16|u8|usize)?| # integer literal
-    ==>| <==>| <=| >=| ==| !=| &&| \|\|| ::| ->| \+=| -=|
-    [{}()\[\];:,.\-+*/%<>!=&|#@?]
+    =~~=| =~=| ~=| ===| !==| &&&| \|\|\||
+    ==>| <==>| <=| >=| ==| !=| &&| \|\|| ::| ->| =>| \+=| -=|
+    [{}()\[\];:,.\-+*/%<>!=&|^#@?~]
     """,
     re.VERBOSE,
 )
@@ -61,12 +66,20 @@ _MIN_PAREN_TOKENS = 2
 
 
 def tokenize(source: str) -> list[str]:
-    """Tokenize Rust/Verus source, stripping comments and whitespace."""
-    return [
-        tok
-        for match in _TOKEN_RE.finditer(source)
-        if not (tok := match.group(0)).startswith(("//", "/*"))
-    ]
+    """Tokenize Rust/Verus source strictly, rejecting any unrecognized character."""
+    tokens: list[str] = []
+    pos = 0
+    n = len(source)
+    while pos < n:
+        match = _TOKEN_RE.match(source, pos)
+        if match is None:
+            msg = f"unrecognized token starting with {source[pos : pos + 16]!r} at offset {pos}"
+            raise ValueError(msg)
+        tok = match.group(0)
+        pos = match.end()
+        if not tok[0].isspace() and not tok.startswith(("//", "/*")):
+            tokens.append(tok)
+    return tokens
 
 
 def find_matching(tokens: list[str], open_idx: int) -> int:

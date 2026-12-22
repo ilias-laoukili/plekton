@@ -22,6 +22,7 @@ permissions:
 
 env:
   VERUS_VERSION: "0.2026.12.20.7c69201"
+  VERUS_SHA256: "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
   VERUS_RUST_TOOLCHAIN: "1.100.1-x86_64-unknown-linux-gnu"
 
 jobs:
@@ -29,8 +30,8 @@ jobs:
     name: Verus formal verification (∀ N)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Audit TCB hygiene and executable sync
@@ -42,6 +43,7 @@ jobs:
           ARCHIVE="verus-${VERUS_VERSION}-x86-linux.zip"
           URL="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/${ARCHIVE}"
           curl -fsSL -o verus.zip "${URL}"
+          echo "${VERUS_SHA256}  verus.zip" | sha256sum -c -
           unzip -q verus.zip -d verus-bin
       - name: Verify all discrete kernels with Z3
         run: |

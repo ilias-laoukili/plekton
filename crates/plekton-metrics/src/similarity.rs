@@ -27,9 +27,39 @@
 //! target`, each undirected edge once) and return a `Vec<f64>` aligned with the
 //! input `edges` slice.
 
+use std::fmt;
+
 use rayon::prelude::*;
 
 use crate::{count_to_f64, sorted_intersection_count, sorted_neighbours};
+
+/// Input validation errors for [`feature_cosine_scores`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimilarityError {
+    /// Feature dimension was zero.
+    ZeroFeatureDim,
+    /// `features.len()` was not divisible by `feat_dim`.
+    FeatureLengthMismatch {
+        /// Actual flat feature length supplied.
+        actual: usize,
+        /// Supplied feature dimension.
+        feat_dim: usize,
+    },
+}
+
+impl fmt::Display for SimilarityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ZeroFeatureDim => write!(f, "feat_dim must be non-zero"),
+            Self::FeatureLengthMismatch { actual, feat_dim } => write!(
+                f,
+                "features length ({actual}) is not divisible by feat_dim ({feat_dim})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SimilarityError {}
 
 /// Compute the Jaccard similarity of every edge.
 ///
@@ -172,16 +202,24 @@ pub fn degree_product_scores(
 /// * `features` – Flat row-major features, length `n_nodes · feat_dim`.
 /// * `feat_dim` – Feature dimension (must be non-zero and divide `features.len()`).
 ///
-/// # Panics
-/// Panics if `feat_dim == 0`, so callers must validate it (the `PyO3` wrapper
-/// surfaces this as a `ValueError` rather than a panic).
-#[must_use]
+/// # Errors
+/// Returns [`SimilarityError::ZeroFeatureDim`] if `feat_dim == 0`, or
+/// [`SimilarityError::FeatureLengthMismatch`] if `features.len()` is not
+/// divisible by `feat_dim`.
 pub fn feature_cosine_scores(
     edges: &[(usize, usize)],
     features: &[f32],
     feat_dim: usize,
-) -> Vec<f64> {
-    assert!(feat_dim > 0, "feat_dim must be non-zero");
+) -> Result<Vec<f64>, SimilarityError> {
+    if feat_dim == 0 {
+        return Err(SimilarityError::ZeroFeatureDim);
+    }
+    if !features.len().is_multiple_of(feat_dim) {
+        return Err(SimilarityError::FeatureLengthMismatch {
+            actual: features.len(),
+            feat_dim,
+        });
+    }
     let n_nodes = features.len() / feat_dim;
 
     let row = |i: usize| &features[i * feat_dim..(i + 1) * feat_dim];
@@ -197,7 +235,7 @@ pub fn feature_cosine_scores(
         })
         .collect();
 
-    edges
+    Ok(edges
         .par_iter()
         .map(|&(u, v)| {
             if u >= n_nodes || v >= n_nodes {
@@ -217,7 +255,7 @@ pub fn feature_cosine_scores(
             }
             (dot / denom).clamp(0.0, 1.0)
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -294,7 +332,8 @@ mod tests {
     fn feature_cosine_orthogonal_and_parallel() {
         // node0=[1,0], node1=[1,0], node2=[0,1].
         let features = [1.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0];
-        let s = feature_cosine_scores(&[(0, 1), (0, 2), (1, 2)], &features, 2);
+        let s = feature_cosine_scores(&[(0, 1), (0, 2), (1, 2)], &features, 2)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!((s[0] - 1.0).abs() < 1e-9); // parallel
         assert!(s[1].abs() < 1e-9); // orthogonal → clamped 0
         assert!((s[2].abs()) < 1e-9);
@@ -304,12 +343,28 @@ mod tests {
     fn feature_cosine_handles_small_vectors_zeros_and_nan() {
         // Identical tiny vectors (1e-12) must still yield cosine 1.0, not be crushed by a floor.
         let tiny = [1e-12_f32, 0.0, 1e-12_f32, 0.0];
-        let s = feature_cosine_scores(&[(0, 1)], &tiny, 2);
+        let s = feature_cosine_scores(&[(0, 1)], &tiny, 2).unwrap_or_else(|e| panic!("{e}"));
         assert!((s[0] - 1.0).abs() < 1e-9, "got {}", s[0]);
 
         // Zero-norm and NaN rows yield 0.0 safely.
         let weird = [0.0_f32, 0.0, 1.0, 0.0, f32::NAN, 1.0];
-        let s2 = feature_cosine_scores(&[(0, 1), (1, 2)], &weird, 2);
+        let s2 =
+            feature_cosine_scores(&[(0, 1), (1, 2)], &weird, 2).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(s2, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn feature_cosine_rejects_zero_dim_and_ragged_features() {
+        assert_eq!(
+            feature_cosine_scores(&[(0, 1)], &[1.0, 2.0], 0),
+            Err(SimilarityError::ZeroFeatureDim)
+        );
+        assert_eq!(
+            feature_cosine_scores(&[(0, 1)], &[1.0, 0.0, 1.0], 2),
+            Err(SimilarityError::FeatureLengthMismatch {
+                actual: 3,
+                feat_dim: 2
+            })
+        );
     }
 }

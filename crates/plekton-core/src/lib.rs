@@ -59,8 +59,9 @@ pub use mixing::{
 };
 pub use null_models::{
     configuration_model_simple, is_graphical, null_distribution, rewire_degree_preserving,
-    rewire_degree_preserving_batch, summarise_null_samples, NullDistributionResult, NullMetric,
-    DEFAULT_SWAP_MULTIPLIER, MAX_CONFIGURATION_EDGES,
+    rewire_degree_preserving_batch, rewire_degree_preserving_batch_with_offset,
+    summarise_null_samples, NullDistributionResult, NullMetric, DEFAULT_SWAP_MULTIPLIER,
+    MAX_CONFIGURATION_EDGES, MAX_NULL_BATCH_EDGES,
 };
 pub use output::{
     arrays_to_graph_output_v2, collect_edge_weights, collect_node_features, collect_node_labels,

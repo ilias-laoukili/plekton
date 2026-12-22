@@ -140,6 +140,7 @@ pub fn generate_coupled_signals_core(
         noise_std,
     )?;
     check_size("n_nodes", n_nodes)?;
+    check_size("n_steps", n_steps)?;
     let total = n_nodes.saturating_mul(n_steps).saturating_mul(n_dims);
     check_size("signal tensor size n_nodes * n_steps * n_dims", total)?;
 
@@ -1120,6 +1121,7 @@ pub fn fit_hawkes_params_core(
     timestamps: &[f64],
     duration: f64,
 ) -> Result<(f64, Option<f64>), SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     if sources.len() != timestamps.len() {
         return Err(SynthGraphError::InvalidParameter(format!(
             "sources length ({}) does not match timestamps length ({})",
@@ -1137,6 +1139,12 @@ pub fn fit_hawkes_params_core(
     }
 
     let t0 = timestamps[0];
+    if !t0.is_finite() {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "non-finite timestamp {t0}"
+        )));
+    }
+    let mut prev_t = t0;
     let mut per_node: Vec<Vec<f64>> = vec![Vec::new(); n_nodes];
     for (&u, &t) in sources.iter().zip(timestamps.iter()) {
         if u >= n_nodes {
@@ -1149,7 +1157,19 @@ pub fn fit_hawkes_params_core(
                 "non-finite timestamp {t}"
             )));
         }
-        per_node[u].push((t - t0).max(0.0));
+        if t < prev_t {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "timestamps must be non-decreasing ({t} < {prev_t})"
+            )));
+        }
+        let rel = t - t0;
+        if !rel.is_finite() {
+            return Err(SynthGraphError::InvalidParameter(
+                "timestamp span overflows finite f64 range".to_owned(),
+            ));
+        }
+        prev_t = t;
+        per_node[u].push(rel);
     }
 
     let mean_rate = (count_to_f64(sources.len()) / (count_to_f64(n_nodes) * duration)).max(1e-6);
@@ -1178,6 +1198,7 @@ pub fn fit_hawkes_params_undirected_core(
     timestamps: &[f64],
     duration: f64,
 ) -> Result<(f64, Option<f64>), SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     if edges.len() != timestamps.len() {
         return Err(SynthGraphError::InvalidParameter(format!(
             "edges length ({}) does not match timestamps length ({})",
@@ -1195,6 +1216,12 @@ pub fn fit_hawkes_params_undirected_core(
     }
 
     let t0 = timestamps[0];
+    if !t0.is_finite() {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "non-finite timestamp {t0}"
+        )));
+    }
+    let mut prev_t = t0;
     let mut incident = vec![0_usize; n_nodes];
     let mut events = Vec::with_capacity(edges.len());
     for (&(x, y), &t) in edges.iter().zip(timestamps.iter()) {
@@ -1213,9 +1240,21 @@ pub fn fit_hawkes_params_undirected_core(
                 "non-finite timestamp {t}"
             )));
         }
+        if t < prev_t {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "timestamps must be non-decreasing ({t} < {prev_t})"
+            )));
+        }
+        let rel = t - t0;
+        if !rel.is_finite() {
+            return Err(SynthGraphError::InvalidParameter(
+                "timestamp span overflows finite f64 range".to_owned(),
+            ));
+        }
+        prev_t = t;
         incident[x] += 1;
         incident[y] += 1;
-        events.push((x, y, (t - t0).max(0.0)));
+        events.push((x, y, rel));
     }
 
     let mean_rate = (count_to_f64(edges.len()) / (count_to_f64(n_nodes) * duration)).max(1e-6);

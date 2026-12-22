@@ -388,21 +388,22 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
             params.avg_degree,
         ));
     }
-    let block_size = plekton_metrics::count_to_f64(params.n_nodes)
-        / plekton_metrics::count_to_f64(params.n_communities);
-    let p_in = if block_size > 1.0 {
-        (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
-    } else {
-        0.0
-    };
-    let p_out = if params.n_communities > 1 {
-        ((1.0 - params.homophily) * params.avg_degree
-            / (plekton_metrics::count_to_f64(params.n_communities - 1) * block_size))
-            .min(1.0)
-    } else {
-        0.0
-    };
-    Ok((p_in, p_out))
+    if params.n_communities == 0 {
+        return Err(SynthGraphError::InvalidParameter(
+            "n_communities must be >= 1".into(),
+        ));
+    }
+    let base = params.n_nodes / params.n_communities;
+    let rem = params.n_nodes % params.n_communities;
+    let balanced: Vec<usize> = (0..params.n_communities)
+        .map(|c| base + usize::from(c < rem))
+        .collect();
+    Ok(crate::sampling::block_edge_probs(
+        &balanced,
+        params.n_nodes,
+        params.homophily,
+        params.avg_degree,
+    ))
 }
 
 /// Parses the canonical config JSON contract,
@@ -437,7 +438,6 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
     let params = &config.parameters;
     match config.model_type.as_str() {
         "sbm" => {
-            let (p_in, p_out) = sbm_edge_probs(params)?;
             // A supplied theta and a drawn one are different requests, so a config
             // carrying both is refused here rather than resolved by branch order.
             if params.theta.is_some() && params.theta_exponent.is_some() {
@@ -452,6 +452,12 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
                 (None, Some(exponent)) => DegreeCorrection::Drawn { exponent },
                 (None, None) => DegreeCorrection::Off,
             };
+            let connection = if let Some(matrix) = params.b_matrix.as_ref() {
+                BlockConnection::Matrix(matrix)
+            } else {
+                let (p_in, p_out) = sbm_edge_probs(params)?;
+                BlockConnection::Uniform { p_in, p_out }
+            };
             let fit = SbmFit {
                 assignment: params.block_sizes.as_ref().map_or(
                     BlockAssignment::Balanced {
@@ -459,12 +465,7 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
                     },
                     |sizes| BlockAssignment::Sizes(sizes),
                 ),
-                connection: params
-                    .b_matrix
-                    .as_ref()
-                    .map_or(BlockConnection::Uniform { p_in, p_out }, |matrix| {
-                        BlockConnection::Matrix(matrix)
-                    }),
+                connection,
                 degree_correction,
             };
             let result = generate_sbm_from_fit(params.n_nodes, &fit, config.seed)?;

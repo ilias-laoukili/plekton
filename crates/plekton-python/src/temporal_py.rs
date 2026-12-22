@@ -15,19 +15,13 @@ use plekton::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
-use crate::edges_py::{pairs_to_array2, read_edges, try_to_i64};
-
-fn map_err(e: SynthGraphError) -> PyErr {
-    PyValueError::new_err(e.to_string())
-}
+use crate::{
+    edges_py::{read_edges, try_to_i64, usize_edges_to_array2},
+    err as map_err,
+};
 
 fn edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, SynthGraphError> {
-    let pairs = edges
-        .into_iter()
-        .map(|(u, v)| Ok([try_to_i64(u, "edge source")?, try_to_i64(v, "edge target")?]))
-        .collect::<Result<Vec<[i64; 2]>, String>>()
-        .map_err(SynthGraphError::GenerationFailed)?;
-    pairs_to_array2(pairs).map_err(SynthGraphError::GenerationFailed)
+    usize_edges_to_array2(edges).map_err(SynthGraphError::GenerationFailed)
 }
 
 type SignalsPyOut<'py> = (Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<f64>>);
@@ -268,7 +262,16 @@ fn fit_hawkes_params_undirected(
             })
             .collect()
     };
-    let edges: Vec<(usize, usize)> = ends(&sources)?.into_iter().zip(ends(&targets)?).collect();
+    let src_vec = ends(&sources)?;
+    let dst_vec = ends(&targets)?;
+    if src_vec.len() != dst_vec.len() {
+        return Err(PyValueError::new_err(format!(
+            "sources length ({}) does not match targets length ({})",
+            src_vec.len(),
+            dst_vec.len()
+        )));
+    }
+    let edges: Vec<(usize, usize)> = src_vec.into_iter().zip(dst_vec).collect();
     let ts_vec = timestamps
         .as_slice()
         .map_err(|_| PyValueError::new_err("timestamps must be C-contiguous"))?

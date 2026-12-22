@@ -14,24 +14,15 @@ use plekton::{
     generate_agm_core, generate_bter_core, generate_hyperbolic_core, generate_overlapping_sbm_core,
     SynthGraphError,
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
+use pyo3::{prelude::*, types::PyModule};
 
-use crate::edges_py::{pairs_to_array2, to_i64, try_to_i64};
-
-fn map_err(e: SynthGraphError) -> PyErr {
-    match e {
-        SynthGraphError::Io(io_err) => io_err.into(),
-        other => PyValueError::new_err(other.to_string()),
-    }
-}
+use crate::{
+    edges_py::{to_i64, usize_edges_to_array2 as edges_to_arr},
+    err as map_err,
+};
 
 fn usize_edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, SynthGraphError> {
-    let pairs = edges
-        .into_iter()
-        .map(|(u, v)| Ok([try_to_i64(u, "edge source")?, try_to_i64(v, "edge target")?]))
-        .collect::<Result<Vec<[i64; 2]>, String>>()
-        .map_err(SynthGraphError::GenerationFailed)?;
-    pairs_to_array2(pairs).map_err(SynthGraphError::GenerationFailed)
+    edges_to_arr(edges).map_err(SynthGraphError::GenerationFailed)
 }
 
 #[pyfunction]
@@ -102,11 +93,7 @@ fn generate_hyperbolic(
     ))
 }
 
-type AgmPyOut<'py> = (
-    Bound<'py, PyArray2<i64>>,
-    Option<Bound<'py, PyArray1<i64>>>,
-    Vec<Vec<usize>>,
-);
+type AgmPyOut<'py> = (Bound<'py, PyArray2<i64>>, Option<Bound<'py, PyArray1<i64>>>);
 
 #[pyfunction]
 #[pyo3(signature = (n_nodes, community_members, background_prob, seed))]
@@ -117,21 +104,17 @@ fn generate_agm(
     background_prob: f64,
     seed: u64,
 ) -> PyResult<AgmPyOut<'_>> {
-    let (edges, labels, memberships) = py
+    let (edges, labels) = py
         .allow_threads(|| {
             let res = generate_agm_core(n_nodes, &community_members, background_prob, Some(seed))?;
             let arr = usize_edges_to_array2(res.edges)?;
             let lbls = res
                 .dominant_labels
                 .map(|v| Array1::from(v.into_iter().map(to_i64).collect::<Vec<i64>>()));
-            Ok::<_, SynthGraphError>((arr, lbls, res.memberships))
+            Ok::<_, SynthGraphError>((arr, lbls))
         })
         .map_err(map_err)?;
-    Ok((
-        edges.into_pyarray(py),
-        labels.map(|l| l.into_pyarray(py)),
-        memberships,
-    ))
+    Ok((edges.into_pyarray(py), labels.map(|l| l.into_pyarray(py))))
 }
 
 #[pyfunction]
@@ -147,7 +130,7 @@ fn generate_overlapping_sbm(
     background_prob: f64,
     seed: u64,
 ) -> PyResult<AgmPyOut<'_>> {
-    let (edges, labels, memberships) = py
+    let (edges, labels) = py
         .allow_threads(|| {
             let res = generate_overlapping_sbm_core(
                 n_nodes,
@@ -161,14 +144,10 @@ fn generate_overlapping_sbm(
             let lbls = res
                 .dominant_labels
                 .map(|v| Array1::from(v.into_iter().map(to_i64).collect::<Vec<i64>>()));
-            Ok::<_, SynthGraphError>((arr, lbls, res.memberships))
+            Ok::<_, SynthGraphError>((arr, lbls))
         })
         .map_err(map_err)?;
-    Ok((
-        edges.into_pyarray(py),
-        labels.map(|l| l.into_pyarray(py)),
-        memberships,
-    ))
+    Ok((edges.into_pyarray(py), labels.map(|l| l.into_pyarray(py))))
 }
 
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {

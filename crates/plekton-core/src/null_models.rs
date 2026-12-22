@@ -297,14 +297,18 @@ pub fn rewire_degree_preserving(
     Ok(maslov_sneppen_mix(&canonical, swaps, &mut rng))
 }
 
+/// Maximum total edges materialised in a single [`rewire_degree_preserving_batch`] call.
+pub const MAX_NULL_BATCH_EDGES: usize = 50_000_000;
+
 /// Generate `n_samples` degree-preserving rewirings in parallel with Rayon.
 ///
 /// Replica `r ∈ 0..n_samples` uses `ChaCha8Rng::seed_from_u64(seed)` on stream
 /// `r as u64`, so the returned batch is bit-identical regardless of thread count.
 ///
 /// # Errors
-/// Returns [`SynthGraphError::InvalidParameter`] if `n_samples == 0` or if
-/// `edges` is not a valid simple undirected graph on `0..n_nodes`.
+/// Returns [`SynthGraphError::InvalidParameter`] if `n_samples == 0`, if `n_nodes`
+/// exceeds [`MAX_NODES`](crate::MAX_NODES), if `n_samples * edges.len()` exceeds
+/// [`MAX_NULL_BATCH_EDGES`], or if `edges` is not a valid simple undirected graph on `0..n_nodes`.
 pub fn rewire_degree_preserving_batch(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -312,10 +316,34 @@ pub fn rewire_degree_preserving_batch(
     n_swaps: Option<usize>,
     seed: u64,
 ) -> Result<Vec<Vec<(usize, usize)>>, SynthGraphError> {
+    rewire_degree_preserving_batch_with_offset(n_nodes, edges, n_samples, n_swaps, seed, 0)
+}
+
+/// Generate `n_samples` degree-preserving rewirings starting at RNG stream `stream_offset`.
+///
+/// # Errors
+/// Same error conditions as [`rewire_degree_preserving_batch`].
+pub fn rewire_degree_preserving_batch_with_offset(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    n_samples: usize,
+    n_swaps: Option<usize>,
+    seed: u64,
+    stream_offset: u64,
+) -> Result<Vec<Vec<(usize, usize)>>, SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     if n_samples == 0 {
         return Err(SynthGraphError::InvalidParameter(
             "n_samples must be >= 1, got 0".to_owned(),
         ));
+    }
+    if plekton_kernels::budget::check_product_budget(n_samples, edges.len(), MAX_NULL_BATCH_EDGES)
+        .is_none()
+    {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "rewire batch of {n_samples} × {} edges exceeds MAX_NULL_BATCH_EDGES ({MAX_NULL_BATCH_EDGES})",
+            edges.len()
+        )));
     }
     let canonical = validate_simple_undirected(n_nodes, edges)?;
     let swaps = n_swaps.unwrap_or_else(|| DEFAULT_SWAP_MULTIPLIER.saturating_mul(canonical.len()));
@@ -324,7 +352,7 @@ pub fn rewire_degree_preserving_batch(
         .into_par_iter()
         .map(|replica| {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            rng.set_stream(replica as u64);
+            rng.set_stream(stream_offset.wrapping_add(replica as u64));
             maslov_sneppen_mix(&canonical, swaps, &mut rng)
         })
         .collect();
@@ -351,17 +379,24 @@ pub fn summarise_null_samples(
     } else if all_equal {
         (Some(valid[0]), (n_valid >= 2).then_some(0.0))
     } else {
-        // Welford's single-pass algorithm for numerically stable mean and variance.
+        // Scale by `max_abs` before Welford so extreme finite values (e.g. ±1e308)
+        // never overflow `delta * delta2` to NaN or +inf.
+        let max_abs = valid.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let scale = if max_abs > 0.0 { max_abs } else { 1.0 };
         let mut m = 0.0_f64;
         let mut m2 = 0.0_f64;
         for (idx, &x) in valid.iter().enumerate() {
-            let delta = x - m;
+            let xs = x / scale;
+            let delta = xs - m;
             m += delta / count_to_f64(idx + 1);
-            let delta2 = x - m;
+            let delta2 = xs - m;
             m2 = delta.mul_add(delta2, m2);
         }
-        let s = (n_valid >= 2).then(|| (m2 / count_to_f64(n_valid - 1)).sqrt());
-        (Some(m), s)
+        let mean_val = m * scale;
+        let s = (n_valid >= 2)
+            .then(|| (m2 / count_to_f64(n_valid - 1)).sqrt() * scale)
+            .filter(|v| v.is_finite());
+        (mean_val.is_finite().then_some(mean_val), s)
     };
     let obs_finite = observed.filter(|x| x.is_finite());
     let z_score = match (obs_finite, mean, std) {
@@ -429,6 +464,7 @@ pub fn null_distribution(
     n_swaps: Option<usize>,
     seed: u64,
 ) -> Result<NullDistributionResult, SynthGraphError> {
+    check_size("n_nodes", n_nodes)?;
     if n_samples == 0 {
         return Err(SynthGraphError::InvalidParameter(
             "n_samples must be >= 1, got 0".to_owned(),

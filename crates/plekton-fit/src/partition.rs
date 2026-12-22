@@ -113,7 +113,8 @@ pub fn compact(raw: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// Undirected adjacency list for community detectors (skips self-loops and out-of-range ids).
+/// Undirected adjacency list for community detectors (skips self-loops and out-of-range ids,
+/// sorted and deduplicated so detectors are invariant to edge order and symmetric pairs).
 pub(crate) fn undirected_adjacency(edges: &[(usize, usize)], n_nodes: usize) -> Vec<Vec<usize>> {
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for &(source, target) in edges {
@@ -121,6 +122,10 @@ pub(crate) fn undirected_adjacency(edges: &[(usize, usize)], n_nodes: usize) -> 
             adjacency[source].push(target);
             adjacency[target].push(source);
         }
+    }
+    for nbrs in &mut adjacency {
+        nbrs.sort_unstable();
+        nbrs.dedup();
     }
     adjacency
 }
@@ -216,5 +221,53 @@ pub fn detect_label_propagation(
             converged,
         },
         labels: compact(&labels),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{detect_overlapping, fit};
+
+    #[test]
+    fn detectors_are_invariant_to_symmetric_duplicates_and_edge_order() {
+        let canonical = vec![(0, 1), (0, 2), (1, 2), (2, 3), (3, 4), (3, 5), (4, 5)];
+        let symmetric_permuted = vec![
+            (5, 4),
+            (4, 5),
+            (3, 5),
+            (5, 3),
+            (3, 4),
+            (2, 3),
+            (3, 2),
+            (1, 2),
+            (0, 2),
+            (2, 0),
+            (1, 0),
+            (0, 1),
+            (0, 0),
+        ];
+        assert_eq!(
+            detect_label_propagation(&canonical, 6, 42, 30),
+            detect_label_propagation(&symmetric_permuted, 6, 42, 30)
+        );
+        assert_eq!(
+            detect_overlapping(&canonical, 6, 42, 20, 0.2),
+            detect_overlapping(&symmetric_permuted, 6, 42, 20, 0.2)
+        );
+
+        // Manually constructed sparse Partition::Detected is compacted by `fit`.
+        let sparse = Partition::Detected {
+            detection: Detection::LabelPropagation {
+                seed: 0,
+                rounds_used: 1,
+                converged: true,
+            },
+            labels: vec![0, 5000],
+        };
+        let Ok(fitted) = fit(&[(0, 1)], 2, sparse) else {
+            panic!("sparse Detected partition must compact");
+        };
+        assert_eq!(fitted.block_sizes, vec![1, 1]);
     }
 }

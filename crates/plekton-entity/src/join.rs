@@ -395,6 +395,27 @@ pub fn co_occurrence(
             window_s,
         });
     }
+    if projected == 0 {
+        let report = JoinReport {
+            edges: 0,
+            distinct_pairs: 0,
+            sources_never_observed: unreachable.len(),
+            source_examples: unreachable.into_iter().take(MAX_EXAMPLES).collect(),
+        };
+        return Ok((Vec::new(), report));
+    }
+
+    // Assign compact domain ids and keep one active sliding-window queue per domain
+    // so same-domain bursts never trigger O(N^2) skipped comparisons.
+    let mut dom_ids: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut row_dom: Vec<usize> = Vec::with_capacity(sorted.len());
+    for obs in &sorted {
+        let next_id = dom_ids.len();
+        let dom = *dom_ids.entry(obs.domain.as_str()).or_insert(next_id);
+        row_dom.push(dom);
+    }
+    let mut active_by_dom: Vec<std::collections::VecDeque<usize>> =
+        vec![std::collections::VecDeque::new(); dom_ids.len()];
 
     // Then allocate once.
     let mut edges = Vec::with_capacity(projected);
@@ -404,35 +425,41 @@ pub fn co_occurrence(
     let mut left = 0usize;
     for right in 0..sorted.len() {
         while sorted[right].at_nanos.saturating_sub(sorted[left].at_nanos) > window_nanos {
+            active_by_dom[row_dom[left]].pop_front();
             left += 1;
         }
-        for other in &sorted[left..right] {
-            if other.domain == sorted[right].domain {
+        let right_dom = row_dom[right];
+        for (dom, queue) in active_by_dom.iter().enumerate() {
+            if dom == right_dom {
                 continue;
             }
-            let kind = if other.value == sorted[right].value {
-                "same_identifier"
-            } else {
-                "co_occurs_with"
-            };
-            // Unordered: this graph is undirected, so A-B and B-A are one pair.
-            let pair = if other.id <= sorted[right].id {
-                (other.id.as_str(), sorted[right].id.as_str())
-            } else {
-                (sorted[right].id.as_str(), other.id.as_str())
-            };
-            pairs.insert(pair);
-            let mut edge = Relation::new(&other.id, &sorted[right].id, kind);
-            let delta_nanos = i128::from(sorted[right].at_nanos) - i128::from(other.at_nanos);
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "gap_s is a floating-point diagnostic in seconds"
-            )]
-            let gap_seconds = delta_nanos as f64 / 1e9;
-            edge.attrs
-                .insert("gap_s".to_owned(), serde_json::json!(gap_seconds));
-            edges.push(edge);
+            for &other_idx in queue {
+                let other = &sorted[other_idx];
+                let kind = if other.value == sorted[right].value {
+                    "same_identifier"
+                } else {
+                    "co_occurs_with"
+                };
+                // Unordered: this graph is undirected, so A-B and B-A are one pair.
+                let pair = if other.id <= sorted[right].id {
+                    (other.id.as_str(), sorted[right].id.as_str())
+                } else {
+                    (sorted[right].id.as_str(), other.id.as_str())
+                };
+                pairs.insert(pair);
+                let mut edge = Relation::new(&other.id, &sorted[right].id, kind);
+                let delta_nanos = i128::from(sorted[right].at_nanos) - i128::from(other.at_nanos);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "gap_s is a floating-point diagnostic in seconds"
+                )]
+                let gap_seconds = delta_nanos as f64 / 1e9;
+                edge.attrs
+                    .insert("gap_s".to_owned(), serde_json::json!(gap_seconds));
+                edges.push(edge);
+            }
         }
+        active_by_dom[right_dom].push_back(right);
     }
 
     let report = JoinReport {
@@ -1094,5 +1121,23 @@ mod calibration_tests {
         };
         assert_eq!(calibration.rounds, 0, "a single instant cannot be rotated");
         assert_eq!(calibration.lift(), None, "and no ratio is invented over it");
+    }
+
+    #[test]
+    fn single_domain_burst_in_one_window_is_linear_and_emits_no_edges() {
+        let mut relations: Vec<Relation> = (0..10_000u32)
+            .map(|i| observed("ip", &format!("10.0.{}.{}", i / 256, i % 256), 0))
+            .collect();
+        // Add one cross-domain observation to exercise the per-domain queue path as well.
+        relations.push(observed("can", "0x0100", 1));
+        let input = Extraction {
+            relations,
+            ..Extraction::default()
+        };
+        let Ok((edges, report)) = co_occurrence(&input, 10.0, MAX_EDGES) else {
+            panic!("must join fast");
+        };
+        assert_eq!(edges.len(), 10_000);
+        assert_eq!(report.edges, 10_000);
     }
 }

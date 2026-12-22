@@ -24,16 +24,6 @@ pub struct BterFit {
     pub clustering_by_degree: Vec<(usize, f64)>,
 }
 
-/// `usize` count -> `f64`, exact below `2^53`.
-#[inline]
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "graph counts in memory are orders of magnitude below 2^53"
-)]
-const fn count_to_f64(n: usize) -> f64 {
-    n as f64
-}
-
 /// Measure the empirical degree distribution and per-degree mean local clustering
 /// coefficient of an undirected graph.
 ///
@@ -45,20 +35,7 @@ const fn count_to_f64(n: usize) -> f64 {
 /// # Errors
 /// Returns [`FitError::EdgeOutOfRange`] if any edge endpoint is `>= n_nodes`.
 pub fn fit_bter(n_nodes: usize, edges: &[(usize, usize)]) -> Result<BterFit, FitError> {
-    let mut canonical: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
-    for &(u, v) in edges {
-        if u >= n_nodes {
-            return Err(FitError::EdgeOutOfRange { node: u, n_nodes });
-        }
-        if v >= n_nodes {
-            return Err(FitError::EdgeOutOfRange { node: v, n_nodes });
-        }
-        if u != v {
-            canonical.push(if u < v { (u, v) } else { (v, u) });
-        }
-    }
-    canonical.sort_unstable();
-    canonical.dedup();
+    let canonical = crate::canonicalise(edges, n_nodes)?;
     let n_edges = canonical.len();
 
     let mut degrees = vec![0usize; n_nodes];
@@ -110,7 +87,7 @@ pub fn fit_bter(n_nodes: usize, edges: &[(usize, usize)]) -> Result<BterFit, Fit
         let d = degrees[u];
         *deg_counts.entry(d).or_insert(0) += 1;
         if d >= 2 {
-            let pairs = count_to_f64(d) * count_to_f64(d - 1) / 2.0;
+            let pairs = crate::count_to_f64(d) * crate::count_to_f64(d - 1) / 2.0;
             #[allow(
                 clippy::cast_precision_loss,
                 reason = "per-node triangle count is bounded by (d choose 2) << 2^53"
@@ -125,7 +102,7 @@ pub fn fit_bter(n_nodes: usize, edges: &[(usize, usize)]) -> Result<BterFit, Fit
         .into_iter()
         .map(|(d, sum)| {
             let cnt = deg_counts.get(&d).copied().unwrap_or(1);
-            (d, (sum / count_to_f64(cnt)).clamp(0.0, 1.0))
+            (d, (sum / crate::count_to_f64(cnt)).clamp(0.0, 1.0))
         })
         .collect();
 

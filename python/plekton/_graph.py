@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import operator
 from collections.abc import Mapping
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, final
@@ -27,6 +26,18 @@ import numpy as np
 from plekton._graph_io import GraphInput, coerce_graph_json
 from plekton._npz import read_npz_schema, write_npz
 from plekton._plekton import json_to_graph as _json_to_graph
+from plekton._validate import (
+    PKG_VERSION as _PKG_VERSION,
+)
+from plekton._validate import (
+    check_attr_name,
+    read_npz_bool_scalar,
+    read_npz_int_scalar,
+    read_npz_required,
+)
+from plekton._validate import (
+    readonly_view as _readonly,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import numpy.typing as npt
@@ -36,18 +47,6 @@ __all__ = ["Graph", "as_graph", "node_labels", "trusted_graph"]
 
 # An edge row holds two endpoints; an edge_index holds two rows.
 _PAIR: Final = 2
-
-try:
-    _PKG_VERSION: str = version("plekton")
-except PackageNotFoundError:  # pragma: no cover - editable source tree without dist-info
-    _PKG_VERSION = "0.0.0+unknown"
-
-
-def _readonly(arr: np.ndarray) -> np.ndarray:
-    """Return a non-writeable view of ``arr`` (no copy)."""
-    view = arr.view()
-    view.flags.writeable = False
-    return view
 
 
 def _freeze(value: object) -> object:
@@ -165,6 +164,17 @@ def _check_simple(edges: np.ndarray, *, directed: bool) -> None:
 def _check_edges(edges: npt.ArrayLike, n_nodes: int, *, directed: bool) -> NDArray[np.int64]:
     arr = np.asarray(edges)
     if arr.size == 0:
+        if not isinstance(edges, np.ndarray) and arr.ndim == 1:
+            return np.zeros((0, _PAIR), dtype=np.int64)
+        is_numeric = arr.dtype != np.bool_ and (
+            np.issubdtype(arr.dtype, np.integer) or np.issubdtype(arr.dtype, np.floating)
+        )
+        if not is_numeric:
+            msg = f"edges must hold integer node ids, got dtype {arr.dtype}"
+            raise TypeError(msg)
+        if arr.shape not in {(0, _PAIR), (_PAIR, 0)}:
+            msg = f"edges must have shape (E, 2), got {arr.shape}"
+            raise ValueError(msg)
         return np.zeros((0, _PAIR), dtype=np.int64)
     _check_integer_dtype(arr, "edges")
     if arr.ndim != _PAIR or arr.shape[1] != _PAIR:
@@ -187,7 +197,7 @@ def _check_labels(labels: npt.ArrayLike | None, n_nodes: int) -> NDArray[np.int6
     if labels is None:
         return None
     arr = np.asarray(labels)
-    if arr.size == 0 and n_nodes == 0:
+    if arr.ndim == 1 and arr.size == 0 and n_nodes == 0 and not isinstance(labels, np.ndarray):
         return np.zeros(0, dtype=np.int64)
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
         msg = f"labels must hold integer community ids, got dtype {arr.dtype}"
@@ -265,17 +275,15 @@ def _check_edge_attrs(
         return {}
     out: dict[str, np.ndarray] = {}
     for name, values in edge_attrs.items():
-        if not isinstance(name, str):
-            msg = f"edge_attrs keys must be strings, got {name!r}"
-            raise TypeError(msg)
+        safe_name = check_attr_name(name, kind="edge_attrs")
         arr = np.asarray(values)
         if arr.ndim == 0 or arr.shape[0] != n_edges:
             msg = (
-                f"edge_attrs[{name!r}] has shape {arr.shape}; it needs one entry per edge, "
+                f"edge_attrs[{safe_name!r}] has shape {arr.shape}; it needs one entry per edge, "
                 f"in the order of `edges` (E = {n_edges})"
             )
             raise ValueError(msg)
-        out[name] = np.ascontiguousarray(arr)
+        out[safe_name] = np.ascontiguousarray(arr)
     return out
 
 
@@ -486,6 +494,16 @@ class Graph:
             raise TypeError(msg)
         n = _check_n_nodes(n_nodes)
         arr = np.asarray(edge_index)
+        is_empty_seq = (
+            not isinstance(edge_index, np.ndarray)
+            and arr.size == 0
+            and (arr.ndim == 1 or (arr.ndim == _PAIR and arr.shape == (_PAIR, 0)))
+        )
+        if not is_empty_seq:
+            _check_integer_dtype(arr, "edge_index")
+            if arr.ndim != _PAIR or arr.shape[0] != _PAIR:
+                msg = f"edge_index must have shape (2, M), got {arr.shape}"
+                raise ValueError(msg)
         if arr.size == 0:
             empty = np.zeros((0, _PAIR), dtype=np.int64)
             empty_w = None if weights is None else _check_weights(weights, 0)
@@ -498,10 +516,6 @@ class Graph:
                 directed=directed,
                 metadata=metadata,
             )
-        _check_integer_dtype(arr, "edge_index")
-        if arr.ndim != _PAIR or arr.shape[0] != _PAIR:
-            msg = f"edge_index must have shape (2, M), got {arr.shape}"
-            raise ValueError(msg)
         if directed:
             return cls(
                 arr.T,
@@ -555,14 +569,12 @@ class Graph:
         """Load a ``plekton.graph/v2`` ``.npz`` archive written by :meth:`save_npz`."""
         with np.load(Path(path), allow_pickle=False) as archive:
             read_npz_schema(archive, "plekton.graph/v2")
-            n_nodes = int(archive["n_nodes"].item())
-            directed = bool(archive["directed"].item())
-            edges = np.asarray(archive["edges"], dtype=np.int64)
-            labels = np.asarray(archive["labels"], dtype=np.int64) if "labels" in archive else None
+            n_nodes = read_npz_int_scalar(archive, "n_nodes")
+            directed = read_npz_bool_scalar(archive, "directed")
+            edges = read_npz_required(archive, "edges")
+            labels = np.asarray(archive["labels"]) if "labels" in archive else None
             x = np.asarray(archive["x"]) if "x" in archive else None
-            weights = (
-                np.asarray(archive["weights"], dtype=np.float64) if "weights" in archive else None
-            )
+            weights = np.asarray(archive["weights"]) if "weights" in archive else None
             edge_attrs = {
                 key.removeprefix("edge_attr__"): np.asarray(archive[key])
                 for key in archive.files
@@ -848,6 +860,17 @@ def require_undirected_plain(
             f"{verb} without losing the direction of its arcs"
         )
         raise ValueError(msg)
+    require_plain_edges(graph, target=target, verb=verb, drop_edge_attrs=drop_edge_attrs)
+
+
+def require_plain_edges(
+    graph: Graph,
+    *,
+    target: str,
+    verb: str,
+    drop_edge_attrs: bool,
+) -> None:
+    """Refuse unacknowledged ``edge_attrs`` before an export/conversion that drops them."""
     if graph.edge_attrs and not drop_edge_attrs:
         names = ", ".join(sorted(graph.edge_attrs))
         msg = (

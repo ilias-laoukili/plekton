@@ -153,9 +153,9 @@ fn validate_hyperbolic_inputs(
             "gamma must be finite and > 2.0, got {gamma}"
         )));
     }
-    if !temperature.is_finite() || temperature <= 0.0 {
+    if !temperature.is_finite() || temperature <= 0.0 || !(1.0 / temperature).is_finite() {
         return Err(SynthGraphError::InvalidParameter(format!(
-            "temperature must be finite and > 0.0, got {temperature}"
+            "temperature must be finite and > 0.0 with finite 1/temperature, got {temperature}"
         )));
     }
     Ok(())
@@ -208,8 +208,11 @@ fn connection_prob(dtheta: f64, ku: f64, kv: f64, radius_s1: f64, mu: f64, beta:
         return 1.0;
     }
     let denom = mu * ku * kv;
-    if denom <= 0.0 || !denom.is_finite() {
+    if denom <= 0.0 || denom.is_nan() {
         return 0.0;
+    }
+    if denom.is_infinite() {
+        return 1.0;
     }
     let log_ratio = (radius_s1 * dtheta / denom).ln();
     let exponent = beta * log_ratio;
@@ -404,6 +407,9 @@ fn sample_hyperbolic_edges(
     rng: &mut impl Rng,
 ) -> Result<Vec<(usize, usize)>, SynthGraphError> {
     let n = angles.len();
+    if n > 4096 {
+        return sample_hyperbolic_edges_dyadic(angles, kappas, radius_s1, mu, beta, rng);
+    }
     let n_sectors = (n / 16).clamp(1, 256);
     let sector_width = TAU / count_to_f64(n_sectors);
 
@@ -487,6 +493,205 @@ fn sample_hyperbolic_edges(
                 rng,
                 &mut edges,
             )?;
+        }
+    }
+
+    edges.sort_unstable();
+    Ok(edges)
+}
+
+struct DyadicLayerGrid {
+    n_sectors: usize,
+    sector_width: f64,
+    layer_nodes: Vec<Vec<usize>>,
+    layer_sec_off: Vec<Vec<usize>>,
+    layer_max_k: Vec<f64>,
+}
+
+fn build_dyadic_layer_grid(angles: &[f64], kappas: &[f64]) -> DyadicLayerGrid {
+    let n = angles.len();
+    let n_sectors = (n / 16).max(256);
+    let sector_width = TAU / count_to_f64(n_sectors);
+
+    let kappa_min = kappas
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min)
+        .max(1e-300);
+    let mut max_layer = 0usize;
+    let mut layer_of = vec![0usize; n];
+    for (u, &k) in kappas.iter().enumerate() {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "log2(k / kappa_min) is non-negative and clamped to 0..=15"
+        )]
+        let layer = (k / kappa_min).max(1.0).log2().floor().clamp(0.0, 15.0) as usize;
+        layer_of[u] = layer;
+        if layer > max_layer {
+            max_layer = layer;
+        }
+    }
+    let n_layers = max_layer + 1;
+
+    let mut layer_nodes: Vec<Vec<usize>> = vec![Vec::new(); n_layers];
+    let mut layer_sec_off: Vec<Vec<usize>> = vec![vec![0usize; n_sectors + 1]; n_layers];
+    let mut layer_max_k = vec![0.0_f64; n_layers];
+    let mut sec_of = vec![0usize; n];
+    for u in 0..n {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "angles[u] / sector_width is in [0, n_sectors)"
+        )]
+        let sec = ((angles[u] / sector_width).floor() as usize).min(n_sectors - 1);
+        sec_of[u] = sec;
+        let l = layer_of[u];
+        layer_sec_off[l][sec + 1] += 1;
+        if kappas[u] > layer_max_k[l] {
+            layer_max_k[l] = kappas[u];
+        }
+    }
+    for l in 0..n_layers {
+        let mut acc = 0usize;
+        for c in &mut layer_sec_off[l] {
+            acc += *c;
+            *c = acc;
+        }
+        layer_nodes[l] = vec![0usize; acc];
+    }
+    let mut cursor = layer_sec_off.clone();
+    for u in 0..n {
+        let l = layer_of[u];
+        let s = sec_of[u];
+        let pos = cursor[l][s];
+        layer_nodes[l][pos] = u;
+        cursor[l][s] = pos + 1;
+    }
+
+    DyadicLayerGrid {
+        n_sectors,
+        sector_width,
+        layer_nodes,
+        layer_sec_off,
+        layer_max_k,
+    }
+}
+
+/// Subquadratic `O(N log^2 N + E)` dyadic angular-band exact hyperbolic sampler for `N > 4096`.
+///
+/// Partitions each kappa layer into `S = max(256, N / 16)` angular sectors and groups
+/// non-adjacent sectors into `O(log S)` dyadic angular-distance bands `[2..4), [4..8), ...`
+/// so each pair of sectors is visited once in geometric-skip time rather than `O(N^2)`.
+fn sample_hyperbolic_edges_dyadic(
+    angles: &[f64],
+    kappas: &[f64],
+    radius_s1: f64,
+    mu: f64,
+    beta: f64,
+    rng: &mut impl Rng,
+) -> Result<Vec<(usize, usize)>, SynthGraphError> {
+    let grid = build_dyadic_layer_grid(angles, kappas);
+    let n_sectors = grid.n_sectors;
+    let sector_width = grid.sector_width;
+    let layer_nodes = &grid.layer_nodes;
+    let layer_sec_off = &grid.layer_sec_off;
+    let layer_max_k = &grid.layer_max_k;
+    let n_layers = layer_nodes.len();
+
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let max_dsec = n_sectors / 2;
+
+    for l1 in 0..n_layers {
+        if layer_nodes[l1].is_empty() {
+            continue;
+        }
+        for l2 in l1..n_layers {
+            if layer_nodes[l2].is_empty() {
+                continue;
+            }
+            let same_layer = l1 == l2;
+            let k1 = layer_max_k[l1];
+            let k2 = layer_max_k[l2];
+
+            for s1 in 0..n_sectors {
+                let a = &layer_nodes[l1][layer_sec_off[l1][s1]..layer_sec_off[l1][s1 + 1]];
+                if a.is_empty() {
+                    continue;
+                }
+                // dsec == 0: same sector.
+                if same_layer {
+                    let cell = Cell {
+                        sector: s1,
+                        nodes: a.to_vec(),
+                        max_kappa: k1,
+                    };
+                    sample_intra_cell(&cell, angles, kappas, radius_s1, mu, beta, rng, &mut edges)?;
+                } else {
+                    let b = &layer_nodes[l2][layer_sec_off[l2][s1]..layer_sec_off[l2][s1 + 1]];
+                    sample_inter_cells(
+                        a, b, 1.0, angles, kappas, radius_s1, mu, beta, rng, &mut edges,
+                    )?;
+                }
+
+                // Walk clockwise (and counterclockwise when l1 != l2) in dyadic bands
+                // of sector distance so every unordered pair is sampled exactly once.
+                let dirs: &[bool] = if same_layer { &[true] } else { &[true, false] };
+                for &cw in dirs {
+                    let mut dist_lo = 1usize;
+                    while dist_lo <= max_dsec {
+                        let dist_hi = if dist_lo == 1 {
+                            1
+                        } else {
+                            (dist_lo * 2 - 1).min(max_dsec)
+                        };
+                        // For even `n_sectors`, distance `n_sectors / 2` is its own opposite:
+                        // only include it for `s1 < n_sectors / 2` when `same_layer`, and only
+                        // in the clockwise direction when `!same_layer`.
+                        let eff_hi = if n_sectors.is_multiple_of(2) && dist_hi == max_dsec {
+                            if (same_layer && s1 >= max_dsec) || (!same_layer && !cw) {
+                                dist_hi.saturating_sub(1)
+                            } else {
+                                dist_hi
+                            }
+                        } else {
+                            dist_hi
+                        };
+                        if dist_lo <= eff_hi {
+                            let min_dtheta = if dist_lo <= 1 {
+                                0.0
+                            } else {
+                                count_to_f64(dist_lo - 1) * sector_width
+                            };
+                            let p_max = connection_prob(min_dtheta, k1, k2, radius_s1, mu, beta);
+                            // Contiguous sector ranges on the circle (at most 2 spans if wrapping).
+                            let (raw_start, raw_end) = if cw {
+                                (s1 + dist_lo, s1 + eff_hi + 1)
+                            } else {
+                                (s1 + n_sectors - eff_hi, s1 + n_sectors - dist_lo + 1)
+                            };
+                            let s_a = raw_start % n_sectors;
+                            let len = raw_end - raw_start;
+                            let first_len = len.min(n_sectors - s_a);
+                            let b1 = &layer_nodes[l2]
+                                [layer_sec_off[l2][s_a]..layer_sec_off[l2][s_a + first_len]];
+                            sample_inter_cells(
+                                a, b1, p_max, angles, kappas, radius_s1, mu, beta, rng, &mut edges,
+                            )?;
+                            if first_len < len {
+                                let rem = len - first_len;
+                                let b2 =
+                                    &layer_nodes[l2][layer_sec_off[l2][0]..layer_sec_off[l2][rem]];
+                                sample_inter_cells(
+                                    a, b2, p_max, angles, kappas, radius_s1, mu, beta, rng,
+                                    &mut edges,
+                                )?;
+                            }
+                        }
+                        dist_lo = if dist_lo == 1 { 2 } else { dist_lo * 2 };
+                    }
+                }
+            }
         }
     }
 

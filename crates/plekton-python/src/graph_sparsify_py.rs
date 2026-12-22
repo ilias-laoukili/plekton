@@ -10,7 +10,7 @@
 use ndarray::Array1;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use plekton_sparsify::{
-    approx_er_scores, approx_er_scores_weighted, disparity_filter as disparity_select,
+    approx_er_scores_weighted, disparity_filter as disparity_select,
     metric_backbone as backbone_select, proximity_to_distance_with, score_edges, sparsify,
     sparsify_spectral, ApproxErConfig, Guard, Metric, MultipleTestingCorrection,
     ProximityTransform, SparsifyError, SpectralMode, Strategy,
@@ -86,29 +86,6 @@ fn similarity_scores<'py>(
         })
         .map_err(|e| map_err(&e))?;
 
-    Ok(Array1::from(scores).into_pyarray(py))
-}
-
-#[pyfunction]
-#[pyo3(signature = (edges, n_nodes, epsilon, seed, max_dim))]
-fn approx_effective_resistance<'py>(
-    py: Python<'py>,
-    edges: PyReadonlyArray2<'py, i64>,
-    n_nodes: usize,
-    epsilon: f64,
-    seed: u64,
-    max_dim: Option<usize>,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let edge_pairs = read_edges(&edges, n_nodes)?;
-    let config = ApproxErConfig {
-        epsilon,
-        seed,
-        max_dim,
-        ..ApproxErConfig::default()
-    };
-    let scores = py
-        .allow_threads(|| approx_er_scores(n_nodes, &edge_pairs, &config))
-        .map_err(|e| map_err(&e))?;
     Ok(Array1::from(scores).into_pyarray(py))
 }
 
@@ -410,7 +387,6 @@ pub fn register<'py>(
 ) -> PyResult<Bound<'py, PyModule>> {
     let m = PyModule::new(py, "sparsify")?;
     m.add_function(wrap_pyfunction!(similarity_scores, &m)?)?;
-    m.add_function(wrap_pyfunction!(approx_effective_resistance, &m)?)?;
     m.add_function(wrap_pyfunction!(approx_effective_resistance_weighted, &m)?)?;
     m.add_function(wrap_pyfunction!(select_mask, &m)?)?;
     m.add_function(wrap_pyfunction!(metric_backbone_mask, &m)?)?;

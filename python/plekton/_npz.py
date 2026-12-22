@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import io
 import secrets
 import zipfile
 from pathlib import Path
@@ -12,6 +11,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.lib import format as np_format
+
+from plekton._validate import check_attr_name
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -40,18 +41,18 @@ def write_npz(
         "plekton_version": np.asarray(version, dtype=str),
     }
     for key in sorted(arrays):
-        payload[key] = np.asarray(arrays[key])
+        safe_key = check_attr_name(key, kind=".npz entry")
+        payload[safe_key] = np.asarray(arrays[key])
 
     tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}.tmp")
     handle = tmp.open("xb")  # exclusive create: never clobbers another writer's file
     try:
         with handle, zipfile.ZipFile(handle, mode="w", compression=compression) as zf:
             for key, arr in payload.items():
-                buf = io.BytesIO()
-                np_format.write_array(buf, arr, allow_pickle=False)
                 info = zipfile.ZipInfo(filename=f"{key}.npy", date_time=_ZIP_DATE)
                 info.compress_type = compression
-                zf.writestr(info, buf.getvalue())
+                with zf.open(info, mode="w", force_zip64=True) as entry:
+                    np_format.write_array(entry, arr, allow_pickle=False)
         tmp.replace(out)
     except BaseException:
         tmp.unlink(missing_ok=True)

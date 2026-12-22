@@ -190,14 +190,16 @@ impl LiveWindow {
         *self.dropped.entry(reason.to_owned()).or_insert(0) += 1;
     }
 
-    /// Fold one observation in, closing the current window first if this one is past it.
-    ///
-    /// # Errors
-    /// [`LiveError::WindowBudget`] when one window exceeds [`MAX_WINDOW_RELATIONS`], and
-    /// [`LiveError::Build`] if the graph cannot be built from a window that fit.
-    pub fn observe(&mut self, timed: Timed) -> Result<Option<Closed>, LiveError> {
-        // Reject an individually over-budget observation before mutating window state or
-        // closing the current window so a rejected input never destroys prior data.
+    fn max_pending_entities(&self) -> usize {
+        self.limits
+            .max_entities
+            .max(MAX_WINDOW_RELATIONS)
+            .saturating_mul(2)
+    }
+
+    /// Reject an observation that could never fit even in an empty window,
+    /// before mutating `self.start` or draining `self.pending`.
+    fn validate_incoming(&self, timed: &Timed) -> Result<(), LiveError> {
         if timed.relations.len() > MAX_WINDOW_RELATIONS {
             return Err(LiveError::WindowBudget {
                 projected: timed.relations.len(),
@@ -205,31 +207,59 @@ impl LiveWindow {
                 window_s: self.seconds,
             });
         }
+        if self.limits.max_records == 0 {
+            return Err(LiveError::Build(AdapterError::TooLarge {
+                seen: 1,
+                limit: 0,
+                unit: "records in one window",
+                knob: "max_records",
+            }));
+        }
+        let max_pending = self.max_pending_entities();
+        if timed.entities.len() > max_pending {
+            return Err(LiveError::Build(AdapterError::TooLarge {
+                seen: timed.entities.len(),
+                limit: max_pending,
+                unit: "entity observations in one window",
+                knob: "max_entities",
+            }));
+        }
+        Ok(())
+    }
 
+    /// Fold one observation in, closing the current window first if this one is past it.
+    ///
+    /// # Errors
+    /// [`LiveError::WindowBudget`] when one window exceeds [`MAX_WINDOW_RELATIONS`], and
+    /// [`LiveError::Build`] if the graph cannot be built from a window that fit.
+    pub fn observe(&mut self, timed: Timed) -> Result<Option<Closed>, LiveError> {
+        self.validate_incoming(&timed)?;
+
+        let at_nanos = timed.at_nanos;
         let Some(start) = self.start else {
-            self.start = Some(timed.at_nanos);
             self.absorb(timed)?;
+            self.start = Some(at_nanos);
             return Ok(None);
         };
 
-        if timed.at_nanos < start {
+        if at_nanos < start {
             // Earlier than the window that is already open. Counted rather than folded in: a
             // late arrival would land in a window it did not happen in, and silently.
             self.drop_one("an observation older than the open window");
             return Ok(None);
         }
 
-        if timed.at_nanos < start.saturating_add(self.window_nanos) {
+        if at_nanos < start.saturating_add(self.window_nanos) {
             return self.absorb(timed).map(|()| None);
         }
 
-        // Past the window. Close it, then advance the window start even if building
-        // the closed window failed so stale dropped counts and timestamps never leak.
+        // Past the window. Close it, advance the window start, and absorb the validated
+        // incoming observation into the new window even if building the closed window failed
+        // so valid incoming data is never silently discarded.
         let closed = self.close_current(start);
-        self.start = Some(timed.at_nanos);
-        let closed = closed?;
+        self.start = Some(at_nanos);
         self.absorb(timed)?;
-        Ok(Some(closed))
+        Ok(Some(closed?))
     }
 
     /// Add to the open window, refusing before allocating past the budget.
@@ -256,11 +286,7 @@ impl LiveWindow {
                 knob: "max_records",
             }));
         }
-        let max_pending_entities = self
-            .limits
-            .max_entities
-            .max(MAX_WINDOW_RELATIONS)
-            .saturating_mul(2);
+        let max_pending_entities = self.max_pending_entities();
         let projected_entities = self
             .pending
             .entities
@@ -562,5 +588,32 @@ mod tests {
     fn a_stream_with_no_observations_emits_no_window() {
         let mut window = LiveWindow::new(5.0, 5, Limits::default());
         assert!(matches!(window.finish(), Ok(None)));
+    }
+
+    #[test]
+    fn rejected_observation_never_corrupts_start_or_drops_previous_window() {
+        // First observation rejected (max_records == 0) must not poison `self.start`.
+        let zero_limits = Limits {
+            max_records: 0,
+            ..Limits::default()
+        };
+        let mut w0 = LiveWindow::new(5.0, 5, zero_limits);
+        assert!(w0.observe(timed(100.0, &[("a", "b")])).is_err());
+        assert!(matches!(w0.finish(), Ok(None)));
+
+        // When closing fails on max_entities, the valid incoming observation at t=6s is preserved.
+        let tight = Limits {
+            max_entities: 2,
+            ..Limits::default()
+        };
+        let mut w = LiveWindow::new(5.0, 5, tight);
+        assert!(matches!(w.observe(timed(0.0, &[("a", "b")])), Ok(None)));
+        assert!(matches!(w.observe(timed(1.0, &[("c", "d")])), Ok(None)));
+        // Closing window 0 fails (4 entities > max_entities=2), but incoming (e, f) at t=6s stays.
+        assert!(w.observe(timed(6.0, &[("e", "f")])).is_err());
+        let Ok(Some(closed_next)) = w.finish() else {
+            panic!("incoming observation must be preserved in the new window");
+        };
+        assert_eq!(closed_next.graph.entities.len(), 2);
     }
 }

@@ -32,12 +32,13 @@ import numpy as np
 from plekton._generators import HOMOPHILY_WITHOUT_EDGES
 from plekton._graph import (
     _INT64_MAX,
-    _PKG_VERSION,
     Graph,
+    require_plain_edges,
     require_undirected_plain,
     thaw_metadata,
 )
 from plekton._graph_io import GraphInput, coerce_graph_dict
+from plekton._validate import PKG_VERSION as _PKG_VERSION
 
 # The reason the Rust JSON writer records for a graph without nodes, word for word.
 _NO_NODE_TO_AVERAGE = "undefined here: the graph has no nodes, so there is no mean to take"
@@ -57,13 +58,13 @@ def _graph_to_networkx(
             verb="converted",
             drop_edge_attrs=drop_edge_attrs,
         )
-    elif graph.edge_attrs and not drop_edge_attrs:
-        names = ", ".join(sorted(graph.edge_attrs))
-        msg = (
-            f"to_networkx does not carry edge attributes ({names}); pass "
-            "drop_edge_attrs=True to convert without them"
+    else:
+        require_plain_edges(
+            graph,
+            target="to_networkx",
+            verb="converted",
+            drop_edge_attrs=drop_edge_attrs,
         )
-        raise ValueError(msg)
 
     out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
     out.graph.update(thaw_metadata(graph.metadata))
@@ -102,37 +103,6 @@ def _graph_to_networkx(
     return out
 
 
-def _add_json_edges(
-    out: nx.Graph,
-    raw_edges: list[dict[str, Any]],
-    metadata: dict[str, Any],
-    *,
-    directed: bool,
-    doc_directed: bool,
-) -> None:
-    """Validate and insert edges (and optional positive weights) from a JSON document."""
-    expect_weight = metadata.get("weighted") is True or any(
-        "weight" in edge and edge["weight"] is not None for edge in raw_edges
-    )
-    for idx, edge in enumerate(raw_edges):
-        source = int(edge["source"])
-        target = int(edge["target"])
-        edge_attrs: dict[str, Any] = {}
-        if expect_weight:
-            raw_w = edge.get("weight")
-            if raw_w is None or isinstance(raw_w, bool):
-                msg = f"edge {idx} ({source}, {target}) is missing a numeric weight"
-                raise ValueError(msg)
-            w = float(raw_w)
-            if not np.isfinite(w) or w <= 0.0:
-                msg = f"edge {idx} ({source}, {target}) weight must be finite and > 0, got {w}"
-                raise ValueError(msg)
-            edge_attrs["weight"] = w
-        out.add_edge(source, target, **edge_attrs)
-        if directed and not doc_directed:
-            out.add_edge(target, source, **edge_attrs)
-
-
 def to_networkx(
     graph: Graph | GraphInput,
     *,
@@ -158,41 +128,16 @@ def to_networkx(
         )
 
     doc = coerce_graph_dict(graph)
-    metadata = doc.get("metadata") or {}
-    schema = metadata.get("schema")
-    if schema is not None and schema not in {"plekton.graph/v1", "plekton.graph/v2"}:
-        msg = f"unsupported schema {schema!r}; expected 'plekton.graph/v1' or 'plekton.graph/v2'"
-        raise ValueError(msg)
-    doc_directed = bool(metadata.get("directed", False))
-    if doc_directed and not directed:
-        msg = (
-            "to_networkx expects directed=True for a directed graph JSON; "
-            "converting it with directed=False would lose arc directions"
-        )
-        raise ValueError(msg)
-    out: nx.Graph = nx.DiGraph() if directed else nx.Graph()
-    out.graph.update(metadata)
-
+    parsed = Graph.from_json(doc)
+    out = _graph_to_networkx(
+        parsed,
+        directed=directed,
+        drop_edge_attrs=drop_edge_attrs,
+    )
     for node in doc.get("nodes", []):
-        attrs: dict[str, Any] = {}
-        community = node.get("community")
-        if community is not None:
-            attrs["community"] = int(community)
-        features = node.get("features")
-        if features is not None:
-            attrs["features"] = list(features)
         original_id = node.get("original_id")
         if original_id is not None:
-            attrs["original_id"] = original_id
-        out.add_node(int(node["id"]), **attrs)
-
-    _add_json_edges(
-        out,
-        doc.get("edges", []),
-        metadata,
-        directed=directed,
-        doc_directed=doc_directed,
-    )
+            out.nodes[int(node["id"])]["original_id"] = original_id
     return out
 
 
@@ -338,6 +283,48 @@ def _order_nodes(graph: nx.Graph) -> tuple[list[tuple[int | str, Any]], bool]:
     return ordered, renumbered
 
 
+def _build_json_nodes(
+    graph: nx.Graph,
+    ordered: list[tuple[Any, Any]],
+    *,
+    renumbered: bool,
+    communities: dict[int, int],
+    n_unlabelled: int,
+) -> list[dict[str, object]]:
+    """Build validated ``plekton.graph/v2`` node records (uniform features across nodes)."""
+    n_nodes = len(ordered)
+    nodes: list[dict[str, object]] = []
+    feat_dim: int | None = None
+    n_with_features = 0
+    for index, (original_id, node) in enumerate(ordered):
+        record: dict[str, object] = {"id": index}
+        if renumbered:
+            record["original_id"] = original_id
+        if n_unlabelled < n_nodes:
+            record["community"] = communities[index]
+        features = graph.nodes[node].get("features")
+        if features is not None:
+            vec = [float(v) for v in features]
+            if not all(np.isfinite(vec)):
+                msg = f"node {node!r} has non-finite feature values (not JSON compliant)"
+                raise ValueError(msg)
+            if feat_dim is None:
+                feat_dim = len(vec)
+            elif len(vec) != feat_dim:
+                msg = f"node {node!r} has {len(vec)} features, expected {feat_dim}"
+                raise ValueError(msg)
+            n_with_features += 1
+            record["features"] = vec
+        nodes.append(record)
+    if 0 < n_with_features < n_nodes:
+        msg = (
+            f"{n_with_features} of {n_nodes} nodes carry 'features'; plekton.graph/v2 "
+            "requires features on either all nodes or none"
+        )
+        raise ValueError(msg)
+    return nodes
+
+
 def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     """Serialise a NetworkX graph into canonical ``plekton.graph/v2`` JSON.
 
@@ -386,17 +373,13 @@ def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
     labels = [_parse_community(graph.nodes[node]) for _, node in ordered]
     n_unlabelled = sum(not labelled for _, labelled in labels)
     communities = {index: community for index, (community, _) in enumerate(labels)}
-    nodes = []
-    for index, (original_id, node) in enumerate(ordered):
-        record: dict[str, object] = {"id": index}
-        if renumbered:
-            record["original_id"] = original_id
-        if n_unlabelled < n_nodes:
-            record["community"] = communities[index]
-        features = graph.nodes[node].get("features")
-        if features is not None:
-            record["features"] = [float(v) for v in features]
-        nodes.append(record)
+    nodes = _build_json_nodes(
+        graph,
+        ordered,
+        renumbered=renumbered,
+        communities=communities,
+        n_unlabelled=n_unlabelled,
+    )
 
     canonical_edges = sorted(
         {
@@ -435,6 +418,9 @@ def networkx_to_json(graph: nx.Graph, *, drop_self_loops: bool = False) -> str:
         metadata["metrics_skipped"] = skipped
     schema = graph.graph.get("feature_schema")
     if schema is not None:
+        if not isinstance(schema, str):
+            msg = f"feature_schema must be a string, got {type(schema).__name__}"
+            raise TypeError(msg)
         metadata["feature_schema"] = schema
 
     graph_dict = {

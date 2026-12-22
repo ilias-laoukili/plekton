@@ -436,41 +436,32 @@ fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Me
     }
 }
 
-/// Union-find root, with path halving so repeated lookups stay near-flat.
-const fn find(parent: &mut [usize], mut node: usize) -> usize {
-    while parent[node] != node {
-        parent[node] = parent[parent[node]];
-        node = parent[node];
-    }
-    node
-}
-
-/// Connected-component count and largest component size in one union-find pass.
+/// Connected-component count and largest component size using the Verus-verified `DisjointSet`.
 fn component_stats(n: usize, edges: &[(usize, usize)]) -> (usize, usize) {
     if n == 0 {
         return (0, 0);
     }
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut ds = plekton_kernels::union_find::DisjointSet::new(n);
     let mut size: Vec<usize> = vec![1; n];
-    let mut components = n;
     let mut largest = 1usize;
 
     for &(a, b) in edges {
         if a >= n || b >= n || a == b {
             continue;
         }
-        let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-        if ra != rb {
-            parent[ra] = rb;
-            size[rb] += size[ra];
-            components -= 1;
-            if size[rb] > largest {
-                largest = size[rb];
+        let ra = ds.find(a);
+        let rb = ds.find(b);
+        if ra != rb && ds.union(ra, rb) {
+            let root = ds.find(ra);
+            let combined = size[ra] + size[rb];
+            size[root] = combined;
+            if combined > largest {
+                largest = combined;
             }
         }
     }
 
-    (components, largest)
+    (ds.n_components(), largest)
 }
 
 #[cfg(test)]

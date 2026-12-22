@@ -12,7 +12,7 @@ use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use plekton::{
     configuration_model_simple as cm_simple, is_graphical as is_graphical_core,
     null_distribution as null_dist_core, rewire_degree_preserving as rewire_core,
-    rewire_degree_preserving_batch as rewire_batch_core, summarise_null_samples,
+    rewire_degree_preserving_batch_with_offset as rewire_batch_offset_core, summarise_null_samples,
     NullDistributionResult, NullMetric, SynthGraphError,
 };
 use pyo3::{
@@ -22,11 +22,10 @@ use pyo3::{
     Bound,
 };
 
-use crate::edges_py::{pairs_to_array2, read_edges, read_labels, try_to_i64};
-
-fn map_err(e: SynthGraphError) -> PyErr {
-    PyValueError::new_err(e.to_string())
-}
+use crate::{
+    edges_py::{read_edges, read_labels, usize_edges_to_array2 as edges_to_array2},
+    err as map_err,
+};
 
 fn read_degrees(degrees: &PyReadonlyArray1<'_, i64>) -> PyResult<Vec<usize>> {
     let slice = degrees
@@ -40,14 +39,6 @@ fn read_degrees(degrees: &PyReadonlyArray1<'_, i64>) -> PyResult<Vec<usize>> {
         out.push(deg);
     }
     Ok(out)
-}
-
-fn edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, String> {
-    let pairs = edges
-        .into_iter()
-        .map(|(u, v)| Ok([try_to_i64(u, "edge source")?, try_to_i64(v, "edge target")?]))
-        .collect::<Result<Vec<[i64; 2]>, String>>()?;
-    pairs_to_array2(pairs)
 }
 
 fn null_result_to_dict(
@@ -120,7 +111,7 @@ fn rewire_degree_preserving<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (n_nodes, edges, n_samples, n_swaps, seed))]
+#[pyo3(signature = (n_nodes, edges, n_samples, n_swaps, seed, stream_offset=0))]
 fn rewire_degree_preserving_batch<'py>(
     py: Python<'py>,
     n_nodes: usize,
@@ -128,11 +119,19 @@ fn rewire_degree_preserving_batch<'py>(
     n_samples: usize,
     n_swaps: Option<usize>,
     seed: u64,
+    stream_offset: u64,
 ) -> PyResult<Bound<'py, PyList>> {
     let edge_pairs = read_edges(&edges, n_nodes)?;
     let arrays = py
         .allow_threads(|| {
-            let batch = rewire_batch_core(n_nodes, &edge_pairs, n_samples, n_swaps, seed)?;
+            let batch = rewire_batch_offset_core(
+                n_nodes,
+                &edge_pairs,
+                n_samples,
+                n_swaps,
+                seed,
+                stream_offset,
+            )?;
             batch
                 .into_iter()
                 .map(|e| edges_to_array2(e).map_err(SynthGraphError::GenerationFailed))

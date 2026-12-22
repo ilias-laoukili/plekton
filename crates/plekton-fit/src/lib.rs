@@ -198,7 +198,10 @@ pub(crate) const fn count_to_f64(count: usize) -> f64 {
 ///
 /// # Errors
 /// Returns [`FitError::EdgeOutOfRange`] if an endpoint is outside `0..n_nodes`.
-fn canonicalise(edges: &[(usize, usize)], n_nodes: usize) -> Result<Vec<(usize, usize)>, FitError> {
+pub(crate) fn canonicalise(
+    edges: &[(usize, usize)],
+    n_nodes: usize,
+) -> Result<Vec<(usize, usize)>, FitError> {
     let mut canonical: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
     for &(source, target) in edges {
         for endpoint in [source, target] {
@@ -307,30 +310,38 @@ fn estimate_theta(
     theta
 }
 
-/// Ensure a declared partition's labels are dense `0..K` with no empty blocks.
+/// Ensure any partition's labels are dense `0..K` with no empty blocks.
 /// Already-dense partitions (including reordered ones like `[1, 1, 0, 0]`) stay
 /// untouched; sparse or huge ids like `[0, 5000]` are compacted deterministically.
 fn ensure_dense_partition(partition: Partition) -> Partition {
-    let Partition::Declared { attribute, labels } = partition else {
-        return partition;
-    };
-    let n_nodes = labels.len();
-    let already_dense = labels.iter().copied().max().is_none_or(|max| {
-        if max >= n_nodes {
-            return false;
+    let compact_if_sparse = |labels: Vec<usize>| -> Vec<usize> {
+        let n_nodes = labels.len();
+        let already_dense = labels.iter().copied().max().is_none_or(|max| {
+            if max >= n_nodes {
+                return false;
+            }
+            let mut present = vec![false; max + 1];
+            for &lbl in &labels {
+                present[lbl] = true;
+            }
+            present.into_iter().all(|seen| seen)
+        });
+        if already_dense {
+            labels
+        } else {
+            compact(&labels)
         }
-        let mut present = vec![false; max + 1];
-        for &lbl in &labels {
-            present[lbl] = true;
-        }
-        present.into_iter().all(|seen| seen)
-    });
-    let labels = if already_dense {
-        labels
-    } else {
-        compact(&labels)
     };
-    Partition::Declared { attribute, labels }
+    match partition {
+        Partition::Declared { attribute, labels } => Partition::Declared {
+            attribute,
+            labels: compact_if_sparse(labels),
+        },
+        Partition::Detected { detection, labels } => Partition::Detected {
+            detection,
+            labels: compact_if_sparse(labels),
+        },
+    }
 }
 
 /// Estimates block sizes, a mixing matrix and a per-node θ from an edge list.

@@ -28,6 +28,29 @@ pub fn pairs_to_array2(flat: Vec<[i64; 2]>) -> Result<Array2<i64>, String> {
     Array2::from_shape_vec((n_edges, 2), flat).map_err(|e| format!("edges shape error: {e}"))
 }
 
+/// Convert `Vec<(usize, usize)>` into an owned C-contiguous `(E, 2)` `i64` array,
+/// reusing the underlying allocation in place whenever sizes match.
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "every endpoint is checked against i64::MAX before the in-place cast"
+)]
+pub fn usize_edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, String> {
+    let max_i64 = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+    for &(u, v) in &edges {
+        if u > max_i64 {
+            return Err(format!("edge source ({u}) exceeds int64 max"));
+        }
+        if v > max_i64 {
+            return Err(format!("edge target ({v}) exceeds int64 max"));
+        }
+    }
+    let pairs: Vec<[i64; 2]> = edges
+        .into_iter()
+        .map(|(u, v)| [u as i64, v as i64])
+        .collect();
+    pairs_to_array2(pairs)
+}
+
 /// Read an `[E, 2]` int64 edge array into `(usize, usize)` pairs, validating
 /// that every endpoint lies in `[0, n_nodes)`.
 #[allow(

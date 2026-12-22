@@ -23,6 +23,7 @@ crate-type = ["cdylib"]
 [dependencies]
 plekton          = { path = "../plekton-core",     version = "0.2.0" }
 plekton-fit      = { path = "../plekton-fit",      version = "0.2.0" }
+plekton-kernels  = { path = "../plekton-kernels",  version = "0.2.0" }
 plekton-metrics  = { path = "../plekton-metrics",  version = "0.2.0" }
 plekton-sparsify = { path = "../plekton-sparsify", version = "0.2.0" }
 

@@ -293,6 +293,7 @@ pub fn arrays_to_graph_output_v2(
     directed: bool,
     seed: Option<u64>,
 ) -> Result<GraphOutput, SynthGraphError> {
+    crate::sampling::check_size("n_nodes", n_nodes)?;
     if let Some(labels) = labels.filter(|labels| labels.len() != n_nodes) {
         return Err(SynthGraphError::InvalidParameter(format!(
             "labels has {} entries for n_nodes={n_nodes}",

@@ -102,8 +102,8 @@ def generate_agm(
     community_members: Sequence[Sequence[tuple[int, float]]],
     background_prob: float,
     seed: int,
-) -> tuple[NDArray[np.int64], NDArray[np.int64] | None, list[list[int]]]:
-    """Generate an AGM / BIGCLAM graph returning ``(edges, optional labels, memberships)``."""
+) -> tuple[NDArray[np.int64], NDArray[np.int64] | None]:
+    """Generate an AGM / BIGCLAM graph returning ``(edges, optional labels)``."""
 
 def generate_overlapping_sbm(
     n_nodes: int,
@@ -112,8 +112,8 @@ def generate_overlapping_sbm(
     affiliation_strength: float,
     background_prob: float,
     seed: int,
-) -> tuple[NDArray[np.int64], NDArray[np.int64] | None, list[list[int]]]:
-    """Generate an overlapping SBM via AGM returning ``(edges, optional labels, memberships)``."""
+) -> tuple[NDArray[np.int64], NDArray[np.int64] | None]:
+    """Generate an overlapping SBM via AGM returning ``(edges, optional labels)``."""
 
 # ─── JSON serialization & config dispatch ────────────────────────────────────
 
@@ -301,16 +301,6 @@ class sparsify:  # noqa: N801 - mirrors PyO3 submodule name
         """Compute per-edge similarity scores (``jaccard``, ``adamic_adar``, ``degree_product``, ``feature_cosine``)."""
 
     @staticmethod
-    def approx_effective_resistance(
-        edges: NDArray[np.int64],
-        n_nodes: int,
-        epsilon: float,
-        seed: int,
-        max_dim: int | None,
-    ) -> NDArray[np.float64]:
-        """Compute per-edge Spielman–Srivastava approximate effective resistance."""
-
-    @staticmethod
     def approx_effective_resistance_weighted(
         edges: NDArray[np.int64],
         n_nodes: int,
@@ -405,6 +395,7 @@ class null:  # noqa: N801 - mirrors PyO3 submodule name
         n_samples: int,
         n_swaps: int | None,
         seed: int,
+        stream_offset: int = 0,
     ) -> list[NDArray[np.int64]]:
         """Generate ``n_samples`` Rayon-parallelised deterministic degree-preserving rewirings."""
 
