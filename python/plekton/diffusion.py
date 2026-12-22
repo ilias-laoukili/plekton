@@ -25,7 +25,6 @@ Quick start
 
 from __future__ import annotations
 
-import importlib
 import math
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -40,10 +39,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Sequence
 
     import torch as _torch
-
-    TorchModule = Any
-else:
-    TorchModule = object
 
 __all__ = [
     "DIFFUSION_SCHEMA",
@@ -61,10 +56,10 @@ _EPS = 1e-12
 _PROB_CLAMP = 1e-4
 
 
-def _require_torch() -> _torch:
-    """Import ``torch`` on demand with a clear installation hint when absent."""
+def _require_torch() -> None:
+    """Verify ``torch`` is importable, raising a clear installation hint when absent."""
     try:
-        return importlib.import_module("torch")
+        import torch  # noqa: F401, PLC0415 - optional extra, deferred until use
     except ImportError as exc:
         msg = (
             "plekton.diffusion requires PyTorch; install the optional extra with: "
@@ -73,7 +68,9 @@ def _require_torch() -> _torch:
         raise ImportError(msg) from exc
 
 
-def _resolve_device(torch: _torch, device: str) -> _torch.device:
+def _resolve_device(device: str) -> _torch.device:
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     if device == "auto":
         if torch.cuda.is_available():
             return torch.device("cuda")
@@ -120,7 +117,6 @@ def _cosine_schedule(n_steps: int, s: float = 0.008) -> tuple[np.ndarray, np.nda
 
 
 def _build_denoiser(
-    torch: _torch,
     *,
     hidden_dim: int,
     n_layers: int,
@@ -128,6 +124,8 @@ def _build_denoiser(
     n_classes: int,
 ) -> _torch.nn.Module:
     """Construct the lightweight DiGress-style Graph Transformer denoiser."""
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     nn = torch.nn
     nn_func = torch.nn.functional
 
@@ -135,7 +133,7 @@ def _build_denoiser(
     node_in = (n_classes if n_classes > 0 else 1) + 2
     edge_in = 3
 
-    class _GraphTransformerLayer(torch.nn.Module):  # type: ignore[misc]
+    class _GraphTransformerLayer(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.n_heads = n_heads
@@ -205,7 +203,7 @@ def _build_denoiser(
             e = e * pair_mask.unsqueeze(-1).float()
             return h, e
 
-    class _Denoiser(torch.nn.Module):  # type: ignore[misc]
+    class _Denoiser(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.n_classes = n_classes
@@ -231,7 +229,8 @@ def _build_denoiser(
             emb = torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1)
             if emb.shape[-1] < self.hidden_dim:
                 emb = nn_func.pad(emb, (0, self.hidden_dim - emb.shape[-1]))
-            return self.time_mlp(emb)
+            out: _torch.Tensor = self.time_mlp(emb)
+            return out
 
         def forward(
             self,
@@ -268,29 +267,32 @@ def _build_denoiser(
             for layer in self.layers:
                 h, e = layer(h, e, t_emb, node_mask, pair_mask)
 
-            e_logits = self.edge_out(e)
+            e_logits: _torch.Tensor = self.edge_out(e)
             e_logits = 0.5 * (e_logits + e_logits.transpose(1, 2))
-            x_logits = self.node_out(h) if self.node_out is not None else None
+            x_logits: _torch.Tensor | None = self.node_out(h) if self.node_out is not None else None
             return e_logits, x_logits
 
     return _Denoiser()
 
 
-def _q_matrix(torch: _torch, alpha: float, marginal: _torch.Tensor) -> _torch.Tensor:
+def _q_matrix(alpha: float, marginal: _torch.Tensor) -> _torch.Tensor:
     """Discrete marginal transition matrix ``Q = alpha * I + (1 - alpha) * 1 m^T``."""
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     k = marginal.shape[0]
     eye = torch.eye(k, device=marginal.device, dtype=torch.float32)
     return alpha * eye + (1.0 - alpha) * marginal.unsqueeze(0).expand(k, k)
 
 
 def _posterior_probs(
-    torch: _torch,
     z_t_onehot: _torch.Tensor,
     pred_z0_probs: _torch.Tensor,
     q_t: _torch.Tensor,
     q_bar_prev: _torch.Tensor,
 ) -> _torch.Tensor:
     """Exact DiGress reverse posterior ``p_theta(z_{t-1} | z_t)`` summed over ``z_0``."""
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     term_t = torch.matmul(z_t_onehot, q_t.transpose(0, 1))
     denom = torch.matmul(term_t, q_bar_prev.transpose(0, 1)).clamp(min=_EPS)
     weighted = pred_z0_probs / denom
@@ -299,12 +301,13 @@ def _posterior_probs(
 
 
 def _collate_graphs(
-    torch: _torch,
     graphs: Sequence[Graph],
     label_to_idx: dict[int, int] | None,
     device: _torch.device,
 ) -> tuple[_torch.Tensor, _torch.Tensor | None, _torch.Tensor]:
     """Pack a batch of graphs into padded ``(adj, x_idx, node_mask)`` tensors."""
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     bsz = len(graphs)
     max_n = max(g.n_nodes for g in graphs)
     adj = torch.zeros((bsz, max_n, max_n), dtype=torch.long)
@@ -331,10 +334,11 @@ def _collate_graphs(
 
 
 def _pair_masks(
-    torch: _torch,
     node_mask: _torch.Tensor,
 ) -> tuple[_torch.Tensor, _torch.Tensor]:
     """Return ``(pair_mask, upper_mask)`` excluding diagonal and padded nodes."""
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     n_nodes = node_mask.shape[1]
     dev = node_mask.device
     pair_mask = node_mask.unsqueeze(1) & node_mask.unsqueeze(2)
@@ -345,12 +349,13 @@ def _pair_masks(
 
 
 def _sample_upper_symmetric(
-    torch: _torch,
     edge_probs: _torch.Tensor,
     pair_mask: _torch.Tensor,
     generator: _torch.Generator,
 ) -> _torch.Tensor:
     """Sample symmetric binary adjacency from ``edge_probs (..., 2)`` on ``u < v``."""
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     n_nodes = edge_probs.shape[1]
     p1 = edge_probs[..., 1].clamp(0.0, 1.0)
     triu = torch.triu(
@@ -363,11 +368,12 @@ def _sample_upper_symmetric(
 
 
 def _sample_categorical(
-    torch: _torch,
     probs: _torch.Tensor,
     generator: _torch.Generator,
 ) -> _torch.Tensor:
     """Sample integer category from last-axis ``probs`` using a seeded ``Generator``."""
+    import torch  # noqa: PLC0415 - optional extra, deferred until use
+
     cdf = probs.cumsum(dim=-1)
     cdf[..., -1] = 1.0
     u = torch.rand((*probs.shape[:-1], 1), device=probs.device, generator=generator)
@@ -554,7 +560,6 @@ class DiscreteGraphDiffusion:
 
     def _train_batch(  # noqa: PLR0913 - internal batch-step tensors
         self,
-        torch: _torch,
         *,
         model: _torch.nn.Module,
         optimizer: _torch.optim.Optimizer,
@@ -566,9 +571,11 @@ class DiscreteGraphDiffusion:
         gen: _torch.Generator,
         dev: _torch.device,
     ) -> tuple[float, float, float]:
+        import torch  # noqa: PLC0415 - optional extra, deferred until use
+
         nn_func = torch.nn.functional
-        adj0, x0, node_mask = _collate_graphs(torch, batch_graphs, label_to_idx, dev)
-        pair_mask, upper_mask = _pair_masks(torch, node_mask)
+        adj0, x0, node_mask = _collate_graphs(batch_graphs, label_to_idx, dev)
+        pair_mask, upper_mask = _pair_masks(node_mask)
         bsz = adj0.shape[0]
 
         t_int = torch.randint(1, self.n_steps + 1, (bsz,), device=dev, generator=gen)
@@ -580,7 +587,7 @@ class DiscreteGraphDiffusion:
             a_bar[:, None, None, None] * adj0_oh
             + (1.0 - a_bar[:, None, None, None]) * m_e_t[None, None, None, :]
         )
-        adj_t = _sample_upper_symmetric(torch, e_probs, pair_mask, gen)
+        adj_t = _sample_upper_symmetric(e_probs, pair_mask, gen)
 
         x_t = None
         if x0 is not None and m_x_t is not None:
@@ -589,7 +596,7 @@ class DiscreteGraphDiffusion:
             x_probs = (
                 a_bar[:, None, None] * x0_oh + (1.0 - a_bar[:, None, None]) * m_x_t[None, None, :]
             )
-            x_t = _sample_categorical(torch, x_probs, gen) * node_mask.long()
+            x_t = _sample_categorical(x_probs, gen) * node_mask.long()
 
         e_logits, x_logits = model(adj_t, x_t, t_int.float() / float(self.n_steps), node_mask)
         edge_loss = (
@@ -604,7 +611,7 @@ class DiscreteGraphDiffusion:
         )
         loss = self.lambda_edge * edge_loss + node_loss
         optimizer.zero_grad()
-        loss.backward()
+        torch.autograd.backward(loss)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
         optimizer.step()
         return float(loss.item()), float(edge_loss.item()), float(node_loss.item())
@@ -620,19 +627,20 @@ class DiscreteGraphDiffusion:
         verbose: bool = False,
     ) -> dict[str, list[float]]:
         """Train the discrete diffusion denoiser on ``graphs`` and return loss history."""
-        torch = _require_torch()
+        _require_torch()
+        import torch  # noqa: PLC0415 - optional extra, deferred until use
+
         n_epochs = _check_pos_int("epochs", epochs, minimum=1)
         b_size = _check_pos_int("batch_size", batch_size, minimum=1)
         lr_val = _check_pos_float("lr", lr)
 
         corpus, label_to_idx = self._validate_corpus(graphs)
-        dev = _resolve_device(torch, device)
+        dev = _resolve_device(device)
         self._device_str = str(dev)
         n_classes = self._estimate_priors(corpus, label_to_idx)
 
         torch.manual_seed(self.seed)
         model = _build_denoiser(
-            torch,
             hidden_dim=self.hidden_dim,
             n_layers=self.n_layers,
             n_heads=self.n_heads,
@@ -660,7 +668,6 @@ class DiscreteGraphDiffusion:
             for start in range(0, len(corpus), b_size):
                 batch_graphs = [corpus[int(i)] for i in order[start : start + b_size]]
                 tot_l, edge_l, node_l = self._train_batch(
-                    torch,
                     model=model,
                     optimizer=optimizer,
                     batch_graphs=batch_graphs,
@@ -693,7 +700,6 @@ class DiscreteGraphDiffusion:
 
     def _reverse_step(  # noqa: PLR0913 - internal single reverse diffusion step
         self,
-        torch: _torch,
         *,
         model: _torch.nn.Module,
         step: int,
@@ -705,6 +711,8 @@ class DiscreteGraphDiffusion:
         m_x_t: _torch.Tensor | None,
         gen: _torch.Generator,
     ) -> tuple[_torch.Tensor, _torch.Tensor | None]:
+        import torch  # noqa: PLC0415 - optional extra, deferred until use
+
         nn_func = torch.nn.functional
         count = adj_t.shape[0]
         t_norm = torch.full((count,), float(step) / float(self.n_steps), device=adj_t.device)
@@ -712,9 +720,9 @@ class DiscreteGraphDiffusion:
         p_e0 = torch.softmax(e_logits, dim=-1)
 
         if step == 1:
-            next_adj = _sample_upper_symmetric(torch, p_e0, pair_mask, gen)
+            next_adj = _sample_upper_symmetric(p_e0, pair_mask, gen)
             next_x = (
-                _sample_categorical(torch, torch.softmax(x_logits, dim=-1), gen) * node_mask.long()
+                _sample_categorical(torch.softmax(x_logits, dim=-1), gen) * node_mask.long()
                 if x_t is not None and x_logits is not None
                 else x_t
             )
@@ -722,30 +730,28 @@ class DiscreteGraphDiffusion:
 
         beta_t = float(self._betas[step - 1])
         a_bar_prev = float(self._alpha_bar[step - 1])
-        q_e = _q_matrix(torch, 1.0 - beta_t, m_e_t)
-        q_e_bar = _q_matrix(torch, a_bar_prev, m_e_t)
+        q_e = _q_matrix(1.0 - beta_t, m_e_t)
+        q_e_bar = _q_matrix(a_bar_prev, m_e_t)
         p_e_prev = _posterior_probs(
-            torch,
             nn_func.one_hot(adj_t, num_classes=2).float(),
             p_e0,
             q_e,
             q_e_bar,
         )
-        next_adj = _sample_upper_symmetric(torch, p_e_prev, pair_mask, gen)
+        next_adj = _sample_upper_symmetric(p_e_prev, pair_mask, gen)
 
         next_x = x_t
         if x_t is not None and x_logits is not None and m_x_t is not None:
             n_classes = m_x_t.shape[0]
-            q_x = _q_matrix(torch, 1.0 - beta_t, m_x_t)
-            q_x_bar = _q_matrix(torch, a_bar_prev, m_x_t)
+            q_x = _q_matrix(1.0 - beta_t, m_x_t)
+            q_x_bar = _q_matrix(a_bar_prev, m_x_t)
             p_x_prev = _posterior_probs(
-                torch,
                 nn_func.one_hot(x_t, num_classes=n_classes).float(),
                 torch.softmax(x_logits, dim=-1),
                 q_x,
                 q_x_bar,
             )
-            next_x = _sample_categorical(torch, p_x_prev, gen) * node_mask.long()
+            next_x = _sample_categorical(p_x_prev, gen) * node_mask.long()
         return next_adj, next_x
 
     def sample(
@@ -760,7 +766,9 @@ class DiscreteGraphDiffusion:
         if self._model is None:
             msg = "DiscreteGraphDiffusion is not fitted; call fit(graphs) or load(path) first"
             raise RuntimeError(msg)
-        torch = _require_torch()
+        _require_torch()
+        import torch  # noqa: PLC0415 - optional extra, deferred until use
+
         count = _check_pos_int("n_graphs", n_graphs, minimum=1)
         fixed_n: int | None = None
         if n_nodes is not None:
@@ -770,7 +778,7 @@ class DiscreteGraphDiffusion:
                 raise ValueError(msg)
 
         used_seed = resolve_seed(seed)
-        dev = _resolve_device(torch, self._device_str if device is None else device)
+        dev = _resolve_device(self._device_str if device is None else device)
         model = self._model.to(dev)
         model.eval()
 
@@ -793,7 +801,7 @@ class DiscreteGraphDiffusion:
         node_mask = torch.zeros((count, max_n), device=dev, dtype=torch.bool)
         for i, sz in enumerate(sizes):
             node_mask[i, :sz] = True
-        pair_mask, _ = _pair_masks(torch, node_mask)
+        pair_mask, _ = _pair_masks(node_mask)
 
         m_e_t = torch.tensor(self._m_edge, device=dev, dtype=torch.float32)
         m_x_t = (
@@ -805,15 +813,14 @@ class DiscreteGraphDiffusion:
 
         with torch.no_grad():
             e_prior = m_e_t[None, None, None, :].expand(count, max_n, max_n, 2)
-            adj_t = _sample_upper_symmetric(torch, e_prior, pair_mask, gen)
+            adj_t = _sample_upper_symmetric(e_prior, pair_mask, gen)
             x_t = None
             if m_x_t is not None:
                 x_prior = m_x_t[None, None, :].expand(count, max_n, m_x_t.shape[0])
-                x_t = _sample_categorical(torch, x_prior, gen) * node_mask.long()
+                x_t = _sample_categorical(x_prior, gen) * node_mask.long()
 
             for step in range(self.n_steps, 0, -1):
                 adj_t, x_t = self._reverse_step(
-                    torch,
                     model=model,
                     step=step,
                     adj_t=adj_t,
@@ -836,7 +843,9 @@ class DiscreteGraphDiffusion:
         if self._model is None:
             msg = "cannot save an unfitted DiscreteGraphDiffusion model"
             raise RuntimeError(msg)
-        torch = _require_torch()
+        _require_torch()
+        import torch  # noqa: PLC0415 - optional extra, deferred until use
+
         out_path = Path(path)
         payload: dict[str, Any] = {
             "plekton_schema": DIFFUSION_SCHEMA,
@@ -870,7 +879,9 @@ class DiscreteGraphDiffusion:
         never writes one, so the file was edited or comes from elsewhere, and
         :meth:`sample` would build ``O(N^2)`` masks for it.
         """
-        torch = _require_torch()
+        _require_torch()
+        import torch  # noqa: PLC0415 - optional extra, deferred until use
+
         payload = torch.load(Path(path), map_location="cpu", weights_only=True)
         if not isinstance(payload, dict) or payload.get("plekton_schema") != DIFFUSION_SCHEMA:
             schema = payload.get("plekton_schema") if isinstance(payload, dict) else None
@@ -904,10 +915,9 @@ class DiscreteGraphDiffusion:
         )
         n_classes = 0 if obj._label_values is None else len(obj._label_values)
 
-        dev = _resolve_device(torch, device)
+        dev = _resolve_device(device)
         obj._device_str = str(dev)
         model = _build_denoiser(
-            torch,
             hidden_dim=obj.hidden_dim,
             n_layers=obj.n_layers,
             n_heads=obj.n_heads,
