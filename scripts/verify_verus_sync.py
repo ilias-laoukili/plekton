@@ -146,6 +146,54 @@ def _skip_verus_clause(tokens: list[str], idx: int) -> int:
     return pos
 
 
+def _skip_angle_generics(tokens: list[str], idx: int) -> int:
+    """Advance past a balanced ``<...>`` generic parameter list starting at ``<``."""
+    depth = 0
+    pos = idx
+    while pos < len(tokens):
+        if tokens[pos] == "<":
+            depth += 1
+        elif tokens[pos] == ">":
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+        pos += 1
+    return pos
+
+
+def _skip_ghost_arg(tokens: list[str], idx: int, out: list[str]) -> int:
+    """Skip a Verus ``Ghost(x)[: Ghost<T>][,]`` parameter or argument."""
+    n = len(tokens)
+    if out and out[-1] == ",":
+        out.pop()
+    pos = find_matching(tokens, idx + 1) + 1
+    if pos + 2 < n and tokens[pos] == ":" and tokens[pos + 1] == "Ghost" and tokens[pos + 2] == "<":
+        pos = _skip_angle_generics(tokens, pos + 2)
+    if pos + 1 < n and tokens[pos] == "," and tokens[pos + 1] == ")":
+        pos += 1
+    return pos
+
+
+def _skip_empty_proof_else(tokens: list[str], idx: int) -> int | None:
+    """Return end index if ``else { proof { ... } }`` contains only a proof block."""
+    n = len(tokens)
+    if idx + 3 < n and tokens[idx + 1] == "{" and tokens[idx + 2] == "proof":
+        block_end = find_matching(tokens, idx + 1)
+        proof_end = find_matching(tokens, idx + 3)
+        if proof_end + 1 == block_end:
+            return block_end + 1
+    return None
+
+
+def _skip_let_ghost(tokens: list[str], idx: int) -> int:
+    """Skip a ``let ghost ...;`` statement starting at ``let``."""
+    pos = idx + 2
+    n = len(tokens)
+    while pos < n and tokens[pos] != ";":
+        pos = find_matching(tokens, pos) + 1 if tokens[pos] in _CLOSE_FOR else pos + 1
+    return pos + 1
+
+
 def _strip_verus_tokens(tokens: list[str]) -> list[str]:
     """Strip Verus-only ghost items, clauses, and proof blocks from ``tokens``."""
     out: list[str] = []
@@ -163,11 +211,14 @@ def _strip_verus_tokens(tokens: list[str]) -> list[str]:
         if tok == "proof" and idx + 1 < n and tokens[idx + 1] == "{":
             idx = find_matching(tokens, idx + 1) + 1
             continue
+        if tok == "else" and (after := _skip_empty_proof_else(tokens, idx)) is not None:
+            idx = after
+            continue
         if tok == "let" and idx + 1 < n and tokens[idx + 1] == "ghost":
-            idx += 2
-            while idx < n and tokens[idx] != ";":
-                idx = find_matching(tokens, idx) + 1 if tokens[idx] in _CLOSE_FOR else idx + 1
-            idx += 1
+            idx = _skip_let_ghost(tokens, idx)
+            continue
+        if tok == "Ghost" and idx + 1 < n and tokens[idx + 1] == "(":
+            idx = _skip_ghost_arg(tokens, idx, out)
             continue
         if tok in _CLAUSE_KEYWORDS:
             idx = _skip_verus_clause(tokens, idx)
@@ -185,7 +236,7 @@ def _strip_verus_tokens(tokens: list[str]) -> list[str]:
 
 
 def _strip_kernel_tokens(tokens: list[str]) -> list[str]:
-    """Strip Rust-only attributes, ``const`` fn qualifiers, and ``#[cfg(test)]`` blocks."""
+    """Strip Rust-only attributes, imports, ``const`` fn qualifiers, and ``#[cfg(test)]`` blocks."""
     out: list[str] = []
     idx = 0
     n = len(tokens)
@@ -198,6 +249,11 @@ def _strip_kernel_tokens(tokens: list[str]) -> list[str]:
                 idx = _skip_through_brace_block(tokens, next_idx)
                 continue
             idx = next_idx
+            continue
+        if tok == "use":
+            while idx < n and tokens[idx] != ";":
+                idx += 1
+            idx += 1
             continue
         if tok == "const" and idx + 1 < n and tokens[idx + 1] == "fn":
             idx += 1

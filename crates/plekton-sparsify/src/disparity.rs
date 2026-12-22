@@ -261,4 +261,53 @@ mod tests {
             assert!((p - expected).abs() < 1e-12, "got {p}, expected {expected}");
         }
     }
+
+    #[test]
+    fn disparity_handles_target_hub_bh_multi_rank_and_alpha_boundaries() {
+        // Reversed star where target endpoint v = 4 is the hub (exercises all v-side stats).
+        let edges = [(0, 4), (1, 4), (2, 4), (3, 4)];
+        let weights = [1.0, 97.0, 1.0, 1.0];
+        let raw =
+            disparity_filter(5, &edges, &weights, 0.05, MultipleTestingCorrection::None).unwrap();
+        assert!((raw.p_values[1] - 0.03_f64.powi(3)).abs() < 1e-12);
+        assert!((raw.p_values[0] - 0.99_f64.powi(3)).abs() < 1e-12);
+        assert_eq!(raw.kept_mask, vec![false, true, false, false]);
+
+        // Strict `< alpha` boundary and `alpha == 1.0` validity.
+        let p_dom = raw.p_values[1];
+        let at_exact =
+            disparity_filter(5, &edges, &weights, p_dom, MultipleTestingCorrection::None).unwrap();
+        assert!(!at_exact.kept_mask[1]);
+        let at_one =
+            disparity_filter(5, &edges, &weights, 1.0, MultipleTestingCorrection::None).unwrap();
+        assert!(at_one.kept_mask.iter().all(|&k| k));
+
+        // Two hubs with two significant edges -> BH divides rank-2 p-value by rank 2 (not * 2).
+        let two_hubs = [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (5, 6),
+            (5, 7),
+            (5, 8),
+            (5, 9),
+        ];
+        let two_weights = [97.0, 1.0, 1.0, 1.0, 95.0, 1.0, 1.0, 2.0];
+        let bh = disparity_filter(
+            10,
+            &two_hubs,
+            &two_weights,
+            0.05,
+            MultipleTestingCorrection::BenjaminiHochberg,
+        )
+        .unwrap();
+        let p_rank2 = (4.0_f64 / 99.0).powi(3);
+        let expected_rank2 = p_rank2 * 8.0 / 2.0;
+        assert!(
+            (bh.adjusted_p_values[4] - expected_rank2).abs() < 1e-12,
+            "got {}, expected {expected_rank2}",
+            bh.adjusted_p_values[4]
+        );
+    }
 }

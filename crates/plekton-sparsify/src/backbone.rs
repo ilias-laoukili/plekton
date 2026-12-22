@@ -434,6 +434,15 @@ mod tests {
             proximity_to_distance_with(&[1.0, 0.5, 0.0], ProximityTransform::Linear).unwrap();
         assert_eq!(linear, vec![0.0, 0.5, 1.0]);
 
+        let linear_scaled =
+            proximity_to_distance_with(&[4.0, 2.0, 0.0], ProximityTransform::Linear).unwrap();
+        assert_eq!(linear_scaled, vec![0.0, 0.5, 1.0]);
+
+        // Finite self-loop is ignored cleanly alongside real edges.
+        let with_loop = [(0, 0), (0, 1), (1, 2), (0, 2)];
+        let bb_loop = metric_backbone(3, &with_loop, &[0.5, 1.0, 1.0, 5.0], 1e-9).unwrap();
+        assert_eq!(bb_loop.kept_mask, vec![false, true, true, false]);
+
         let inverse =
             proximity_to_distance_with(&[1.0, 0.5, 0.25, 0.0], ProximityTransform::Inverse)
                 .unwrap();

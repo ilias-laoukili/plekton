@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Ilias Laoukili
-//! Connected-component counting via iterative BFS.
+//! Connected-component counting via the Verus-verified union-find forest.
 
-/// Count the number of connected components in the graph using iterative BFS.
+/// Count the number of connected components in the graph using the
+/// Verus-verified [`plekton_kernels::components::count_components_uf`]
+/// disjoint-set forest (union by rank + path halving).
 ///
 /// An isolated node (degree 0) forms its own component. An empty graph
 /// (`n_nodes = 0`) has 0 components. A graph with nodes but no edges has
-/// `n_nodes` components.
-///
-/// This implementation uses a `Vec<bool>` visited flag array rather than a
-/// `HashSet<usize>`, which is more cache-friendly for dense node-ID spaces.
+/// `n_nodes` components. Out-of-range endpoints and self-loops are ignored
+/// without panicking.
 ///
 /// # Arguments
 /// * `n_nodes` – Total number of nodes; node IDs are `0..n_nodes`.
-/// * `edges`   – Canonical edge list; each pair satisfies `source < target`.
+/// * `edges`   – Undirected edge list.
 ///
 /// # Examples
 /// ```
@@ -27,34 +27,7 @@
 /// ```
 #[must_use]
 pub fn count_components(n_nodes: usize, edges: &[(usize, usize)]) -> usize {
-    if n_nodes == 0 {
-        return 0;
-    }
-
-    let mut parent: Vec<usize> = (0..n_nodes).collect();
-    let mut components = n_nodes;
-
-    for &(source, target) in edges {
-        if source >= n_nodes || target >= n_nodes || source == target {
-            continue;
-        }
-        let root_a = find(&mut parent, source);
-        let root_b = find(&mut parent, target);
-        if root_a != root_b {
-            parent[root_a] = root_b;
-            components -= 1;
-        }
-    }
-
-    components
-}
-
-const fn find(parent: &mut [usize], mut node: usize) -> usize {
-    while parent[node] != node {
-        parent[node] = parent[parent[node]];
-        node = parent[node];
-    }
-    node
+    plekton_kernels::components::count_components_uf(n_nodes, edges)
 }
 
 #[cfg(test)]

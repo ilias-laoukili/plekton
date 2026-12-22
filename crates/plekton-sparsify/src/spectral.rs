@@ -363,4 +363,91 @@ mod tests {
         assert_eq!(res.kept_edges, edges);
         assert_eq!(res.kept_weights, weights);
     }
+
+    #[test]
+    fn bernoulli_scale_solves_both_small_and_large_scales_and_validates_ratios() {
+        // Large scale c > 4 exercises repeated hi *= 2.0 doubling.
+        let small_levs = [0.05, 0.05, 0.1, 0.2];
+        let target_hi = 3.0;
+        let c_hi = solve_bernoulli_scale(&small_levs, target_hi);
+        let sum_hi: f64 = small_levs.iter().map(|&l| (c_hi * l).min(1.0)).sum();
+        assert!(c_hi > 4.0, "expected c_hi > 4, got {c_hi}");
+        assert!((sum_hi - target_hi).abs() < 1e-9);
+
+        // Small scale c < 0.5 exercises bisection below 1.0.
+        let large_levs = [0.8, 0.9, 0.7, 0.6];
+        let target_lo = 1.2;
+        let c_lo = solve_bernoulli_scale(&large_levs, target_lo);
+        let sum_lo: f64 = large_levs.iter().map(|&l| (c_lo * l).min(1.0)).sum();
+        assert!(c_lo < 0.5, "expected c_lo < 0.5, got {c_lo}");
+        assert!((sum_lo - target_lo).abs() < 1e-9);
+
+        // Ratio validation catches NaN, <= 0, and > 1 independently.
+        let edges = [(0, 1), (1, 2), (0, 2)];
+        let cfg = ApproxErConfig::default();
+        for bad in [f64::NAN, 0.0, -0.5, 1.5] {
+            assert!(matches!(
+                sparsify_spectral(3, &edges, None, bad, SpectralMode::Independent, &cfg),
+                Err(SparsifyError::InvalidRatio(_))
+            ));
+        }
+
+        // Weighted unbiasedness: weighted Laplacian quadratic form preserved in expectation
+        // and expected retained count tracks retention_ratio * E.
+        let n = 12;
+        let k_edges = complete_graph(n);
+        let weights: Vec<f64> = (0..k_edges.len())
+            .map(|i| 0.1_f64.mul_add(plekton_metrics::count_to_f64(i % 7), 0.5))
+            .collect();
+        let x: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let exact = laplacian_quad(&k_edges, Some(&weights), &x);
+
+        let mut mean_q_indep = 0.0;
+        let mut mean_kept_indep = 0.0;
+        let mut mean_q_repl = 0.0;
+        let trials = 60usize;
+        for seed in 0..trials {
+            let c = ApproxErConfig {
+                epsilon: 0.15,
+                seed: 100 + seed as u64,
+                max_dim: Some(128),
+                ..ApproxErConfig::default()
+            };
+            let ri = sparsify_spectral(
+                n,
+                &k_edges,
+                Some(&weights),
+                0.35,
+                SpectralMode::Independent,
+                &c,
+            )
+            .unwrap();
+            mean_q_indep += laplacian_quad(&ri.kept_edges, Some(&ri.kept_weights), &x);
+            mean_kept_indep += plekton_metrics::count_to_f64(ri.kept_edges.len());
+
+            let rr = sparsify_spectral(
+                n,
+                &k_edges,
+                Some(&weights),
+                0.35,
+                SpectralMode::WithReplacement { n_samples: None },
+                &c,
+            )
+            .unwrap();
+            mean_q_repl += laplacian_quad(&rr.kept_edges, Some(&rr.kept_weights), &x);
+        }
+        let tf = plekton_metrics::count_to_f64(trials);
+        mean_q_indep /= tf;
+        mean_kept_indep /= tf;
+        mean_q_repl /= tf;
+        let expected_kept = 0.35 * plekton_metrics::count_to_f64(k_edges.len());
+        assert!(((mean_q_indep - exact) / exact).abs() < 0.08);
+        assert!(((mean_q_repl - exact) / exact).abs() < 0.08);
+        assert!(
+            ((mean_kept_indep - expected_kept) / expected_kept).abs() < 0.12,
+            "mean_kept_indep={mean_kept_indep}, expected={expected_kept}"
+        );
+    }
 }

@@ -412,51 +412,42 @@ pub fn sparsify_metric_backbone(
 }
 
 /// [`Guard::Isolates`]: restore one incident edge for every node that the
-/// selection would isolate.
+/// selection would isolate, backed by the Verus-verified
+/// [`plekton_kernels::isolates::apply_isolates_guard`].
 ///
 /// A node that had `≥ 1` edge in the input but `0` in the current mask has its
 /// highest-scoring incident edge re-added. Adding an edge covers both of its
-/// endpoints, so nodes are processed once and the running kept-degree is
+/// endpoints, so nodes are processed once and the running kept status is
 /// updated as edges are restored.
-fn restore_isolates(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], mask: &mut [bool]) {
-    let mut had_edge = vec![false; n_nodes];
-    let mut kept_degree = vec![0usize; n_nodes];
-    let mut best_incident: Vec<Option<(f64, usize)>> = vec![None; n_nodes];
+fn restore_isolates(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    scores: &[f64],
+    mask: &mut Vec<bool>,
+) {
+    let mut best_scored: Vec<Option<(f64, usize)>> = vec![None; n_nodes];
 
-    let mut note = |node: usize, edge_index: usize, kept: bool| {
-        had_edge[node] = true;
-        if kept {
-            kept_degree[node] += 1;
-        }
+    let mut note = |node: usize, edge_index: usize| {
         let score = scores[edge_index];
-        if best_incident[node]
+        if best_scored[node]
             .is_none_or(|current| ops::cmp_score_desc(score, current.0) == Ordering::Less)
         {
-            best_incident[node] = Some((score, edge_index));
+            best_scored[node] = Some((score, edge_index));
         }
     };
 
     for (edge_index, &(u, v)) in edges.iter().enumerate() {
-        note(u, edge_index, mask[edge_index]);
+        note(u, edge_index);
         if v != u {
-            note(v, edge_index, mask[edge_index]);
+            note(v, edge_index);
         }
     }
 
-    for node in 0..n_nodes {
-        if had_edge[node] && kept_degree[node] == 0 {
-            if let Some((_, edge_index)) = best_incident[node] {
-                if !mask[edge_index] {
-                    mask[edge_index] = true;
-                    let (u, v) = edges[edge_index];
-                    kept_degree[u] += 1;
-                    if v != u {
-                        kept_degree[v] += 1;
-                    }
-                }
-            }
-        }
-    }
+    let best_incident: Vec<Option<usize>> = best_scored
+        .into_iter()
+        .map(|entry| entry.map(|(_, idx)| idx))
+        .collect();
+    plekton_kernels::isolates::apply_isolates_guard(n_nodes, edges, &best_incident, mask);
 }
 
 /// [`Guard::Forest`]: restore a maximum-score spanning forest across any

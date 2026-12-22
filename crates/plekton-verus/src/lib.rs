@@ -8,7 +8,11 @@
 
 pub mod budget;
 pub mod canonical;
+pub mod components;
 pub mod csr;
 pub mod graphical;
+pub mod havel_hakimi;
+pub mod isolates;
+pub mod swap;
 pub mod union_find;
 pub mod upper_tri;

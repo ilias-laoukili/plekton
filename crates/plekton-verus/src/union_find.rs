@@ -432,6 +432,7 @@ impl DisjointSet {
             } else {
                 old(self).components_spec()
             }),
+            final(self).components_spec() >= 1,
             forall|i: int| 0 <= i < final(self).len_spec() ==> (
                 if old(self).root_of(i) == old(self).root_of(a as int)
                     || old(self).root_of(i) == old(self).root_of(b as int)
@@ -445,6 +446,14 @@ impl DisjointSet {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
+            proof {
+                self.lemma_root_is_fixed(ra as int);
+                lemma_count_roots_has_root(
+                    self.parent@,
+                    self.parent@.len() as int,
+                    ra as int,
+                );
+            }
             return false;
         }
 

@@ -321,4 +321,22 @@ mod tests {
         assert!((tiny - unit).abs() < 1e-12, "tiny={tiny}, unit={unit}");
         assert!((huge - unit).abs() < 1e-12, "huge={huge}, unit={unit}");
     }
+
+    #[test]
+    fn multif_feature_indexing_and_error_display() {
+        // 4 nodes, feat_dim = 3, edges on non-zero node indices (1, 2) and (2, 3)
+        // so row slicing `u * feat_dim..(u + 1) * feat_dim` is exercised unambiguously.
+        let edges = [(1, 2), (2, 3)];
+        let feats = [
+            100.0, 200.0, 300.0, // node 0 (isolated)
+            1.0, 2.0, 3.0, // node 1
+            4.0, 6.0, 3.0, // node 2: ||x1 - x2||^2 = 9 + 16 + 0 = 25
+            4.0, 5.0, 7.0, // node 3: ||x2 - x3||^2 = 0 + 1 + 16 = 17
+        ];
+        let e = dirichlet_energy(4, &edges, None, &feats, 3, false)
+            .unwrap()
+            .unwrap();
+        assert!((e - 42.0).abs() < 1e-12, "got {e}");
+        assert_ne!(DirichletError::ZeroFeatureDim.to_string(), "");
+    }
 }

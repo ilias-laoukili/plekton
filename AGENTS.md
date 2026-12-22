@@ -16,9 +16,9 @@ Guide for coding agents and contributors working in the `plekton` repository.
 
 ```text
 crates/
-  plekton-kernels   (zero-dep leaf crate — Verus-verified ∀ N discrete kernels: upper_tri, Erdős–Gallai, union-find, CSR, budgets, canonical edges)
+  plekton-kernels   (zero-dep leaf crate — 10 Verus-verified ∀ N discrete kernels: upper_tri, Erdős–Gallai, Havel–Hakimi, swap, union-find, components, isolates, CSR, budgets, canonical edges)
   plekton-verus     (outside workspace members, publish = false — Verus / Z3 formal proofs for plekton-kernels, zero assume/admit)
-  plekton-metrics   (leaf crate — structural metrics & edge similarities over `&[(usize, usize)]`)
+  plekton-metrics   (depends on: plekton-kernels — structural metrics & edge similarities over `&[(usize, usize)]`)
   plekton-fit       (depends on: plekton-kernels, `rand` — DC-SBM & BTER estimation, SLPA overlapping communities)
   plekton-sparsify  (depends on: plekton-kernels, plekton-metrics — weighted approx-ER, spectral sparsification, disparity filter, metric backbone, Guard::Forest)
   plekton-entity    (depends on: plekton-metrics — generic CSV/JSONL → heterogeneous entity graph)

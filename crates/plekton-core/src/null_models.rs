@@ -15,10 +15,7 @@
 //!   `set_stream(r as u64)`) guarantees bit-identical results regardless of
 //!   thread count.
 
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashSet},
-};
+use std::collections::HashSet;
 
 use plekton_metrics::{
     assortativity::degree_assortativity,
@@ -184,35 +181,15 @@ fn validate_simple_undirected(
     Ok(out)
 }
 
-/// Build an exact simple undirected graph realising `degrees` via Havel–Hakimi.
+/// Build an exact simple undirected graph realising `degrees` via the
+/// Verus-verified `O(E log N)` Havel–Hakimi kernel.
 ///
 /// Caller must have already verified `is_graphical(degrees)`.
 fn havel_hakimi(degrees: &[usize]) -> Result<Vec<(usize, usize)>, SynthGraphError> {
-    // Highest residual degree first, lowest id on ties: a heap keeps this in O(E log N).
-    let mut heap: BinaryHeap<(usize, Reverse<usize>)> = degrees
-        .iter()
-        .enumerate()
-        .filter_map(|(node, &d)| (d > 0).then_some((d, Reverse(node))))
-        .collect();
-    let mut edges = Vec::with_capacity(degrees.iter().sum::<usize>() / 2);
-    let mut targets = Vec::new();
-
-    while let Some((deg_u, Reverse(u))) = heap.pop() {
-        if deg_u > heap.len() {
-            return Err(SynthGraphError::InvalidParameter(
-                "degree sequence is not graphical".to_owned(),
-            ));
-        }
-        // Pop every target before pushing any back, so none is picked twice.
-        targets.clear();
-        targets.extend((0..deg_u).filter_map(|_| heap.pop()));
-        for &(d, Reverse(v)) in &targets {
-            edges.push(canon(u, v));
-            if d > 1 {
-                heap.push((d - 1, Reverse(v)));
-            }
-        }
-    }
+    let mut edges =
+        plekton_kernels::havel_hakimi::havel_hakimi_realize(degrees).ok_or_else(|| {
+            SynthGraphError::InvalidParameter("degree sequence is not graphical".to_owned())
+        })?;
     edges.sort_unstable();
     Ok(edges)
 }
@@ -243,22 +220,15 @@ fn maslov_sneppen_mix(
 
         let edge1 = edge_list[idx1];
         let edge2 = edge_list[idx2];
-        let (u1, v1) = edge1;
-        let (u2, v2) = edge2;
 
-        // Randomly pick between the two cross-pairings to preserve detailed balance.
-        let (prop1, prop2) = if rng.gen::<bool>() {
-            ((u1, v2), (u2, v1))
-        } else {
-            ((u1, u2), (v1, v2))
-        };
-
-        if prop1.0 == prop1.1 || prop2.0 == prop2.1 {
+        // Randomly pick between the two cross-pairings to preserve detailed balance
+        // using the Verus-verified degree- and simplicity-preserving swap kernel.
+        let Some((next1, next2)) =
+            plekton_kernels::swap::try_double_edge_swap(edge1, edge2, rng.gen::<bool>())
+        else {
             continue;
-        }
-        let next1 = canon(prop1.0, prop1.1);
-        let next2 = canon(prop2.0, prop2.1);
-        if next1 == next2 || edge_set.contains(&next1) || edge_set.contains(&next2) {
+        };
+        if edge_set.contains(&next1) || edge_set.contains(&next2) {
             continue;
         }
 

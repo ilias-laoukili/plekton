@@ -415,4 +415,44 @@ mod tests {
         assert_eq!(adjusted_homophily(&[], &labels), Ok(None));
         assert_eq!(label_informativeness(&[], &labels), Ok(None));
     }
+
+    #[test]
+    fn node_homophily_asymmetric_edges_bounds_and_three_class_metrics() {
+        // Asymmetric star: hub 0 (label 0) connected to 1 (0), 2 (0), 3 (1).
+        // node 0: 2/3, node 1: 1, node 2: 1, node 3: 0 -> mean = (2/3 + 2) / 4 = 2/3.
+        let edges = [(0, 1), (0, 2), (0, 3), (0, 0), (0, 99), (99, 0)];
+        let labels = [0, 0, 0, 1];
+        let nh = node_homophily(4, &edges, &labels).unwrap();
+        assert!((nh - (2.0 / 3.0)).abs() < 1e-12, "got {nh}");
+
+        // Non-star (path 0-1-2-3 with labels [0, 0, 0, 1]):
+        // node 0: 1/1, node 1: 2/2, node 2: 1/2, node 3: 0/1 -> mean = 2.5 / 4 = 0.625.
+        let path_nh = node_homophily(4, &[(0, 1), (1, 2), (2, 3)], &[0, 0, 0, 1]).unwrap();
+        assert!((path_nh - 0.625).abs() < 1e-12, "got {path_nh}");
+
+        // Guard branches: n_nodes == 0, short labels, self-loops only -> None.
+        assert_eq!(node_homophily(0, &[(0, 1)], &[]), None);
+        assert_eq!(node_homophily(4, &[(0, 1)], &[0, 0]), None);
+        assert_eq!(node_homophily(2, &[(0, 0)], &[0, 1]), None);
+
+        // 3-class graph exercises class_deg.len() > 2 in adjusted_homophily & LI.
+        let three_edges = [(0, 1), (2, 3), (4, 5)];
+        let three_labels = [0, 0, 1, 1, 2, 2];
+        assert!(
+            (adjusted_homophily(&three_edges, &three_labels)
+                .unwrap()
+                .unwrap()
+                - 1.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (label_informativeness(&three_edges, &three_labels)
+                .unwrap()
+                .unwrap()
+                - 1.0)
+                .abs()
+                < 1e-12
+        );
+    }
 }

@@ -15,8 +15,9 @@ readme      = "README.md"
 crate-type = ["rlib"]
 
 [dependencies]
-rayon     = "1"
-serde     = { workspace = true }
+plekton-kernels = { path = "../plekton-kernels", version = "0.2.0" }
+rayon           = "1"
+serde           = { workspace = true }
 
 [lints]
 workspace = true

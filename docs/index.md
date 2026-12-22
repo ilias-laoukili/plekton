@@ -2,7 +2,7 @@
 
 Fast synthetic graph generation and sparsification in Rust, with Python bindings.
 
-*From Greek πλεκτόν ("woven").* SBM, degree-corrected SBM, attributed cSBM, Barabási–Albert, multi-attribute mixing graphs, BTER, hyperbolic S¹/ℍ² and AGM/BIGCLAM generators, plus degree-preserving null models, temporal graph views, blockmodel/BTER fitting, modern GNN metrics, spectral and disparity-filter sparsification, optional discrete diffusion and leakage-free splits. A fixed `seed` reproduces exact graphs and detections, and six core discrete kernels (`plekton-kernels`) are formally verified for all `N` with Verus (Z3).
+*From Greek πλεκτόν ("woven").* SBM, degree-corrected SBM, attributed cSBM, Barabási–Albert, multi-attribute mixing graphs, BTER, hyperbolic S¹/ℍ² and AGM/BIGCLAM generators, plus degree-preserving null models, temporal graph views, blockmodel/BTER fitting, modern GNN metrics, spectral and disparity-filter sparsification, optional discrete diffusion and leakage-free splits. A fixed `seed` reproduces exact graphs and detections, and ten core discrete kernels (`plekton-kernels`) are formally verified for all `N` with Verus (Z3).
 
 ## Install
 

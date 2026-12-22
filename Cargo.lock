@@ -698,6 +698,7 @@ version = "0.2.0"
 name = "plekton-metrics"
 version = "0.2.0"
 dependencies = [
+ "plekton-kernels",
  "rayon",
  "serde",
 ]
