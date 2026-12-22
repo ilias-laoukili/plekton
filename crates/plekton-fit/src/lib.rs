@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Ilias Laoukili
-//! Blockmodel estimation: the inverse of a stochastic-block-model generator.
+//! Blockmodel estimation (inverse of DC-SBM generation), BTER fitting, and
+//! seeded community detection.
 //!
-//! Given an edge list and a partition, this crate measures the three quantities a
+//! Given an edge list and a partition, [`fit`] measures the three quantities a
 //! DC-SBM generator consumes — block sizes, a K×K mixing matrix, and a
 //! per-node degree correction θ — so that a graph can be generated with the
 //! shape of the one that was measured, without the measured graph leaving the
-//! machine it was measured on.
+//! machine it was measured on. [`fit_bter`] extracts the degree distribution
+//! and per-degree mean clustering coefficient ([`BterFit`]) consumed by BTER
+//! generation.
 //!
 //! # What it is not
 //!

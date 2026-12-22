@@ -61,7 +61,7 @@ Implements the exact non-negative Affiliation Graph Model (Yang & Leskovec, 2013
 
 ## 10. Temporal Graph Views (`plekton.temporal`)
 
-Covers three canonical relational views, each with deterministic signed `.npz` persistence, inter-view conversions, and closed-form / MLE `fit_*` → `generate_*_from_fit` bridges (`fit_coupled_signals`, `fit_temporal_events`, `fit_temporal_snapshots`) to synthesise matching temporal graphs from real dynamic inputs:
+Covers three canonical relational views, each with deterministic schema-tagged `.npz` persistence, inter-view conversions, and closed-form / MLE `fit_*` → `generate_*_from_fit` bridges (`fit_coupled_signals`, `fit_temporal_events`, `fit_temporal_snapshots`) to synthesise matching temporal graphs from real dynamic inputs:
 
 1. **`SignalGraph` (`generate_coupled_signals`)**: static `Graph` paired with an `(N, T, n_dims)` autoregressive node signal tensor $X(t+1) = \text{persistence}\cdot X(t) + \text{coupling}\cdot (D^{-1} W) X(t) + \sigma \varepsilon(t)$, plus zero-copy `without_edges()` control view.
 2. **`EventGraph` (`generate_temporal_events`)**: continuous-time timestamped interactions with persistent unique `event_ids`, combining optional power-law node activity heterogeneity (`activity_exponent > 2`, Perra et al., 2012 [14]) with an exact univariate exponential-kernel Hawkes self-exciting process (Hawkes, 1971 [15]) simulated via Ogata's modified thinning (Ogata, 1981 [16]) in $O(1)$ per candidate step (`burstiness` = branching ratio $\eta = \alpha / \beta \in [0, 1)$, `hawkes_decay` = $\beta > 0$). Supports `slice_time`, `to_snapshot_graph`, and `to_static_graph`.

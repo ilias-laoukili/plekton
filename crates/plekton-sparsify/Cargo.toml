@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Principled graph edge-sparsification strategies: approximate effective resistance (Spielman–Srivastava), metric backbone, threshold, degree-aware, and weighted sampling."
+description = "Principled graph edge-sparsification strategies: weighted effective resistance and spectral sparsification (Spielman–Srivastava), disparity filter, metric backbone, Guard::Forest, threshold, degree-aware, and weighted sampling."
 license.workspace = true
 keywords    = ["graph", "sparsification", "effective-resistance", "gnn", "backbone"]
 categories  = ["algorithms", "science"]
@@ -15,7 +15,7 @@ readme      = "README.md"
 crate-type = ["rlib"]
 
 [dependencies]
-plekton-metrics = { path = "../plekton-metrics", version = "0.1.1" }
+plekton-metrics = { path = "../plekton-metrics", version = "0.2.0" }
 rand             = "0.8"
 rand_chacha      = "0.3"
 rand_distr       = "0.4"

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Ilias Laoukili
-"""Temporal relational graph views, generators, inter-view conversions, and signed ``.npz`` I/O.
+"""Temporal graph views, generators, inter-view conversions, and schema-tagged ``.npz`` I/O.
 
 Implements three domain-agnostic temporal graph representations:
 

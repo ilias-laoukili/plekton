@@ -10,7 +10,7 @@
 //!
 //! | Function | Score for edge `(u, v)` |
 //! |---|---|
-//! | [`jaccard_scores`]        | `|N(u) ∩ N(v)| / |N(u) ∪ N(v)|` — neighbourhood overlap |
+//! | [`jaccard_scores`]        | `\|N(u) ∩ N(v)\| / \|N(u) ∪ N(v)\|` — neighbourhood overlap |
 //! | [`adamic_adar_scores`]    | `Σ_{w ∈ N(u) ∩ N(v)} 1 / ln(deg(w) + 1)` — hub-penalised overlap |
 //! | [`degree_product_scores`] | `deg(u) · deg(v)` — degree-preferential score |
 //! | [`feature_cosine_scores`] | `max(cos(f_u, f_v), 0)` — node-feature alignment |

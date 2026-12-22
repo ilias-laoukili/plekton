@@ -4,7 +4,8 @@ Domain-agnostic structural graph-metric primitives operating directly on plain `
 
 ## Modules
 
-- `homophily` — edge homophily (`Option<f64>`: `None` without edges; a single community gives `1.0`)
+- `homophily` — edge, node, and degree-adjusted homophily plus label informativeness (`Result<Option<f64>, MissingLabel>`: `None` when undefined, `Err(MissingLabel)` if an edge endpoint is out of range)
+- `dirichlet` — unnormalized and degree-normalized Dirichlet energy of node features (`Option<f64>`)
 - `mixing` — categorical attribute mixing (`within`, `random`, Newman's `r`)
 - `clustering` — mean local clustering coefficient (`Option<f64>`: `None` above its size threshold or without nodes)
 - `transitivity` — global transitivity `3 * triangles / open_triplets` (`Option<f64>`)

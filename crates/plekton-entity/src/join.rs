@@ -93,7 +93,7 @@ pub struct JoinReport {
     /// what a join keyed on destinations can reach. A caller that sees a large number here is
     /// looking at a host-to-host medium, and half its domain did not participate.
     pub sources_never_observed: usize,
-    /// Up to [`MAX_EXAMPLES`] of them, so the number can be acted on rather than only read.
+    /// Up to `MAX_EXAMPLES` of them, so the number can be acted on rather than only read.
     pub source_examples: Vec<String>,
 }
 

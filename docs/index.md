@@ -2,7 +2,7 @@
 
 Fast synthetic graph generation and sparsification in Rust, with Python bindings.
 
-*From Greek πλεκτόν ("woven").* SBM, degree-corrected SBM, attributed cSBM, Barabási–Albert and multi-attribute mixing graphs, plus blockmodel fitting, structural metrics, effective-resistance sparsification and leakage-free splits. A fixed `seed` reproduces exact graphs and detections.
+*From Greek πλεκτόν ("woven").* SBM, degree-corrected SBM, attributed cSBM, Barabási–Albert, multi-attribute mixing graphs, BTER, hyperbolic S¹/ℍ² and AGM/BIGCLAM generators, plus degree-preserving null models, temporal graph views, blockmodel/BTER fitting, modern GNN metrics, spectral and disparity-filter sparsification, optional discrete diffusion and leakage-free splits. A fixed `seed` reproduces exact graphs and detections.
 
 ## Install
 
@@ -10,7 +10,7 @@ Fast synthetic graph generation and sparsification in Rust, with Python bindings
 pip install plekton
 ```
 
-Prebuilt wheels cover Linux, macOS and Windows on Python ≥ 3.11, with NumPy as the only base dependency. Optional extras add converters: `pip install "plekton[scipy]"`, `"plekton[networkx]"`, `"plekton[pyg]"`, or `"plekton[all]"`.
+Prebuilt wheels cover Linux, macOS and Windows on Python ≥ 3.11, with NumPy as the only base dependency. Optional extras add converters or small-graph diffusion: `pip install "plekton[scipy]"`, `"plekton[networkx]"`, `"plekton[pyg]"`, `"plekton[diffusion]"`, or `"plekton[all]"`.
 
 ## Quick start
 
@@ -25,7 +25,7 @@ sparse = graph.edge_subgraph(keep)
 print(f"{graph.n_edges} edges, homophily {graph.metadata['homophily']:.2f}, {sparse.n_edges} kept")
 ```
 
-Every generator returns a `plekton.Graph`: `n_nodes` nodes and a read-only `(E, 2)` int64 `edges` array, plus optional `labels`, `x` and `edge_attrs`.
+Every generator returns a `plekton.Graph`: `n_nodes` nodes and a read-only `(E, 2)` int64 `edges` array, plus optional `labels`, `x`, positive `weights` and `edge_attrs`.
 
 ## Benchmarks
 

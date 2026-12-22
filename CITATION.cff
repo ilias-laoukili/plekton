@@ -2,16 +2,21 @@ cff-version: 1.2.0
 title: plekton
 message: "If you use plekton in your work, please cite it using this metadata."
 type: software
-version: 0.1.1
+version: 0.2.0
 license: Apache-2.0
 repository-code: "https://github.com/ilias-laoukili/plekton"
-url: "https://github.com/ilias-laoukili/plekton"
+url: "https://plekton.anamorphlab.com/"
 abstract: >-
   Deterministic synthetic graph generation (SBM, DC-SBM, cSBM,
-  Barabasi-Albert, multi-attribute IPF mixing graphs), blockmodel estimation,
-  structural metrics, and edge sparsification (approximate effective
-  resistance, metric backbone, score-based selection) in Rust with zero-copy
-  NumPy Python bindings.
+  Barabasi-Albert, multi-attribute IPF mixing graphs, BTER, hyperbolic S1/H2,
+  AGM/BIGCLAM overlapping communities), degree-preserving null models with
+  Rayon Monte Carlo testing, temporal graph views and generators, blockmodel
+  and BTER estimation, GNN structural metrics (adjusted homophily, label
+  informativeness, Dirichlet energy, total effective resistance), edge
+  sparsification (weighted approximate effective resistance, spectral
+  sparsification, disparity filter, metric backbone, Guard::Forest), and
+  optional discrete graph diffusion in Rust with zero-copy NumPy Python
+  bindings.
 authors:
   - family-names: Laoukili
     given-names: Ilias

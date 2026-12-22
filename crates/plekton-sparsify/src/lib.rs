@@ -18,15 +18,27 @@
 //! | [`Strategy::DegreeAware`] | top-k with a per-node minimum-degree guarantee |
 //! | [`Strategy::Sampled`]     | weighted sampling without replacement (`ChaCha8Rng`) |
 //!
-//! Two further methods have their own modules because they compute their own
-//! edge scores rather than taking a [`Strategy`] over supplied scores:
+//! Four further modules compute their own structural or statistical criteria
+//! rather than taking a [`Strategy`] over supplied similarity scores:
 //!
-//! - [`approx_er`] — approximate effective resistance (the Johnson–Lindenstrauss
-//!   estimate of Spielman and Srivastava), combined with weighted sampling via
-//!   [`sparsify_resistance_sampled`]. The sampled edges are not reweighted, so
-//!   the result carries no spectral guarantee.
+//! - [`approx_er`] — unweighted and weighted approximate effective resistance
+//!   (Spielman–Srivastava Johnson–Lindenstrauss projection + nullspace-projected
+//!   Jacobi-PCG solver, also returning `total_effective_resistance`), combined
+//!   with unweighted sampling without replacement via
+//!   [`sparsify_resistance_sampled`] (kept edges are not reweighted, so that
+//!   helper carries no spectral guarantee).
+//! - [`spectral`] — true unbiased reweighted Spielman–Srivastava spectral
+//!   sparsification via [`sparsify_spectral`] (`SpectralMode::Independent` and
+//!   `SpectralMode::WithReplacement`).
+//! - [`disparity`] — the Serrano–Boguñá–Vespignani disparity filter via
+//!   [`disparity_filter`], with optional Bonferroni or Benjamini–Hochberg
+//!   corrections ([`MultipleTestingCorrection`]).
 //! - [`backbone`] — the shortest-path-preserving metric backbone, via
 //!   [`sparsify_metric_backbone`].
+//!
+//! Score-based selection accepts a [`Guard`]: [`Guard::Off`], [`Guard::Isolates`]
+//! (ensures no previously connected node becomes isolated), or [`Guard::Forest`]
+//! (preserves component connectivity via a maximum-weight spanning forest).
 //!
 //! ## Quick start
 //!
@@ -164,7 +176,7 @@ pub enum SparsifyError {
     #[error("n_samples must be >= 1, got {0}")]
     InvalidSampleCount(usize),
     /// Spectral with-replacement sample count exceeded
-    /// [`MAX_SPECTRAL_SAMPLES`](crate::spectral::MAX_SPECTRAL_SAMPLES) and the edge count.
+    /// [`MAX_SPECTRAL_SAMPLES`] and the edge count.
     #[error("n_samples must be <= {max} (the larger of 10^8 and the edge count), got {n_samples}")]
     TooManySamples {
         /// Requested number of draws.

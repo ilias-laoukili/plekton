@@ -934,7 +934,7 @@ fn validate_snapshot_request(
 /// At `t = 0`, samples an SBM with `(p_in, p_out)`. At each step `t = 1..n_steps`:
 /// 1. Optionally switches each node's community with probability `label_switch_prob`;
 ///    pairs whose block type (intra/inter) changed are re-coupled to their new
-///    density so `(p_in, p_out)` stay stationary (see [`retype_changed_pairs`]).
+///    density so `(p_in, p_out)` stay stationary.
 /// 2. Retains each existing edge independently with probability `p_stay`.
 /// 3. Samples newly formed edges via geometric skipping at exact stationary
 ///    birth probability `p_birth = p * (1 - p_stay) / (1 - p * p_stay)`.

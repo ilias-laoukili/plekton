@@ -2,9 +2,12 @@
 // Copyright 2026 Ilias Laoukili
 //! High-performance synthetic graph generation in pure Rust.
 //!
-//! Implements SBM, $O(N + E)$ exact DC-SBM, cSBM, Barabási–Albert, and
-//! multi-attribute mixing graphs with controllable homophily, degree
-//! distributions, node features, and community structure.
+//! Implements SBM, `O(N + E log N + K² log² N)` exact DC-SBM, cSBM,
+//! Barabási–Albert, multi-attribute mixing graphs, BTER, hyperbolic S¹/ℍ²,
+//! AGM / overlapping SBM, degree-preserving null models (configuration model,
+//! Maslov–Sneppen rewiring, Rayon Monte Carlo), and temporal graph cores
+//! (coupled signals, Perra ADN + Ogata Hawkes event streams, Markovian dynamic
+//! SBM snapshots).
 //!
 //! Pure-Rust library — no Python or `NumPy` in the dependency tree.
 //! Python bindings live in the sibling crate `plekton-python` (built by maturin).
@@ -15,10 +18,11 @@
 //! `seed_from_u64(seed)` (OS entropy when the seed is `None`), and consumes it in
 //! a fixed order — block-pair sampling is intentionally sequential. The same seed
 //! therefore yields the same graph. `tests/determinism_golden.rs` pins the exact
-//! output of SBM, DC-SBM, BA and cSBM, and CI runs it on Linux, macOS and Windows.
-//! `docs/models.md` ("Determinism") lists what it does not cover: 32-bit targets,
-//! floating-point functions on untested platforms, and other minor versions of
-//! `rand` / `rand_distr`.
+//! output of SBM, DC-SBM, BA, cSBM, `mixing_graph`, BTER, hyperbolic, AGM,
+//! configuration-model/rewiring, and temporal generators, and CI runs it on
+//! Linux, macOS and Windows. `docs/models.md` ("Determinism") lists what it does
+//! not cover: 32-bit targets, floating-point functions on untested platforms, and
+//! other minor versions of `rand` / `rand_distr`.
 
 // Every public item in this crate forms part of the generation API consumed by
 // `plekton-python` and downstream Rust users, so all of it must be documented.

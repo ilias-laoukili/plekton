@@ -115,13 +115,13 @@ pub enum BlockConnection<'matrix> {
         /// Probability of an edge between two nodes of different blocks.
         p_out: f64,
     },
-    /// A full K×K mixing matrix in row-major order, symmetric to
-    /// [`B_SYMMETRY_TOLERANCE`], every entry in `[0, 1]`.
+    /// A full K×K mixing matrix in row-major order, symmetric within
+    /// `1e-9` (`B_SYMMETRY_TOLERANCE`), every entry in `[0, 1]`.
     Matrix(&'matrix [f64]),
 }
 
 /// Validates a row-major `K×K` mixing matrix: exact length, finite entries in
-/// `[0, 1]`, and symmetry within [`B_SYMMETRY_TOLERANCE`].
+/// `[0, 1]`, and symmetry within `B_SYMMETRY_TOLERANCE`.
 pub fn validate_b_matrix(matrix: &[f64], n_communities: usize) -> Result<(), SynthGraphError> {
     let expected = n_communities.checked_mul(n_communities).ok_or_else(|| {
         SynthGraphError::InvalidParameter(format!(
