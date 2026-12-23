@@ -337,6 +337,11 @@ pub fn rewire_degree_preserving_batch_with_offset(
             "n_samples must be >= 1, got 0".to_owned(),
         ));
     }
+    if n_samples > MAX_NULL_BATCH_EDGES {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "n_samples ({n_samples}) exceeds MAX_NULL_BATCH_EDGES ({MAX_NULL_BATCH_EDGES})"
+        )));
+    }
     if plekton_kernels::budget::check_product_budget(n_samples, edges.len(), MAX_NULL_BATCH_EDGES)
         .is_none()
     {
@@ -400,7 +405,7 @@ pub fn summarise_null_samples(
     };
     let obs_finite = observed.filter(|x| x.is_finite());
     let z_score = match (obs_finite, mean, std) {
-        (Some(obs), Some(m), Some(s)) if s > 0.0 => Some((obs - m) / s),
+        (Some(obs), Some(m), Some(s)) if s > 0.0 => Some((obs - m) / s).filter(|z| z.is_finite()),
         _ => None,
     };
 
@@ -469,6 +474,11 @@ pub fn null_distribution(
         return Err(SynthGraphError::InvalidParameter(
             "n_samples must be >= 1, got 0".to_owned(),
         ));
+    }
+    if n_samples > MAX_NULL_BATCH_EDGES {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "n_samples ({n_samples}) exceeds MAX_NULL_BATCH_EDGES ({MAX_NULL_BATCH_EDGES})"
+        )));
     }
     if metric.requires_labels() {
         match labels {
@@ -612,5 +622,19 @@ mod tests {
         assert_eq!(rigid.observed, Some(1.0));
         assert_eq!(rigid.std, Some(0.0));
         assert_eq!(rigid.z_score, None);
+    }
+
+    #[test]
+    fn null_models_reject_huge_n_samples_and_filter_non_finite_z_score() {
+        let huge = MAX_NULL_BATCH_EDGES + 1;
+        assert!(rewire_degree_preserving_batch_with_offset(3, &[], huge, None, 1, 0).is_err());
+        assert!(null_distribution(3, &[], None, NullMetric::Clustering, huge, None, 1).is_err());
+
+        // Extreme std near f64::MIN_POSITIVE where (obs - mean) / std overflows to infinity.
+        let summary = summarise_null_samples(
+            Some(1e308),
+            vec![Some(0.0), Some(1e-308), Some(0.0), Some(1e-308)],
+        );
+        assert_eq!(summary.z_score, None);
     }
 }

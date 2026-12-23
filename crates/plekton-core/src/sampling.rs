@@ -211,6 +211,14 @@ fn sample_inter_block(
 /// instead of returning an error.
 pub const MAX_NODES: usize = 100_000_000;
 
+/// Largest projected edge count accepted by dense/unbounded generators (BA, cSBM,
+/// SBM, `mixing_graph`), matching the 50M ceiling of BTER, Hyperbolic, and AGM.
+pub const MAX_GENERATED_EDGES: usize = 50_000_000;
+
+/// Largest node-feature buffer (`n_nodes * feat_dim` `f32` values, ~1 GB) accepted
+/// before allocation in cSBM.
+pub const MAX_FEATURE_FLOATS: usize = 250_000_000;
+
 /// Refuse `size`, a node count or a temporal node × step size, above [`MAX_NODES`].
 pub fn check_size(what: &str, size: usize) -> Result<(), SynthGraphError> {
     if size > MAX_NODES {
@@ -219,6 +227,50 @@ pub fn check_size(what: &str, size: usize) -> Result<(), SynthGraphError> {
         )));
     }
     Ok(())
+}
+
+/// Draw `n_nodes` `Pareto(1, gamma - 1)` samples and rescale them to mean `target_mean`
+/// using `max_raw` normalisation so heavy tails never overflow intermediate sums.
+pub fn draw_pareto_scaled(
+    n_nodes: usize,
+    target_mean: f64,
+    gamma: f64,
+    param_name: &str,
+    rng: &mut impl rand::Rng,
+) -> Result<Vec<f64>, SynthGraphError> {
+    let pareto = Pareto::new(1.0, gamma - 1.0).map_err(|e| {
+        SynthGraphError::InvalidParameter(format!("invalid {param_name} ({gamma}): {e}"))
+    })?;
+    let mut raw = Vec::with_capacity(n_nodes);
+    let mut max_raw = 0.0_f64;
+    for _ in 0..n_nodes {
+        let x = pareto.sample(rng);
+        if !x.is_finite() || x <= 0.0 {
+            return Err(SynthGraphError::GenerationFailed(format!(
+                "non-finite Pareto {param_name} draw"
+            )));
+        }
+        if x > max_raw {
+            max_raw = x;
+        }
+        raw.push(x);
+    }
+    let scaled_sum: f64 = raw.iter().map(|&x| x / max_raw).sum();
+    if !scaled_sum.is_finite() || scaled_sum <= 0.0 {
+        return Err(SynthGraphError::GenerationFailed(format!(
+            "{param_name} normalization failed"
+        )));
+    }
+    let scale = target_mean * plekton_metrics::count_to_f64(n_nodes) / scaled_sum;
+    if !scale.is_finite() {
+        return Err(SynthGraphError::GenerationFailed(format!(
+            "{param_name} normalization overflow"
+        )));
+    }
+    for x in &mut raw {
+        *x = (*x / max_raw) * scale;
+    }
+    Ok(raw)
 }
 
 /// Builds the generator PRNG: a `ChaCha8Rng` from a fixed `seed`
@@ -287,6 +339,37 @@ impl DegreeCorrection<'_> {
     }
 }
 
+fn normalise_block_by_max(
+    community_idx: usize,
+    community_nodes: &[usize],
+    raw: &[f64],
+    theta: &mut [f64],
+) -> Result<(), SynthGraphError> {
+    let max_w = community_nodes
+        .iter()
+        .map(|&node_idx| raw[node_idx])
+        .fold(0.0f64, f64::max);
+    if !max_w.is_finite() || max_w <= 0.0 {
+        return Err(SynthGraphError::GenerationFailed(format!(
+            "theta normalisation failed on block {community_idx}: non-finite max weight"
+        )));
+    }
+    let scaled_sum: f64 = community_nodes
+        .iter()
+        .map(|&node_idx| raw[node_idx] / max_w)
+        .sum();
+    let scaled_mean = scaled_sum / plekton_metrics::count_to_f64(community_nodes.len());
+    if !scaled_mean.is_finite() || scaled_mean <= 0.0 {
+        return Err(SynthGraphError::GenerationFailed(format!(
+            "theta normalisation failed on block {community_idx}"
+        )));
+    }
+    for &node_idx in community_nodes {
+        theta[node_idx] = (raw[node_idx] / max_w) / scaled_mean;
+    }
+    Ok(())
+}
+
 /// Computes the DC-SBM degree-correction weights θ and the per-block maximum θ
 /// used as the rejection-sampling ceiling, shared by SBM and cSBM.
 ///
@@ -326,7 +409,17 @@ pub fn compute_dc_theta(
             let pareto = Pareto::new(1.0, exponent - 1.0).map_err(|pareto_err| {
                 SynthGraphError::GenerationFailed(format!("Pareto dist error: {pareto_err}"))
             })?;
-            (0..n_nodes).map(|_| pareto.sample(rng)).collect()
+            let mut draws = Vec::with_capacity(n_nodes);
+            for _ in 0..n_nodes {
+                let val = pareto.sample(rng);
+                if !val.is_finite() || val <= 0.0 {
+                    return Err(SynthGraphError::GenerationFailed(
+                        "non-finite Pareto degree-correction draw".into(),
+                    ));
+                }
+                draws.push(val);
+            }
+            draws
         }
         DegreeCorrection::Supplied(supplied) => {
             if supplied.len() != n_nodes {
@@ -383,18 +476,7 @@ pub fn compute_dc_theta(
                 theta[node_idx] = raw[node_idx] / mean;
             }
         } else {
-            let max_w = community_nodes
-                .iter()
-                .map(|&node_idx| raw[node_idx])
-                .fold(0.0f64, f64::max);
-            let scaled_sum: f64 = community_nodes
-                .iter()
-                .map(|&node_idx| raw[node_idx] / max_w)
-                .sum();
-            let scaled_mean = scaled_sum / plekton_metrics::count_to_f64(community_nodes.len());
-            for &node_idx in community_nodes {
-                theta[node_idx] = (raw[node_idx] / max_w) / scaled_mean;
-            }
+            normalise_block_by_max(community_idx, community_nodes, &raw, &mut theta)?;
         }
     }
     let block_max_theta: Vec<f64> = (0..n_communities)
@@ -503,12 +585,18 @@ fn partition_dyadic_buckets(nodes: &[usize], theta: &[f64]) -> Vec<(Vec<usize>, 
 /// under heavy tails).
 ///
 /// Iterates in a fixed deterministic order so RNG consumption — and the emitted
-/// edge order — is reproducible across platforms.
-pub fn sample_all_blocks(
+/// edge order — is reproducible across platforms. Skips the `O(K²)` inter-block
+/// scan when `intra_only` is `true` (e.g. uniform `p_out == 0.0`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal block-loop helper sharing exact sampler state"
+)]
+pub fn sample_all_blocks_inner(
     block_nodes: &[Vec<usize>],
     theta: &[f64],
     block_max_theta: &[f64],
     use_dc: bool,
+    intra_only: bool,
     p_base_for: impl Fn(usize, usize) -> f64,
     rng: &mut ChaCha8Rng,
     edges: &mut Vec<(i64, i64)>,
@@ -516,7 +604,12 @@ pub fn sample_all_blocks(
     let n_communities = block_nodes.len();
     if !use_dc {
         for block_a in 0..n_communities {
-            for block_b in block_a..n_communities {
+            let b_end = if intra_only {
+                block_a + 1
+            } else {
+                n_communities
+            };
+            for block_b in block_a..b_end {
                 let p_base = p_base_for(block_a, block_b);
                 if !(p_base > 0.0 && p_base.is_finite()) {
                     continue;
@@ -549,7 +642,12 @@ pub fn sample_all_blocks(
         .collect();
 
     for block_a in 0..n_communities {
-        for block_b in block_a..n_communities {
+        let b_end = if intra_only {
+            block_a + 1
+        } else {
+            n_communities
+        };
+        for block_b in block_a..b_end {
             let p_base = p_base_for(block_a, block_b);
             if p_base <= 0.0 {
                 continue;
@@ -643,5 +741,27 @@ mod tests {
         sample_intra_block(&[0, 1, 2, 3], &sampling, &mut rng, &mut edges);
         sample_inter_block(&[0, 1], &[2, 3], &sampling, &mut rng, &mut edges);
         assert_eq!(edges, [] as [(i64, i64); 0]);
+    }
+
+    #[test]
+    fn compute_dc_theta_handles_extreme_supplied_scales_without_nan() -> Result<(), SynthGraphError>
+    {
+        let mut rng = seeded_rng(Some(7));
+        let labels = [0, 0, 1, 1];
+        let blocks = vec![vec![0, 1], vec![2, 3]];
+        let supplied = [1e308, 1e308, 1e-308, 3e-308];
+        let (theta, max_theta) = compute_dc_theta(
+            DegreeCorrection::Supplied(&supplied),
+            4,
+            &labels,
+            &blocks,
+            &mut rng,
+        )?;
+        assert!(theta.iter().all(|t| t.is_finite() && *t > 0.0));
+        assert!(max_theta.iter().all(|m| m.is_finite() && *m >= 1.0));
+        assert!((theta[0] - 1.0).abs() < 1e-12);
+        assert!((theta[2] - 0.5).abs() < 1e-12);
+        assert!((theta[3] - 1.5).abs() < 1e-12);
+        Ok(())
     }
 }

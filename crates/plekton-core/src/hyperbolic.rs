@@ -25,10 +25,10 @@ use std::{
 
 use plekton_metrics::count_to_f64;
 use rand::Rng;
-use rand_distr::{Distribution, Geometric, Pareto};
+use rand_distr::{Distribution, Geometric};
 
 use crate::{
-    sampling::{check_size, seeded_rng},
+    sampling::{check_size, draw_pareto_scaled, seeded_rng},
     SynthGraphError,
 };
 
@@ -119,7 +119,11 @@ pub fn generate_hyperbolic_core(
     .max(0.0);
     let radii: Vec<f64> = kappas
         .iter()
-        .map(|&k| 2.0_f64.mul_add(-(k / kappa_min).ln(), r_h2).max(0.0))
+        .map(|&k| {
+            2.0_f64
+                .mul_add(-(k.max(kappa_min) / kappa_min).ln(), r_h2)
+                .max(0.0)
+        })
         .collect();
 
     Ok(HyperbolicResult {
@@ -167,31 +171,11 @@ fn draw_hidden_degrees(
     gamma: f64,
     rng: &mut impl Rng,
 ) -> Result<Vec<f64>, SynthGraphError> {
-    let pareto = Pareto::new(1.0, gamma - 1.0)
-        .map_err(|e| SynthGraphError::InvalidParameter(format!("invalid gamma ({gamma}): {e}")))?;
-    let mut raw = Vec::with_capacity(n_nodes);
-    let mut max_raw = 0.0_f64;
-    for _ in 0..n_nodes {
-        let x = pareto.sample(rng);
-        if !x.is_finite() || x <= 0.0 {
-            return Err(SynthGraphError::GenerationFailed(
-                "non-finite Pareto hidden degree draw".to_owned(),
-            ));
-        }
-        if x > max_raw {
-            max_raw = x;
-        }
-        raw.push(x);
-    }
-    let scaled_sum: f64 = raw.iter().map(|&x| x / max_raw).sum();
-    if !scaled_sum.is_finite() || scaled_sum <= 0.0 {
-        return Err(SynthGraphError::GenerationFailed(
-            "hidden degree normalization failed".to_owned(),
-        ));
-    }
-    let scale = avg_degree * count_to_f64(n_nodes) / scaled_sum;
-    for x in &mut raw {
-        *x = (*x / max_raw) * scale;
+    let raw = draw_pareto_scaled(n_nodes, avg_degree, gamma, "gamma", rng)?;
+    if raw.iter().any(|&k| !k.is_finite() || k <= 0.0) {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "avg_degree ({avg_degree:e}) underflowed hidden degrees to zero"
+        )));
     }
     Ok(raw)
 }
@@ -253,17 +237,124 @@ fn calibration_pivots(kappas: &[f64]) -> Vec<(usize, f64)> {
     hubs.sort_unstable();
     let rest = n - n_hubs;
     let stride = rest.div_ceil(CALIBRATION_PIVOTS - n_hubs);
-    let rest_kappa = kappas.iter().sum::<f64>() - hubs.iter().map(|&u| kappas[u]).sum::<f64>();
+    // Direct non-hub sum avoids catastrophic cancellation when one hub dominates `sum(kappas)`.
     let mut next_hub = hubs.iter().copied().peekable();
-    let sampled: Vec<usize> = (0..n)
-        .filter(|&u| next_hub.next_if_eq(&u).is_none())
-        .step_by(stride)
-        .collect();
-    let weight = rest_kappa / sampled.iter().map(|&u| kappas[u]).sum::<f64>();
+    let mut rest_kappa = 0.0_f64;
+    let mut sampled: Vec<usize> = Vec::with_capacity(CALIBRATION_PIVOTS - n_hubs);
+    let mut non_hub_idx = 0usize;
+    for (u, &k) in kappas.iter().enumerate() {
+        if next_hub.next_if_eq(&u).is_some() {
+            continue;
+        }
+        rest_kappa += k;
+        if non_hub_idx.is_multiple_of(stride) {
+            sampled.push(u);
+        }
+        non_hub_idx += 1;
+    }
+    let sampled_kappa: f64 = sampled.iter().map(|&u| kappas[u]).sum();
+    let weight = if sampled_kappa > 0.0 {
+        rest_kappa / sampled_kappa
+    } else {
+        count_to_f64(rest) / count_to_f64(sampled.len().max(1))
+    };
     hubs.into_iter()
         .map(|u| (u, 1.0))
         .chain(sampled.into_iter().map(|u| (u, weight)))
         .collect()
+}
+
+/// Build an unbiased target sample for `n > 4096` so `calibrate_log_mu` stays
+/// `O(1024 * 2048)` at `N = 1M` instead of `O(1024 * N)` while keeping `n <= 4096` exact.
+fn calibration_targets(n: usize, hubs_and_pivots: &[(usize, f64)]) -> Option<Vec<(usize, f64)>> {
+    const TARGET_BUDGET: usize = 2048;
+    if n <= 4096 {
+        return None;
+    }
+    let n_hubs = CALIBRATION_PIVOTS / 8;
+    let mut hubs: Vec<usize> = hubs_and_pivots
+        .iter()
+        .take(n_hubs)
+        .map(|&(u, _)| u)
+        .collect();
+    hubs.sort_unstable();
+    let rest = n - n_hubs;
+    let stride = rest.div_ceil(TARGET_BUDGET - n_hubs);
+    let mut next_hub = hubs.iter().copied().peekable();
+    let mut sampled: Vec<usize> = Vec::with_capacity(TARGET_BUDGET - n_hubs);
+    let mut non_hub_idx = 0usize;
+    for u in 0..n {
+        if next_hub.next_if_eq(&u).is_some() {
+            continue;
+        }
+        if non_hub_idx.is_multiple_of(stride) {
+            sampled.push(u);
+        }
+        non_hub_idx += 1;
+    }
+    let w_rest = count_to_f64(rest) / count_to_f64(sampled.len().max(1));
+    Some(
+        hubs.into_iter()
+            .map(|u| (u, 1.0))
+            .chain(sampled.into_iter().map(|u| (u, w_rest)))
+            .collect(),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal hyperbolic expected-degree and slope evaluator"
+)]
+fn eval_degree_and_slope(
+    angles: &[f64],
+    kappas: &[f64],
+    pivots: &[(usize, f64)],
+    targets: Option<&[(usize, f64)]>,
+    radius_s1: f64,
+    beta: f64,
+    log_mu: f64,
+) -> (f64, f64) {
+    let n = angles.len();
+    let n_f = count_to_f64(n);
+    let mu = log_mu.exp();
+    let (mut total, mut slope) = (0.0_f64, 0.0_f64);
+    for &(u, weight) in pivots {
+        let (tu, ku) = (angles[u], kappas[u]);
+        let (mut deg, mut d_deg) = (0.0_f64, 0.0_f64);
+        if let Some(t_list) = targets {
+            for &(v, vw) in t_list {
+                if v == u {
+                    continue;
+                }
+                let p = connection_prob(
+                    angular_dist(tu, angles[v]),
+                    ku,
+                    kappas[v],
+                    radius_s1,
+                    mu,
+                    beta,
+                );
+                deg = vw.mul_add(p, deg);
+                d_deg = (vw * p).mul_add(1.0 - p, d_deg);
+            }
+        } else {
+            for v in (0..n).filter(|&v| v != u) {
+                let p = connection_prob(
+                    angular_dist(tu, angles[v]),
+                    ku,
+                    kappas[v],
+                    radius_s1,
+                    mu,
+                    beta,
+                );
+                deg += p;
+                d_deg = p.mul_add(1.0 - p, d_deg);
+            }
+        }
+        total = weight.mul_add(deg, total);
+        slope = weight.mul_add(d_deg, slope);
+    }
+    (total / n_f, beta * slope / n_f)
 }
 
 /// Calibrate `ln(mu)` so the finite-`N` expected mean degree is `avg_degree`.
@@ -283,32 +374,19 @@ fn calibrate_log_mu(
     temperature: f64,
 ) -> Result<f64, SynthGraphError> {
     let n = angles.len();
-    let n_f = count_to_f64(n);
     let beta = 1.0 / temperature;
     let pivots = calibration_pivots(kappas);
-    // Expected mean degree S and its slope dS / d(ln mu) = beta * sum p (1 - p) / N.
+    let targets = calibration_targets(n, &pivots);
     let degree_and_slope = |log_mu: f64| -> (f64, f64) {
-        let mu = log_mu.exp();
-        let (mut total, mut slope) = (0.0_f64, 0.0_f64);
-        for &(u, weight) in &pivots {
-            let (tu, ku) = (angles[u], kappas[u]);
-            let (mut deg, mut d_deg) = (0.0_f64, 0.0_f64);
-            for v in (0..n).filter(|&v| v != u) {
-                let p = connection_prob(
-                    angular_dist(tu, angles[v]),
-                    ku,
-                    kappas[v],
-                    radius_s1,
-                    mu,
-                    beta,
-                );
-                deg += p;
-                d_deg = p.mul_add(1.0 - p, d_deg);
-            }
-            total = weight.mul_add(deg, total);
-            slope = weight.mul_add(d_deg, slope);
-        }
-        (total / n_f, beta * slope / n_f)
+        eval_degree_and_slope(
+            angles,
+            kappas,
+            &pivots,
+            targets.as_deref(),
+            radius_s1,
+            beta,
+            log_mu,
+        )
     };
 
     // Largest ln(mu) keeping mu * kappa_u * kappa_v finite for every pair.
@@ -398,6 +476,40 @@ struct Cell {
 }
 
 /// Exact geometric skip rejection sampling over an `(angular sector × log2-kappa)` grid.
+fn assign_kappa_layers(kappas: &[f64]) -> (Vec<usize>, usize) {
+    let kappa_min = kappas
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min)
+        .max(1e-300);
+    let mut layer_of = vec![0usize; kappas.len()];
+    let mut max_layer = 0usize;
+    for (u, &k) in kappas.iter().enumerate() {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "log2(k / kappa_min) is non-negative and clamped to 0..=15"
+        )]
+        let layer = (k / kappa_min).max(1.0).log2().floor().clamp(0.0, 15.0) as usize;
+        layer_of[u] = layer;
+        if layer > max_layer {
+            max_layer = layer;
+        }
+    }
+    (layer_of, max_layer + 1)
+}
+
+#[inline]
+fn sector_of_angle(angle: f64, sector_width: f64, n_sectors: usize) -> usize {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "angle / sector_width is in [0, n_sectors)"
+    )]
+    let sec = (angle / sector_width).floor() as usize;
+    sec.min(n_sectors - 1)
+}
+
 fn sample_hyperbolic_edges(
     angles: &[f64],
     kappas: &[f64],
@@ -412,36 +524,11 @@ fn sample_hyperbolic_edges(
     }
     let n_sectors = (n / 16).clamp(1, 256);
     let sector_width = TAU / count_to_f64(n_sectors);
-
-    let kappa_min = kappas
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min)
-        .max(1e-300);
-    let mut layer_of = vec![0usize; n];
-    let mut max_layer = 0usize;
-    for (u, &k) in kappas.iter().enumerate() {
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "log2(k / kappa_min) is non-negative and clamped to 0..=15"
-        )]
-        let layer = (k / kappa_min).max(1.0).log2().floor().clamp(0.0, 15.0) as usize;
-        layer_of[u] = layer;
-        if layer > max_layer {
-            max_layer = layer;
-        }
-    }
-    let n_layers = max_layer + 1;
+    let (layer_of, n_layers) = assign_kappa_layers(kappas);
 
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n_sectors * n_layers];
     for u in 0..n {
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "angles[u] / sector_width is in [0, n_sectors)"
-        )]
-        let sec = ((angles[u] / sector_width).floor() as usize).min(n_sectors - 1);
+        let sec = sector_of_angle(angles[u], sector_width, n_sectors);
         buckets[sec * n_layers + layer_of[u]].push(u);
     }
 
@@ -463,7 +550,14 @@ fn sample_hyperbolic_edges(
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for i in 0..cells.len() {
         sample_intra_cell(
-            &cells[i], angles, kappas, radius_s1, mu, beta, rng, &mut edges,
+            &cells[i].nodes,
+            angles,
+            kappas,
+            radius_s1,
+            mu,
+            beta,
+            rng,
+            &mut edges,
         )?;
         for j in (i + 1)..cells.len() {
             let dsec_raw = cells[i].sector.abs_diff(cells[j].sector);
@@ -512,39 +606,14 @@ fn build_dyadic_layer_grid(angles: &[f64], kappas: &[f64]) -> DyadicLayerGrid {
     let n = angles.len();
     let n_sectors = (n / 16).max(256);
     let sector_width = TAU / count_to_f64(n_sectors);
-
-    let kappa_min = kappas
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min)
-        .max(1e-300);
-    let mut max_layer = 0usize;
-    let mut layer_of = vec![0usize; n];
-    for (u, &k) in kappas.iter().enumerate() {
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "log2(k / kappa_min) is non-negative and clamped to 0..=15"
-        )]
-        let layer = (k / kappa_min).max(1.0).log2().floor().clamp(0.0, 15.0) as usize;
-        layer_of[u] = layer;
-        if layer > max_layer {
-            max_layer = layer;
-        }
-    }
-    let n_layers = max_layer + 1;
+    let (layer_of, n_layers) = assign_kappa_layers(kappas);
 
     let mut layer_nodes: Vec<Vec<usize>> = vec![Vec::new(); n_layers];
     let mut layer_sec_off: Vec<Vec<usize>> = vec![vec![0usize; n_sectors + 1]; n_layers];
     let mut layer_max_k = vec![0.0_f64; n_layers];
     let mut sec_of = vec![0usize; n];
     for u in 0..n {
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "angles[u] / sector_width is in [0, n_sectors)"
-        )]
-        let sec = ((angles[u] / sector_width).floor() as usize).min(n_sectors - 1);
+        let sec = sector_of_angle(angles[u], sector_width, n_sectors);
         sec_of[u] = sec;
         let l = layer_of[u];
         layer_sec_off[l][sec + 1] += 1;
@@ -621,12 +690,7 @@ fn sample_hyperbolic_edges_dyadic(
                 }
                 // dsec == 0: same sector.
                 if same_layer {
-                    let cell = Cell {
-                        sector: s1,
-                        nodes: a.to_vec(),
-                        max_kappa: k1,
-                    };
-                    sample_intra_cell(&cell, angles, kappas, radius_s1, mu, beta, rng, &mut edges)?;
+                    sample_intra_cell(a, angles, kappas, radius_s1, mu, beta, rng, &mut edges)?;
                 } else {
                     let b = &layer_nodes[l2][layer_sec_off[l2][s1]..layer_sec_off[l2][s1 + 1]];
                     sample_inter_cells(
@@ -704,7 +768,7 @@ fn sample_hyperbolic_edges_dyadic(
     reason = "internal intra-cell exact hyperbolic sampler"
 )]
 fn sample_intra_cell(
-    cell: &Cell,
+    nodes: &[usize],
     angles: &[f64],
     kappas: &[f64],
     radius_s1: f64,
@@ -713,7 +777,6 @@ fn sample_intra_cell(
     rng: &mut impl Rng,
     edges: &mut Vec<(usize, usize)>,
 ) -> Result<(), SynthGraphError> {
-    let nodes = &cell.nodes;
     let m = nodes.len();
     for a in 0..m {
         let u = nodes[a];
@@ -727,7 +790,7 @@ fn sample_intra_cell(
                 beta,
             );
             if rng.gen::<f64>() < p {
-                edges.push(if u < v { (u, v) } else { (v, u) });
+                edges.push(plekton_kernels::canonical::canon_edge(u, v));
                 if edges.len() > MAX_HYPERBOLIC_EDGES {
                     return Err(SynthGraphError::GenerationFailed(format!(
                         "hyperbolic edge count exceeded MAX_HYPERBOLIC_EDGES ({MAX_HYPERBOLIC_EDGES})"
@@ -776,7 +839,7 @@ fn sample_inter_cells(
                     beta,
                 );
                 if rng.gen::<f64>() < p {
-                    edges.push(if u < v { (u, v) } else { (v, u) });
+                    edges.push(plekton_kernels::canonical::canon_edge(u, v));
                     if edges.len() > MAX_HYPERBOLIC_EDGES {
                         return Err(SynthGraphError::GenerationFailed(format!(
                             "hyperbolic edge count exceeded MAX_HYPERBOLIC_EDGES ({MAX_HYPERBOLIC_EDGES})"
@@ -811,7 +874,7 @@ fn sample_inter_cells(
             beta,
         );
         if rng.gen::<f64>() * p_max < p_actual {
-            edges.push(if u < v { (u, v) } else { (v, u) });
+            edges.push(plekton_kernels::canonical::canon_edge(u, v));
             if edges.len() > MAX_HYPERBOLIC_EDGES {
                 return Err(SynthGraphError::GenerationFailed(format!(
                     "hyperbolic edge count exceeded MAX_HYPERBOLIC_EDGES ({MAX_HYPERBOLIC_EDGES})"
@@ -886,5 +949,19 @@ mod tests {
         assert!(generate_hyperbolic_core(10, 2.0, 2.0, 0.3, Some(1)).is_err());
         assert!(generate_hyperbolic_core(10, 2.0, 2.5, 0.0, Some(1)).is_err());
         assert!(generate_hyperbolic_core(10, f64::NAN, 2.5, 0.3, Some(1)).is_err());
+        // Subnormal avg_degree where kappas underflow to 0 must error cleanly instead of panicking.
+        assert!(generate_hyperbolic_core(10, 1e-320, 2.5, 0.3, Some(1)).is_err());
+    }
+
+    #[test]
+    fn hyperbolic_large_n_heavy_tail_calibrates_accurately() {
+        // N = 5000 crosses both the 4096 calibration threshold and the dyadic sampler threshold.
+        let res = generate_hyperbolic_core(5000, 6.0, 2.3, 0.4, Some(42)).unwrap();
+        let mean_deg = 2.0 * count_to_f64(res.edges.len()) / 5000.0;
+        assert!(
+            (4.5..=7.5).contains(&mean_deg),
+            "expected mean degree near 6.0 for N=5000 heavy-tail, got {mean_deg}"
+        );
+        assert!(res.radii.iter().all(|&r| r.is_finite()));
     }
 }

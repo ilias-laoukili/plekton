@@ -356,6 +356,13 @@ fn undirected_ties(
 
     // Target matrix of every targeted attribute, over its categories.
     let total: f64 = stubs.iter().sum();
+    if total / 2.0 > to_f64(crate::sampling::MAX_GENERATED_EDGES) {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "projected mixing_graph edge count (~{:.0}) exceeds MAX_GENERATED_EDGES ({})",
+            total / 2.0,
+            crate::sampling::MAX_GENERATED_EDGES
+        )));
+    }
     let mut targets = Vec::new();
     for (a, name) in targeted.iter().enumerate() {
         let names = &codes[name].0;
@@ -377,13 +384,14 @@ fn target_within(target: &MixingTarget, names: &[String]) -> f64 {
     if let Some(w) = target.within {
         return w;
     }
+    let has_name = |name: &String| names.binary_search(name).is_ok();
     let max_entry = target
         .matrix
         .iter()
         .flatten()
         .flat_map(|(u, row)| {
             row.iter()
-                .filter(|(v, _)| names.contains(u) && names.contains(v))
+                .filter(|(v, _)| has_name(u) && has_name(v))
                 .map(|(_, &x)| x)
         })
         .fold(0.0_f64, f64::max);
@@ -392,8 +400,11 @@ fn target_within(target: &MixingTarget, names: &[String]) -> f64 {
     }
     let (mut diagonal, mut total) = (0.0, 0.0);
     for (u, row) in target.matrix.iter().flatten() {
+        if !has_name(u) {
+            continue;
+        }
         for (v, &x) in row {
-            if names.contains(u) && names.contains(v) {
+            if has_name(v) {
                 let scaled = x / max_entry;
                 total += scaled;
                 if u == v {
@@ -1093,9 +1104,14 @@ fn close_triangles(
         adjacent[b].push(a);
     }
     let common = |adjacent: &[Vec<usize>], ties: &HashSet<(usize, usize)>, a: usize, b: usize| {
-        adjacent[a]
+        let (short, other) = if adjacent[a].len() <= adjacent[b].len() {
+            (&adjacent[a], b)
+        } else {
+            (&adjacent[b], a)
+        };
+        short
             .iter()
-            .filter(|&&c| c != b && ties.contains(&pair(b, c)))
+            .filter(|&&c| c != other && ties.contains(&pair(other, c)))
             .count()
     };
     let paths: f64 = adjacent
@@ -1213,10 +1229,6 @@ struct Follow<'a> {
 }
 
 impl Follow<'_> {
-    fn factor(&self, u: usize, v: usize) -> f64 {
-        self.factors[self.labels[u]][self.labels[v]]
-    }
-
     /// One round of fitting, given the expected ties `now` per pair of categories.
     fn refit(&mut self, now: &[Vec<f64>]) {
         let total: f64 = now.iter().flatten().sum();
@@ -1341,6 +1353,155 @@ fn build_directed_follows<'a>(
     Ok(targeted)
 }
 
+/// Members and popularity distribution for one `(group, attribute-block)` cell.
+struct DirectedGroupBlock {
+    block_id: usize,
+    members: Vec<usize>,
+    pop_sum: f64,
+    member_dist: Option<WeightedIndex<f64>>,
+}
+
+/// `(block_labels, per_group_blocks)` for directed mixing IPF and sampling.
+type DirectedBlocks = (Vec<Vec<usize>>, Vec<Vec<DirectedGroupBlock>>);
+
+fn build_directed_blocks(
+    n: usize,
+    groups: &[Option<usize>],
+    popularity: &[f64],
+    targeted: &[Follow<'_>],
+) -> Result<DirectedBlocks, SynthGraphError> {
+    let mut block_index: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+    let mut block_of = vec![0usize; n];
+    for (u, blk) in block_of.iter_mut().enumerate() {
+        if groups[u].is_none() {
+            continue;
+        }
+        let key: Vec<usize> = targeted.iter().map(|t| t.labels[u]).collect();
+        let next = block_index.len();
+        *blk = *block_index.entry(key).or_insert(next);
+    }
+    let n_blocks = block_index.len();
+    if plekton_kernels::budget::check_quadratic_budget(n_blocks, MAX_MIXING_BLOCKS_SQ).is_none() {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "directed mixing_graph induced {n_blocks} attribute-combination blocks ({} matrix entries > {MAX_MIXING_BLOCKS_SQ}); reduce the number of targeted attributes or categories",
+            n_blocks.saturating_mul(n_blocks)
+        )));
+    }
+    let mut block_labels = vec![Vec::new(); n_blocks];
+    for (key, &b) in &block_index {
+        block_labels[b].clone_from(key);
+    }
+
+    let mut by_group_block: BTreeMap<usize, BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
+    for (u, g) in groups.iter().enumerate() {
+        if let Some(g) = *g {
+            by_group_block
+                .entry(g)
+                .or_default()
+                .entry(block_of[u])
+                .or_default()
+                .push(u);
+        }
+    }
+
+    let mut group_blocks = Vec::with_capacity(by_group_block.len());
+    for blocks_in_g in by_group_block.into_values() {
+        let mut cells = Vec::with_capacity(blocks_in_g.len());
+        for (block_id, members) in blocks_in_g {
+            let pop_sum: f64 = members.iter().map(|&v| popularity[v]).sum();
+            let member_dist = WeightedIndex::new(members.iter().map(|&v| popularity[v])).ok();
+            cells.push(DirectedGroupBlock {
+                block_id,
+                members,
+                pop_sum,
+                member_dist,
+            });
+        }
+        group_blocks.push(cells);
+    }
+    Ok((block_labels, group_blocks))
+}
+
+fn block_factor(
+    targeted: &[Follow<'_>],
+    block_labels: &[Vec<usize>],
+    src_block: usize,
+    dst_block: usize,
+) -> f64 {
+    targeted.iter().enumerate().fold(1.0_f64, |w, (a, t)| {
+        w * t.factors[block_labels[src_block][a]][block_labels[dst_block][a]]
+    })
+}
+
+fn fit_directed_ipf(
+    group_blocks: &[Vec<DirectedGroupBlock>],
+    block_labels: &[Vec<usize>],
+    popularity: &[f64],
+    wanted: &[usize],
+    targeted: &mut [Follow<'_>],
+) {
+    let mut dst_w: Vec<f64> = Vec::new();
+    for _ in 0..if targeted.is_empty() { 0 } else { FIT_ROUNDS } {
+        let mut now: Vec<Vec<Vec<f64>>> = targeted
+            .iter()
+            .map(|t| vec![vec![0.0; t.factors.len()]; t.factors.len()])
+            .collect();
+        for cells in group_blocks {
+            for (si, src_cell) in cells.iter().enumerate() {
+                dst_w.clear();
+                let mut base_z = 0.0_f64;
+                let mut self_f = 0.0_f64;
+                for (di, dst_cell) in cells.iter().enumerate() {
+                    let f =
+                        block_factor(targeted, block_labels, src_cell.block_id, dst_cell.block_id);
+                    if di == si {
+                        self_f = f;
+                    }
+                    let w = f * dst_cell.pop_sum;
+                    base_z += w;
+                    dst_w.push(w);
+                }
+                if base_z <= 0.0 {
+                    continue;
+                }
+                let mut scale_sum = 0.0_f64;
+                let mut self_scale_sum = 0.0_f64;
+                for &u in &src_cell.members {
+                    if wanted[u] == 0 {
+                        continue;
+                    }
+                    let z_u = self_f.mul_add(-popularity[u], base_z);
+                    if z_u > 0.0 {
+                        let s = to_f64(wanted[u]) / z_u;
+                        scale_sum += s;
+                        self_scale_sum = s.mul_add(popularity[u], self_scale_sum);
+                    }
+                }
+                if scale_sum <= 0.0 {
+                    continue;
+                }
+                for (di, dst_cell) in cells.iter().enumerate() {
+                    let contrib = if di == si {
+                        (self_f * scale_sum.mul_add(src_cell.pop_sum, -self_scale_sum)).max(0.0)
+                    } else {
+                        scale_sum * dst_w[di]
+                    };
+                    if contrib > 0.0 {
+                        for (a, mat) in now.iter_mut().enumerate() {
+                            let lu = block_labels[src_cell.block_id][a];
+                            let lv = block_labels[dst_cell.block_id][a];
+                            mat[lu][lv] += contrib;
+                        }
+                    }
+                }
+            }
+        }
+        for (t, now) in targeted.iter_mut().zip(&now) {
+            t.refit(now);
+        }
+    }
+}
+
 fn directed_ties(
     request: &MixingRequest,
     codes: &Codes<'_>,
@@ -1351,146 +1512,129 @@ fn directed_ties(
     let n = request.nodes;
     let spread = LogNormal::new(0.0, request.popularity_spread)
         .map_err(|e| SynthGraphError::InvalidParameter(e.to_string()))?;
-    let popularity: Vec<f64> = (0..n).map(|_| spread.sample(rng)).collect();
+    let mut popularity: Vec<f64> = (0..n).map(|_| spread.sample(rng)).collect();
     if popularity.iter().any(|p| !p.is_finite()) {
         return Err(SynthGraphError::InvalidParameter(
             "popularity_spread produced non-finite log-normal weights".into(),
         ));
     }
-    let mut in_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (u, g) in groups.iter().enumerate() {
-        if let Some(g) = g {
-            in_group.entry(*g).or_default().push(u);
+    let max_pop = popularity.iter().copied().fold(0.0_f64, f64::max);
+    if max_pop > 0.0 {
+        for p in &mut popularity {
+            *p /= max_pop;
         }
     }
 
     let mut targeted = build_directed_follows(request, codes)?;
-    let weight = |targeted: &[Follow<'_>], u: usize, v: usize| {
-        targeted
-            .iter()
-            .fold(popularity[v], |w, t| w * t.factor(u, v))
-    };
+    let (block_labels, group_blocks) = build_directed_blocks(n, groups, &popularity, &targeted)?;
 
-    if !targeted.is_empty() {
-        let within_group_pairs: usize = in_group
-            .values()
-            .map(|members| {
-                members
-                    .len()
-                    .saturating_mul(members.len().saturating_sub(1))
-            })
-            .fold(0usize, usize::saturating_add);
-        if within_group_pairs > MAX_MIXING_BLOCKS_SQ {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "directed mixing_graph IPF over {within_group_pairs} within-group pairs exceeds budget ({MAX_MIXING_BLOCKS_SQ}); supply smaller groups or fewer nodes"
-            )));
-        }
+    let projected_edges: usize = group_blocks
+        .iter()
+        .map(|cells| {
+            let g_size: usize = cells.iter().map(|c| c.members.len()).sum();
+            let cap = g_size.saturating_sub(1);
+            cells
+                .iter()
+                .flat_map(|c| c.members.iter())
+                .map(|&u| wanted[u].min(cap))
+                .fold(0usize, usize::saturating_add)
+        })
+        .fold(0usize, usize::saturating_add);
+    if projected_edges > crate::sampling::MAX_GENERATED_EDGES {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "projected directed mixing_graph edge count ({projected_edges}) exceeds MAX_GENERATED_EDGES ({})",
+            crate::sampling::MAX_GENERATED_EDGES
+        )));
     }
 
-    // shortcut: IPF refit iterates over within-group pairs; caching per-node weights avoids
-    // evaluating `weight()` twice per pair while keeping the simple O(FIT_ROUNDS * sum |g|^2) form.
-    let mut pair_weights: Vec<(usize, f64)> = Vec::new();
-    for _ in 0..if targeted.is_empty() { 0 } else { FIT_ROUNDS } {
-        let mut now: Vec<Vec<Vec<f64>>> = targeted
-            .iter()
-            .map(|t| vec![vec![0.0; t.factors.len()]; t.factors.len()])
-            .collect();
-        for u in 0..n {
-            let Some(g) = groups[u] else { continue };
-            if wanted[u] == 0 {
-                continue;
-            }
-            pair_weights.clear();
-            let mut z = 0.0;
-            for &v in &in_group[&g] {
-                if v == u {
-                    continue;
-                }
-                let w = weight(&targeted, u, v);
-                z += w;
-                pair_weights.push((v, w));
-            }
-            if z <= 0.0 {
-                continue;
-            }
-            let scale = to_f64(wanted[u]) / z;
-            for &(v, w) in &pair_weights {
-                let p = scale * w;
-                for (a, t) in targeted.iter().enumerate() {
-                    now[a][t.labels[u]][t.labels[v]] += p;
-                }
-            }
-        }
-        for (t, now) in targeted.iter_mut().zip(&now) {
-            t.refit(now);
-        }
-    }
-
-    Ok(sample_directed_edges(
-        n,
+    fit_directed_ipf(
+        &group_blocks,
+        &block_labels,
+        &popularity,
         wanted,
-        groups,
-        &in_group,
+        &mut targeted,
+    );
+    sample_directed_edges(
+        &group_blocks,
+        &block_labels,
         &popularity,
         &targeted,
+        wanted,
+        projected_edges,
         rng,
-    ))
+    )
 }
 
-fn sample_directed_edges(
-    n: usize,
-    wanted: &[usize],
-    groups: &[Option<usize>],
-    in_group: &BTreeMap<usize, Vec<usize>>,
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal exact fallback sampler for dense directed nodes"
+)]
+fn sample_node_remaining_exact(
+    u: usize,
+    want: usize,
+    cells: &[DirectedGroupBlock],
+    factors: &[f64],
     popularity: &[f64],
-    targeted: &[Follow<'_>],
+    picked: &mut HashSet<usize>,
+    edges: &mut Vec<(usize, usize)>,
     rng: &mut ChaCha8Rng,
-) -> Vec<(usize, usize)> {
-    let mut edges = Vec::new();
+) {
     let mut candidates: Vec<(usize, f64)> = Vec::new();
-    let mut picked: HashSet<usize> = HashSet::new();
     let mut pending_zero: Vec<(usize, &f64)> = Vec::new();
     let zero = 0.0_f64;
-    for u in 0..n {
-        let Some(g) = groups[u] else { continue };
-        let want = wanted[u];
-        if want == 0 {
-            continue;
+
+    loop {
+        if picked.len() >= want {
+            return;
         }
         candidates.clear();
-        candidates.extend(
-            in_group[&g]
-                .iter()
-                .copied()
-                .filter(|&v| v != u)
-                .map(|v| {
-                    let w = targeted
-                        .iter()
-                        .fold(popularity[v], |acc, t| acc * t.factor(u, v));
-                    (v, w)
-                })
-                .filter(|c| c.1 > 0.0 && c.1.is_finite()),
-        );
-        if want >= candidates.len() {
-            edges.extend(candidates.iter().map(|&(v, _)| (u, v)));
-            continue;
+        for (di, dst_cell) in cells.iter().enumerate() {
+            let f = factors[di];
+            if f <= 0.0 || !f.is_finite() {
+                continue;
+            }
+            for &v in &dst_cell.members {
+                if v != u && !picked.contains(&v) {
+                    let w = f * popularity[v];
+                    if w > 0.0 && w.is_finite() {
+                        candidates.push((v, w));
+                    }
+                }
+            }
         }
-        let Ok(mut dist) = WeightedIndex::new(candidates.iter().map(|c| c.1)) else {
-            continue;
+        let need = want - picked.len();
+        if candidates.is_empty() {
+            return;
+        }
+        if need >= candidates.len() {
+            for &(v, _) in &candidates {
+                if picked.insert(v) {
+                    edges.push((u, v));
+                }
+            }
+            return;
+        }
+        let max_w = candidates.iter().map(|c| c.1).fold(0.0_f64, f64::max);
+        let Ok(mut dist) = WeightedIndex::new(candidates.iter().map(|c| c.1 / max_w)) else {
+            return;
         };
-        picked.clear();
         pending_zero.clear();
         let mut misses = 0usize;
+        let mut rebuilt = false;
         while picked.len() < want {
-            let i = dist.sample(rng);
-            if picked.insert(i) {
-                edges.push((u, candidates[i].0));
-                pending_zero.push((i, &zero));
+            let idx = dist.sample(rng);
+            let v = candidates[idx].0;
+            if picked.insert(v) {
+                edges.push((u, v));
+                pending_zero.push((idx, &zero));
                 misses = 0;
             } else {
                 misses += 1;
                 if misses >= 4 {
+                    pending_zero.sort_unstable_by_key(|&(i, _)| i);
+                    pending_zero.dedup_by_key(|(i, _)| *i);
                     if dist.update_weights(&pending_zero).is_err() {
+                        rebuilt = true;
                         break;
                     }
                     pending_zero.clear();
@@ -1498,9 +1642,166 @@ fn sample_directed_edges(
                 }
             }
         }
+        if !rebuilt {
+            return;
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal per-node directed sampling step"
+)]
+fn sample_directed_for_node(
+    u: usize,
+    si: usize,
+    want: usize,
+    avail: usize,
+    cells: &[DirectedGroupBlock],
+    factors: &[f64],
+    popularity: &[f64],
+    block_weights: &mut Vec<f64>,
+    picked: &mut HashSet<usize>,
+    edges: &mut Vec<(usize, usize)>,
+    rng: &mut ChaCha8Rng,
+) {
+    if want >= avail {
+        for (di, dst_cell) in cells.iter().enumerate() {
+            if factors[di] <= 0.0 {
+                continue;
+            }
+            for &v in &dst_cell.members {
+                if v != u && popularity[v] > 0.0 {
+                    edges.push((u, v));
+                }
+            }
+        }
+        return;
+    }
+
+    block_weights.clear();
+    for (di, dst_cell) in cells.iter().enumerate() {
+        let w = if di == si {
+            let has_other_pos = dst_cell.members.len() > 1
+                && dst_cell.pop_sum > 0.0
+                && (dst_cell.pop_sum > popularity[u]
+                    || dst_cell
+                        .members
+                        .iter()
+                        .any(|&v| v != u && popularity[v] > 0.0));
+            if has_other_pos {
+                // Keep full `pop_sum` so rejecting `v == u` on `member_dist`
+                // produces exact target weight `factors[di] * popularity[v]`.
+                factors[di] * dst_cell.pop_sum
+            } else {
+                0.0
+            }
+        } else {
+            factors[di] * dst_cell.pop_sum
+        };
+        block_weights.push(if w.is_finite() && w > 0.0 { w } else { 0.0 });
+    }
+    let Ok(block_dist) = WeightedIndex::new(&*block_weights) else {
+        return;
+    };
+
+    picked.clear();
+    let mut misses = 0usize;
+    while picked.len() < want {
+        let di = block_dist.sample(rng);
+        let picked_ok = cells[di].member_dist.as_ref().is_some_and(|member_dist| {
+            let v = cells[di].members[member_dist.sample(rng)];
+            if v != u && picked.insert(v) {
+                edges.push((u, v));
+                true
+            } else {
+                false
+            }
+        });
+        if picked_ok {
+            misses = 0;
+        } else {
+            misses += 1;
+            if misses >= 8 {
+                sample_node_remaining_exact(
+                    u, want, cells, factors, popularity, picked, edges, rng,
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn sample_directed_edges(
+    group_blocks: &[Vec<DirectedGroupBlock>],
+    block_labels: &[Vec<usize>],
+    popularity: &[f64],
+    targeted: &[Follow<'_>],
+    wanted: &[usize],
+    projected_edges: usize,
+    rng: &mut ChaCha8Rng,
+) -> Result<Vec<(usize, usize)>, SynthGraphError> {
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    edges.try_reserve(projected_edges).map_err(|_| {
+        SynthGraphError::GenerationFailed(format!(
+            "cannot allocate {projected_edges} directed mixing edges"
+        ))
+    })?;
+    let mut picked: HashSet<usize> = HashSet::new();
+    let mut factors: Vec<f64> = Vec::new();
+    let mut block_weights: Vec<f64> = Vec::new();
+
+    for cells in group_blocks {
+        for (si, src_cell) in cells.iter().enumerate() {
+            factors.clear();
+            let mut total_avail_all = 0usize;
+            let mut self_f = 0.0_f64;
+            for (di, dst_cell) in cells.iter().enumerate() {
+                let f = block_factor(targeted, block_labels, src_cell.block_id, dst_cell.block_id);
+                let f_clean = if f.is_finite() && f > 0.0 { f } else { 0.0 };
+                if di == si {
+                    self_f = f_clean;
+                }
+                if f_clean > 0.0 {
+                    total_avail_all += dst_cell
+                        .members
+                        .iter()
+                        .filter(|&&v| popularity[v] > 0.0)
+                        .count();
+                }
+                factors.push(f_clean);
+            }
+            if total_avail_all == 0 {
+                continue;
+            }
+
+            for &u in &src_cell.members {
+                let want = wanted[u];
+                if want == 0 {
+                    continue;
+                }
+                let self_counted = usize::from(self_f > 0.0 && popularity[u] > 0.0);
+                let avail = total_avail_all.saturating_sub(self_counted);
+                if avail > 0 {
+                    sample_directed_for_node(
+                        u,
+                        si,
+                        want,
+                        avail,
+                        cells,
+                        &factors,
+                        popularity,
+                        &mut block_weights,
+                        &mut picked,
+                        &mut edges,
+                        rng,
+                    );
+                }
+            }
+        }
     }
     edges.sort_unstable();
-    edges
+    Ok(edges)
 }
 
 // ── Strengths ───────────────────────────────────────────────────────────────
@@ -2014,5 +2315,95 @@ mod tests {
             ..MixingRequest::default()
         };
         assert!(generate_mixing_graph(&full_strength).is_err());
+    }
+
+    #[test]
+    fn directed_high_degree_hits_exact_out_degree_and_scales_to_5000_nodes() -> Result {
+        // Dense directed request where sorted-pending_zero update used to drop edges.
+        let dense = MixingRequest {
+            nodes: 20,
+            seed: Some(11),
+            attributes: milieu(20),
+            degrees: Some(vec![15; 20]),
+            directed: true,
+            popularity_spread: 1.0,
+            mixing: BTreeMap::from([("milieu".to_string(), within_target(0.6))]),
+            ..MixingRequest::default()
+        };
+        let g = generate_mixing_graph(&dense)?;
+        assert_eq!(g.edges.len(), 300, "exact 20 * 15 directed arcs");
+
+        // Block-aggregated IPF scales cleanly to N = 5000 without O(N^2) blowup.
+        let large = MixingRequest {
+            nodes: 5000,
+            seed: Some(7),
+            attributes: milieu(5000),
+            mean_degree: Some(4.0),
+            directed: true,
+            popularity_spread: 1.2,
+            mixing: BTreeMap::from([("milieu".to_string(), within_target(0.7))]),
+            ..MixingRequest::default()
+        };
+        let gl = generate_mixing_graph(&large)?;
+        assert_eq!(gl.edges.len(), 20_000);
+        let within = gl.mixing["milieu"].within.ok_or("within")?;
+        assert!((within - 0.7).abs() < 0.03, "got within={within}");
+        Ok(())
+    }
+
+    #[test]
+    fn directed_own_block_sampling_is_unbiased_for_equal_and_hub_popularities() {
+        // Two 2-node blocks with uniform factors [1, 1]; node 0's 3 valid targets
+        // {1, 2, 3} all have popularity 1.0, so exact P(target == 1) == 1/3 even
+        // when node 0 itself is a high-popularity hub (popularity[0] == 9.0).
+        for pop0 in [1.0_f64, 9.0_f64] {
+            let popularity = [pop0, 1.0, 1.0, 1.0];
+            let cells = vec![
+                DirectedGroupBlock {
+                    block_id: 0,
+                    members: vec![0, 1],
+                    pop_sum: pop0 + 1.0,
+                    member_dist: WeightedIndex::new([pop0, 1.0]).ok(),
+                },
+                DirectedGroupBlock {
+                    block_id: 1,
+                    members: vec![2, 3],
+                    pop_sum: 2.0,
+                    member_dist: WeightedIndex::new([1.0, 1.0]).ok(),
+                },
+            ];
+            let factors = [1.0, 1.0];
+            let mut block_weights = Vec::new();
+            let mut picked = HashSet::new();
+            let mut edges = Vec::new();
+            let mut rng = seeded_rng(Some(42));
+            let trials = 6_000usize;
+            let mut own_hits = 0usize;
+            for _ in 0..trials {
+                edges.clear();
+                sample_directed_for_node(
+                    0,
+                    0,
+                    1,
+                    3,
+                    &cells,
+                    &factors,
+                    &popularity,
+                    &mut block_weights,
+                    &mut picked,
+                    &mut edges,
+                    &mut rng,
+                );
+                assert_eq!(edges.len(), 1);
+                if edges[0].1 == 1 {
+                    own_hits += 1;
+                }
+            }
+            let p_own = to_f64(own_hits) / to_f64(trials);
+            assert!(
+                (p_own - 1.0 / 3.0).abs() < 0.025,
+                "pop0={pop0}: own-block probability {p_own} drifted from exact 1/3"
+            );
+        }
     }
 }

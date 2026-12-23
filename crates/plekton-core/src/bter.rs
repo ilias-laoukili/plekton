@@ -140,7 +140,10 @@ pub fn generate_bter_core(
             reason = "e2_f64 is checked finite, non-negative, and <= MAX_BTER_EDGES"
         )]
         let e2 = e2_f64 as usize;
-        raw_edges.reserve(e2);
+        let to_reserve = e2.min(MAX_BTER_EDGES.saturating_sub(raw_edges.len()));
+        raw_edges.try_reserve(to_reserve).map_err(|_| {
+            SynthGraphError::GenerationFailed(format!("cannot allocate {to_reserve} BTER edges"))
+        })?;
         let last_idx = active_nodes.len() - 1;
         for _ in 0..e2 {
             let u1: f64 = rng.gen();
@@ -148,7 +151,7 @@ pub fn generate_bter_core(
             let a = active_nodes[cdf.partition_point(|&x| x < u1).min(last_idx)];
             let b = active_nodes[cdf.partition_point(|&x| x < u2).min(last_idx)];
             if a != b {
-                raw_edges.push(if a < b { (a, b) } else { (b, a) });
+                raw_edges.push(plekton_kernels::canonical::canon_edge(a, b));
                 if raw_edges.len() > MAX_BTER_EDGES {
                     return Err(SynthGraphError::GenerationFailed(format!(
                         "BTER edge count exceeded MAX_BTER_EDGES ({MAX_BTER_EDGES})"
@@ -191,6 +194,16 @@ fn validate_bter_inputs(
         })?;
         total_deg = total_deg.saturating_add((deg as u128) * (cnt as u128));
         deg_map.insert(deg, cnt);
+    }
+
+    if n_nodes > 0 {
+        if let Some(&max_deg) = deg_map.keys().next_back() {
+            if max_deg >= n_nodes {
+                return Err(SynthGraphError::InvalidParameter(format!(
+                    "target degree {max_deg} must be < n_nodes ({n_nodes})"
+                )));
+            }
+        }
     }
 
     if total_deg / 2 > MAX_BTER_EDGES as u128 {
@@ -304,5 +317,8 @@ mod tests {
         assert!(generate_bter_core(&[(2, 5)], &[(1, 0.5)], Some(1)).is_err());
         assert!(generate_bter_core(&[(2, 5)], &[(2, 1.2)], Some(1)).is_err());
         assert!(generate_bter_core(&[(2, 5)], &[(2, f64::NAN)], Some(1)).is_err());
+        // Degree >= n_nodes is impossible in a simple graph and must be refused before allocation.
+        assert!(generate_bter_core(&[(5, 5)], &[], Some(1)).is_err());
+        assert!(generate_bter_core(&[(1_000_000, 3)], &[], Some(1)).is_err());
     }
 }

@@ -358,9 +358,15 @@ pub fn validate_config_warn(config_json: &str) -> Vec<String> {
     warnings
 }
 
-/// Validates SBM config scalars and `block_sizes`, then derives `(p_in, p_out)`, using
-/// the exact unequal-block formula for both balanced and explicit `block_sizes`.
+/// Validates SBM config scalars and derives `(p_in, p_out)`, using the exact
+/// unequal-block formula for explicit `block_sizes` and an `O(1)` formula for
+/// balanced blocks (avoiding unbounded allocations before size checks).
+#[allow(
+    clippy::suboptimal_flops,
+    reason = "matches block_edge_probs two-op IEEE rounding"
+)]
 fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphError> {
+    crate::sampling::check_size("n_nodes", params.n_nodes)?;
     if !params.homophily.is_finite() || !(0.0..=1.0).contains(&params.homophily) {
         return Err(SynthGraphError::InvalidParameter(format!(
             "homophily must be finite and in [0, 1], got {}",
@@ -374,13 +380,6 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
         )));
     }
     if let Some(sizes) = params.block_sizes.as_ref() {
-        if sizes.len() != params.n_communities {
-            return Err(SynthGraphError::InvalidParameter(format!(
-                "block_sizes names {} blocks but n_communities is {}",
-                sizes.len(),
-                params.n_communities
-            )));
-        }
         return Ok(crate::sampling::block_edge_probs(
             sizes,
             params.n_nodes,
@@ -388,22 +387,33 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
             params.avg_degree,
         ));
     }
-    if params.n_communities == 0 {
-        return Err(SynthGraphError::InvalidParameter(
-            "n_communities must be >= 1".into(),
-        ));
+    if params.n_communities == 0 || params.n_communities > params.n_nodes {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "n_communities ({}) must be in 1..=n_nodes ({})",
+            params.n_communities, params.n_nodes
+        )));
     }
     let base = params.n_nodes / params.n_communities;
     let rem = params.n_nodes % params.n_communities;
-    let balanced: Vec<usize> = (0..params.n_communities)
-        .map(|c| base + usize::from(c < rem))
-        .collect();
-    Ok(crate::sampling::block_edge_probs(
-        &balanced,
-        params.n_nodes,
-        params.homophily,
-        params.avg_degree,
-    ))
+    let big_f = plekton_metrics::count_to_f64(base + 1);
+    let small_f = plekton_metrics::count_to_f64(base);
+    let rem_f = plekton_metrics::count_to_f64(rem);
+    let rest_f = plekton_metrics::count_to_f64(params.n_communities - rem);
+    let sum_sk_sk1 = rem_f * (big_f * (big_f - 1.0)) + rest_f * (small_f * (small_f - 1.0));
+    let sum_sk2 = rem_f * (big_f * big_f) + rest_f * (small_f * small_f);
+    let n_float = plekton_metrics::count_to_f64(params.n_nodes);
+    let cross_pairs = n_float * n_float - sum_sk2;
+    let p_in = if sum_sk_sk1 > 0.0 {
+        (params.homophily * params.avg_degree * n_float / sum_sk_sk1).min(1.0)
+    } else {
+        0.0
+    };
+    let p_out = if cross_pairs > 0.0 {
+        ((1.0 - params.homophily) * params.avg_degree * n_float / cross_pairs).min(1.0)
+    } else {
+        0.0
+    };
+    Ok((p_in, p_out))
 }
 
 /// Parses the canonical config JSON contract,
@@ -446,6 +456,15 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
                      degree correction, the other asks the generator to draw one"
                         .into(),
                 ));
+            }
+            if let Some(sizes) = params.block_sizes.as_ref() {
+                if sizes.len() != params.n_communities {
+                    return Err(SynthGraphError::InvalidParameter(format!(
+                        "block_sizes names {} blocks but n_communities is {}",
+                        sizes.len(),
+                        params.n_communities
+                    )));
+                }
             }
             let degree_correction = match (params.theta.as_ref(), params.theta_exponent) {
                 (Some(theta), _) => DegreeCorrection::Supplied(theta),
@@ -515,5 +534,54 @@ pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGra
         other => Err(SynthGraphError::InvalidParameter(format!(
             "Unknown model_type: '{other}'. Use 'sbm', 'csbm', or 'ba'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sbm_config_enforces_block_sizes_len_and_csbm_allows_b_matrix_without_homophily_check() {
+        // Mismatched block_sizes length with default n_communities=2 must fail even without b_matrix.
+        let bad_sbm = r#"{
+            "model_type": "sbm",
+            "seed": 1,
+            "parameters": {
+                "n_nodes": 30,
+                "n_communities": 2,
+                "block_sizes": [10, 10, 10],
+                "p_in": 0.3,
+                "p_out": 0.05
+            }
+        }"#;
+        assert!(generate_from_config_native(bad_sbm).is_err());
+
+        // cSBM with explicit b_matrix must not fail even when unused homophily/avg_degree are out of range.
+        let csbm_with_b = r#"{
+            "model_type": "csbm",
+            "seed": 1,
+            "parameters": {
+                "n_nodes": 20,
+                "n_communities": 2,
+                "homophily": -1.0,
+                "avg_degree": -5.0,
+                "b_matrix": [0.4, 0.05, 0.05, 0.4]
+            }
+        }"#;
+        assert!(generate_from_config_native(csbm_with_b).is_ok());
+
+        // Huge n_communities > n_nodes must fail immediately without allocating.
+        let huge_comms = r#"{
+            "model_type": "sbm",
+            "seed": 1,
+            "parameters": {
+                "n_nodes": 10,
+                "n_communities": 1000000000000,
+                "homophily": 0.7,
+                "avg_degree": 3.0
+            }
+        }"#;
+        assert!(generate_from_config_native(huge_comms).is_err());
     }
 }

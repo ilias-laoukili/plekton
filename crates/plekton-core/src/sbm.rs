@@ -4,8 +4,8 @@
 
 use crate::{
     sampling::{
-        check_size, compute_dc_theta, edge_homophily, sample_all_blocks, seeded_rng,
-        DegreeCorrection,
+        check_size, compute_dc_theta, edge_homophily, sample_all_blocks_inner, seeded_rng,
+        DegreeCorrection, MAX_GENERATED_EDGES,
     },
     types::SbmCoreResult,
     SynthGraphError,
@@ -206,6 +206,63 @@ pub struct SbmFit<'fit> {
     pub degree_correction: DegreeCorrection<'fit>,
 }
 
+fn project_sbm_edges(
+    n_nodes: usize,
+    block_nodes: &[Vec<usize>],
+    connection: BlockConnection<'_>,
+) -> Result<usize, SynthGraphError> {
+    let n_communities = block_nodes.len();
+    let expected_accum: f64 = match connection {
+        BlockConnection::Uniform { p_in, p_out } => {
+            let n_f = plekton_metrics::count_to_f64(n_nodes);
+            let mut intra = 0.0_f64;
+            for nodes in block_nodes {
+                let s = plekton_metrics::count_to_f64(nodes.len());
+                intra = (s * (s - 1.0)).mul_add(0.5, intra);
+            }
+            let inter = (n_f * (n_f - 1.0) / 2.0 - intra).max(0.0);
+            intra.mul_add(p_in, inter * p_out)
+        }
+        BlockConnection::Matrix(_) => {
+            let mut acc: f64 = 0.0;
+            for community_a in 0..n_communities {
+                let block_size_a = plekton_metrics::count_to_f64(block_nodes[community_a].len());
+                acc = (block_size_a * (block_size_a - 1.0) / 2.0).mul_add(
+                    connection.probability(n_communities, community_a, community_a),
+                    acc,
+                );
+                for (offset, block_b) in block_nodes[(community_a + 1)..].iter().enumerate() {
+                    let block_size_b = plekton_metrics::count_to_f64(block_b.len());
+                    acc = (block_size_a * block_size_b).mul_add(
+                        connection.probability(
+                            n_communities,
+                            community_a,
+                            community_a + 1 + offset,
+                        ),
+                        acc,
+                    );
+                }
+            }
+            acc
+        }
+    };
+    if !expected_accum.is_finite()
+        || expected_accum < 0.0
+        || expected_accum > plekton_metrics::count_to_f64(MAX_GENERATED_EDGES)
+    {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "projected SBM edge count (~{expected_accum:.0}) exceeds MAX_GENERATED_EDGES ({MAX_GENERATED_EDGES})"
+        )));
+    }
+    let scaled = expected_accum * 1.15;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked finite and bounded by MAX_GENERATED_EDGES above"
+    )]
+    Ok(scaled as usize)
+}
+
 /// Generates an SBM / DC-SBM graph from a fit.
 ///
 /// [`generate_sbm_core`] is this function with the historical arguments packed
@@ -260,59 +317,22 @@ pub fn generate_sbm_from_fit(
     )?;
 
     // Pre-allocate the edge buffer to avoid `O(log E)` reallocations during
-    // sampling. Expected canonical-edge count:
-    //   Σ_a |B_a|·(|B_a|-1)/2 · B[a,a]  +  Σ_{a<b} |B_a|·|B_b| · B[a,b]
-    // with 15 % headroom to absorb DC-SBM variance (DC-SBM accept rates vary
-    // between blocks, so the actual count can exceed the Erdős–Rényi mean).
-    let expected_edges = {
-        let mut expected_accum: f64 = 0.0;
-        for community_a in 0..n_communities {
-            let block_size_a = plekton_metrics::count_to_f64(block_nodes[community_a].len());
-            expected_accum = (block_size_a * (block_size_a - 1.0) / 2.0).mul_add(
-                fit.connection
-                    .probability(n_communities, community_a, community_a),
-                expected_accum,
-            );
-            for (offset, block_b) in block_nodes[(community_a + 1)..].iter().enumerate() {
-                let block_size_b = plekton_metrics::count_to_f64(block_b.len());
-                expected_accum = (block_size_a * block_size_b).mul_add(
-                    fit.connection.probability(
-                        n_communities,
-                        community_a,
-                        community_a + 1 + offset,
-                    ),
-                    expected_accum,
-                );
-            }
-        }
-        let scaled = expected_accum * 1.15;
-        if !scaled.is_finite()
-            || scaled < 0.0
-            || scaled >= plekton_metrics::count_to_f64(usize::MAX)
-        {
-            return Err(SynthGraphError::GenerationFailed(
-                "expected edge count overflows allocatable memory".into(),
-            ));
-        }
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "checked finite and in [0, usize::MAX) above"
-        )]
-        let count = scaled as usize;
-        count
-    };
+    // sampling (with 15 % headroom to absorb DC-SBM variance).
+    let expected_edges = project_sbm_edges(n_nodes, &block_nodes, fit.connection)?;
     let mut edges: Vec<(i64, i64)> = Vec::new();
     edges.try_reserve(expected_edges).map_err(|_| {
         SynthGraphError::GenerationFailed(format!(
             "cannot allocate buffer for ~{expected_edges} expected edges"
         ))
     })?;
-    sample_all_blocks(
+    let intra_only =
+        matches!(fit.connection, BlockConnection::Uniform { p_out, .. } if p_out == 0.0);
+    sample_all_blocks_inner(
         &block_nodes,
         &theta,
         &block_max_theta,
         use_dc,
+        intra_only,
         |block_a, block_b| fit.connection.probability(n_communities, block_a, block_b),
         &mut rng,
         &mut edges,

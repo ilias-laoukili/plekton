@@ -9,10 +9,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Exp, Normal, Uniform};
 
 use crate::{
-    sampling::{
-        check_size, compute_dc_theta, edge_homophily, sample_all_blocks, seeded_rng,
-        DegreeCorrection,
-    },
+    sampling::{check_size, compute_dc_theta, edge_homophily, seeded_rng, DegreeCorrection},
     types::CsbmCoreResult,
     SynthGraphError,
 };
@@ -321,6 +318,13 @@ fn generate_node_features(
             config.n_nodes
         ))
     })?;
+    if x_len > crate::sampling::MAX_FEATURE_FLOATS {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "feature buffer size n_nodes ({}) * feat_dim ({feat_dim}) = {x_len} exceeds MAX_FEATURE_FLOATS ({})",
+            config.n_nodes,
+            crate::sampling::MAX_FEATURE_FLOATS
+        )));
+    }
     let mut x_flat: Vec<f32> = Vec::new();
     x_flat.try_reserve(x_len).map_err(|_| {
         SynthGraphError::GenerationFailed(format!("cannot allocate {x_len} feature floats"))
@@ -383,15 +387,19 @@ fn validate_csbm_params(config: &CsbmConfig<'_>) -> Result<FeatDist, SynthGraphE
             "n_communities must be ≤ n_nodes".into(),
         ));
     }
-    if !(0.0..=1.0).contains(&config.homophily) {
-        return Err(SynthGraphError::InvalidParameter(
-            "homophily must be in [0, 1]".into(),
-        ));
-    }
-    if !config.avg_degree.is_finite() || config.avg_degree < 0.0 {
-        return Err(SynthGraphError::InvalidParameter(
-            "avg_degree must be finite and ≥ 0".into(),
-        ));
+    let has_explicit_probs = config.b_matrix.is_some()
+        || (config.p_in_override.is_some() && config.p_out_override.is_some());
+    if !has_explicit_probs {
+        if !(0.0..=1.0).contains(&config.homophily) {
+            return Err(SynthGraphError::InvalidParameter(
+                "homophily must be in [0, 1]".into(),
+            ));
+        }
+        if !config.avg_degree.is_finite() || config.avg_degree < 0.0 {
+            return Err(SynthGraphError::InvalidParameter(
+                "avg_degree must be finite and ≥ 0".into(),
+            ));
+        }
     }
     if config.feat_dim == 0 {
         return Err(SynthGraphError::InvalidParameter(
@@ -709,6 +717,55 @@ fn stitch_connectivity(
     }
 }
 
+fn project_csbm_edges(
+    n_nodes: usize,
+    block_sizes: &[usize],
+    b_matrix: Option<&[f64]>,
+    p_in: f64,
+    p_out: f64,
+) -> Result<usize, SynthGraphError> {
+    let n_communities = block_sizes.len();
+    let expected_edges_f = b_matrix.map_or_else(
+        || {
+            let n_f = plekton_metrics::count_to_f64(n_nodes);
+            let mut intra = 0.0_f64;
+            for &sz in block_sizes {
+                let s = plekton_metrics::count_to_f64(sz);
+                intra = (s * (s - 1.0)).mul_add(0.5, intra);
+            }
+            let total_pairs = n_f * (n_f - 1.0) * 0.5;
+            let inter = (total_pairs - intra).max(0.0);
+            intra.mul_add(p_in, inter * p_out)
+        },
+        |bm| {
+            let mut acc = 0.0_f64;
+            for a in 0..n_communities {
+                let sa = plekton_metrics::count_to_f64(block_sizes[a]);
+                acc = (sa * (sa - 1.0) * 0.5).mul_add(bm[a * n_communities + a], acc);
+                for b in (a + 1)..n_communities {
+                    let sb = plekton_metrics::count_to_f64(block_sizes[b]);
+                    acc = (sa * sb).mul_add(bm[a * n_communities + b], acc);
+                }
+            }
+            acc
+        },
+    );
+    if !expected_edges_f.is_finite()
+        || expected_edges_f > plekton_metrics::count_to_f64(crate::sampling::MAX_GENERATED_EDGES)
+    {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "projected cSBM edge count (~{expected_edges_f:.0}) exceeds MAX_GENERATED_EDGES ({})",
+            crate::sampling::MAX_GENERATED_EDGES
+        )));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "expected_edges_f is finite, non-negative, and <= MAX_GENERATED_EDGES"
+    )]
+    Ok((expected_edges_f * 1.15) as usize)
+}
+
 fn sample_csbm_edges(
     config: &CsbmConfig<'_>,
     block_sizes: &[usize],
@@ -750,13 +807,20 @@ fn sample_csbm_edges(
         compute_dc_theta(correction, n_nodes, &labels, &block_nodes, rng)?;
 
     let need_adj = config.p_triangle > 0.0 || config.ensure_connected;
-
+    let reserve_edges = project_csbm_edges(n_nodes, block_sizes, config.b_matrix, p_in, p_out)?;
     let mut edges: Vec<(i64, i64)> = Vec::new();
-    sample_all_blocks(
+    edges.try_reserve(reserve_edges).map_err(|_| {
+        SynthGraphError::GenerationFailed(format!(
+            "cannot allocate buffer for ~{reserve_edges} expected cSBM edges"
+        ))
+    })?;
+    let intra_only = config.b_matrix.is_none() && p_out == 0.0;
+    crate::sampling::sample_all_blocks_inner(
         &block_nodes,
         &theta,
         &block_max_theta,
         use_dc,
+        intra_only,
         |block_a, block_b| {
             config.b_matrix.map_or_else(
                 || if block_a == block_b { p_in } else { p_out },

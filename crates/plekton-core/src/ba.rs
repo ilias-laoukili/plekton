@@ -14,24 +14,12 @@ use crate::{
 
 // Barabási–Albert core
 
-/// Generates a Barabási–Albert preferential-attachment graph.
-///
-/// `m`: edges added per new node (≥ 1).
-/// `m0`: initial clique size (≥ m, < `n_nodes`). A one-node seed (`m0 = 1`,
-/// hence `m = 1`) has no edge to attach to, so node 1 joins node 0 and growth
-/// continues from node 2: with `m = 1` the result is a tree on all `n_nodes`.
-/// Community labels are assigned sequentially: `label[i] = i * n_communities / n_nodes`.
-///
-/// # Errors
-/// Returns [`SynthGraphError`] if the parameters are invalid (e.g. `m0 < m`,
-/// `m0 >= n_nodes`, or `m == 0`).
-pub fn generate_ba_core(
+fn validate_ba_params(
     n_nodes: usize,
     m: usize,
     m0: usize,
     n_communities: usize,
-    seed: Option<u64>,
-) -> Result<SbmCoreResult, SynthGraphError> {
+) -> Result<(), SynthGraphError> {
     if n_nodes == 0 {
         return Err(SynthGraphError::InvalidParameter(
             "n_nodes must be > 0".into(),
@@ -61,6 +49,28 @@ pub fn generate_ba_core(
             "n_communities ({n_communities}) must be ≤ n_nodes ({n_nodes})"
         )));
     }
+    Ok(())
+}
+
+/// Generates a Barabási–Albert preferential-attachment graph.
+///
+/// `m`: edges added per new node (≥ 1).
+/// `m0`: initial clique size (≥ m, < `n_nodes`). A one-node seed (`m0 = 1`,
+/// hence `m = 1`) has no edge to attach to, so node 1 joins node 0 and growth
+/// continues from node 2: with `m = 1` the result is a tree on all `n_nodes`.
+/// Community labels are assigned sequentially: `label[i] = i * n_communities / n_nodes`.
+///
+/// # Errors
+/// Returns [`SynthGraphError`] if the parameters are invalid (e.g. `m0 < m`,
+/// `m0 >= n_nodes`, or `m == 0`).
+pub fn generate_ba_core(
+    n_nodes: usize,
+    m: usize,
+    m0: usize,
+    n_communities: usize,
+    seed: Option<u64>,
+) -> Result<SbmCoreResult, SynthGraphError> {
+    validate_ba_params(n_nodes, m, m0, n_communities)?;
 
     let mut rng = seeded_rng(seed);
 
@@ -76,6 +86,12 @@ pub fn generate_ba_core(
         .checked_mul(m)
         .and_then(|g| seed_edges.checked_add(g))
         .ok_or_else(|| SynthGraphError::GenerationFailed("BA edge count overflows".into()))?;
+    if total_edges > crate::sampling::MAX_GENERATED_EDGES {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "projected BA edge count ({total_edges}) exceeds MAX_GENERATED_EDGES ({})",
+            crate::sampling::MAX_GENERATED_EDGES
+        )));
+    }
     let total_stubs = total_edges
         .checked_mul(2)
         .ok_or_else(|| SynthGraphError::GenerationFailed("BA stub count overflows".into()))?;

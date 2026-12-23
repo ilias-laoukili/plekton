@@ -21,7 +21,7 @@ use std::collections::HashSet;
 
 use plekton_metrics::count_to_f64;
 use rand::Rng;
-use rand_distr::{Distribution, Exp1, Pareto, StandardNormal};
+use rand_distr::{Distribution, Exp1, StandardNormal};
 
 use crate::{
     sampling::{check_size, decode_upper_tri, seeded_rng},
@@ -101,6 +101,49 @@ fn balanced_blocks(n_nodes: usize, n_communities: usize) -> (Vec<usize>, Vec<Vec
     (labels, blocks)
 }
 
+fn build_signal_in_nbrs(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    directed: bool,
+) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
+    let mut in_nbrs: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
+    let mut deg_sum = vec![0.0_f64; n_nodes];
+    for (idx, &(u, v)) in edges.iter().enumerate() {
+        if u == v {
+            continue;
+        }
+        let w = weights.map_or(1.0, |ws| ws[idx]);
+        if directed {
+            in_nbrs[v].push((u, w));
+        } else {
+            in_nbrs[u].push((v, w));
+            in_nbrs[v].push((u, w));
+            deg_sum[u] += w;
+        }
+        deg_sum[v] += w;
+    }
+    if weights.is_some() {
+        for (nbrs, deg) in in_nbrs.iter_mut().zip(deg_sum.iter_mut()) {
+            let max_w = nbrs.iter().map(|&(_, w)| w).fold(0.0_f64, f64::max);
+            if max_w > 0.0 {
+                let scaled_sum: f64 = nbrs.iter().map(|&(_, w)| w / max_w).sum();
+                if scaled_sum > 0.0 && scaled_sum.is_finite() {
+                    for &mut (_, ref mut w) in nbrs.iter_mut() {
+                        *w = (*w / max_w) / scaled_sum;
+                    }
+                    *deg = 1.0;
+                } else {
+                    *deg = 0.0;
+                }
+            } else {
+                *deg = 0.0;
+            }
+        }
+    }
+    (in_nbrs, deg_sum)
+}
+
 /// Generate a graph-coupled multivariate autoregressive signal tensor `(N, T, d)`.
 ///
 /// At `t = 0`, `X_u(0) ~ N(0, I_d)`. For `t = 0..T-1`,
@@ -145,22 +188,10 @@ pub fn generate_coupled_signals_core(
     check_size("signal tensor size n_nodes * n_steps * n_dims", total)?;
 
     // Build incoming neighbour lists for weighted neighbour averaging.
-    let mut in_nbrs: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
-    let mut deg_sum = vec![0.0_f64; n_nodes];
-    for (idx, &(u, v)) in edges.iter().enumerate() {
-        if u == v {
-            continue;
-        }
-        let w = weights.map_or(1.0, |ws| ws[idx]);
-        if directed {
-            in_nbrs[v].push((u, w));
-        } else {
-            in_nbrs[u].push((v, w));
-            in_nbrs[v].push((u, w));
-            deg_sum[u] += w;
-        }
-        deg_sum[v] += w;
-    }
+    // For weighted graphs, pre-normalise each node's incoming weights via max_w so
+    // extreme finite weights (1e308 or 1e-320) never overflow deg_sum or diverge.
+    let (in_nbrs, deg_sum) = build_signal_in_nbrs(n_nodes, edges, weights, directed);
+    let pre_normalised = weights.is_some();
 
     let mut signals_flat = vec![0.0_f64; total];
     let mut rng = seeded_rng(seed);
@@ -177,7 +208,13 @@ pub fn generate_coupled_signals_core(
 
     for t in 1..n_steps {
         for u in 0..n_nodes {
-            let recip_deg = if deg_sum[u] > 0.0 {
+            let recip_deg = if pre_normalised {
+                if deg_sum[u] > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else if deg_sum[u] > 0.0 {
                 1.0 / deg_sum[u]
             } else {
                 0.0
@@ -188,7 +225,9 @@ pub fn generate_coupled_signals_core(
                     for &(v, w) in &in_nbrs[u] {
                         nbr_mean = w.mul_add(prev[v * n_dims + f], nbr_mean);
                     }
-                    nbr_mean *= recip_deg;
+                    if !pre_normalised {
+                        nbr_mean *= recip_deg;
+                    }
                 }
                 let eps: f64 = StandardNormal.sample(&mut rng);
                 let val = noise_std.mul_add(
@@ -429,40 +468,7 @@ fn draw_node_activities(
     let Some(gamma) = activity_exponent else {
         return Ok(vec![rate; n_nodes]);
     };
-    let pareto = Pareto::new(1.0, gamma - 1.0).map_err(|e| {
-        SynthGraphError::InvalidParameter(format!("invalid activity_exponent ({gamma}): {e}"))
-    })?;
-    let mut raw = Vec::with_capacity(n_nodes);
-    let mut max_raw = 0.0_f64;
-    for _ in 0..n_nodes {
-        let x = pareto.sample(rng);
-        if !x.is_finite() || x <= 0.0 {
-            return Err(SynthGraphError::GenerationFailed(
-                "non-finite Pareto activity draw".to_owned(),
-            ));
-        }
-        if x > max_raw {
-            max_raw = x;
-        }
-        raw.push(x);
-    }
-    let scaled_sum: f64 = raw.iter().map(|&x| x / max_raw).sum();
-    if !scaled_sum.is_finite() || scaled_sum <= 0.0 {
-        return Err(SynthGraphError::GenerationFailed(
-            "activity normalization failed".to_owned(),
-        ));
-    }
-    let target_total = rate * count_to_f64(n_nodes);
-    let scale = target_total / scaled_sum;
-    if !scale.is_finite() {
-        return Err(SynthGraphError::GenerationFailed(
-            "activity normalization overflow".to_owned(),
-        ));
-    }
-    for x in &mut raw {
-        *x = (*x / max_raw) * scale;
-    }
-    Ok(raw)
+    crate::sampling::draw_pareto_scaled(n_nodes, rate, gamma, "activity_exponent", rng)
 }
 
 #[allow(
@@ -693,11 +699,7 @@ fn sample_intra_block(
         for idx_a in 0..size {
             for idx_b in (idx_a + 1)..size {
                 let (node_a, node_b) = (nodes[idx_a], nodes[idx_b]);
-                edge_set.insert(if node_a < node_b {
-                    (node_a, node_b)
-                } else {
-                    (node_b, node_a)
-                });
+                edge_set.insert(plekton_kernels::canonical::canon_edge(node_a, node_b));
             }
         }
         return;
@@ -726,11 +728,7 @@ fn sample_intra_block(
             break;
         };
         let (node_a, node_b) = (nodes[row], nodes[col]);
-        edge_set.insert(if node_a < node_b {
-            (node_a, node_b)
-        } else {
-            (node_b, node_a)
-        });
+        edge_set.insert(plekton_kernels::canonical::canon_edge(node_a, node_b));
         pos += 1;
     }
 }
@@ -752,7 +750,7 @@ fn sample_inter_block(
     if p >= 1.0 {
         for &u in block_a {
             for &v in block_b {
-                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                edge_set.insert(plekton_kernels::canonical::canon_edge(u, v));
             }
         }
         return;
@@ -778,7 +776,7 @@ fn sample_inter_block(
         }
         let u = block_a[k / nb];
         let v = block_b[k % nb];
-        edge_set.insert(if u < v { (u, v) } else { (v, u) });
+        edge_set.insert(plekton_kernels::canonical::canon_edge(u, v));
         k += 1;
     }
 }
@@ -978,8 +976,10 @@ pub fn generate_temporal_snapshots_core(
     // Initial snapshot t = 0.
     for c in 0..n_communities {
         sample_intra_block(&blocks[c], p_in, &mut rng, &mut edge_set);
-        for c2 in (c + 1)..n_communities {
-            sample_inter_block(&blocks[c], &blocks[c2], p_out, &mut rng, &mut edge_set);
+        if p_out > 0.0 {
+            for c2 in (c + 1)..n_communities {
+                sample_inter_block(&blocks[c], &blocks[c2], p_out, &mut rng, &mut edge_set);
+            }
         }
     }
     current_edges.extend(edge_set.iter().copied());
@@ -1038,14 +1038,16 @@ pub fn generate_temporal_snapshots_core(
         // Sample newly formed edges per block pair.
         for c in 0..n_communities {
             sample_intra_block(&blocks[c], p_birth_in, &mut rng, &mut edge_set);
-            for c2 in (c + 1)..n_communities {
-                sample_inter_block(
-                    &blocks[c],
-                    &blocks[c2],
-                    p_birth_out,
-                    &mut rng,
-                    &mut edge_set,
-                );
+            if p_birth_out > 0.0 {
+                for c2 in (c + 1)..n_communities {
+                    sample_inter_block(
+                        &blocks[c],
+                        &blocks[c2],
+                        p_birth_out,
+                        &mut rng,
+                        &mut edge_set,
+                    );
+                }
             }
         }
 
@@ -1134,7 +1136,7 @@ pub fn fit_hawkes_params_core(
             "duration must be finite and > 0, got {duration}"
         )));
     }
-    if sources.len() < 4 || n_nodes == 0 {
+    if sources.is_empty() {
         return Ok((0.0, None));
     }
 
@@ -1145,7 +1147,7 @@ pub fn fit_hawkes_params_core(
         )));
     }
     let mut prev_t = t0;
-    let mut per_node: Vec<Vec<f64>> = vec![Vec::new(); n_nodes];
+    let mut per_node: std::collections::HashMap<usize, Vec<f64>> = std::collections::HashMap::new();
     for (&u, &t) in sources.iter().zip(timestamps.iter()) {
         if u >= n_nodes {
             return Err(SynthGraphError::InvalidParameter(format!(
@@ -1168,13 +1170,25 @@ pub fn fit_hawkes_params_core(
                 "timestamp span overflows finite f64 range".to_owned(),
             ));
         }
+        if rel > duration {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "timestamp span ({rel}) exceeds duration ({duration})"
+            )));
+        }
         prev_t = t;
-        per_node[u].push(rel);
+        per_node.entry(u).or_default().push(rel);
+    }
+    if sources.len() < 4 || n_nodes == 0 {
+        return Ok((0.0, None));
     }
 
+    // Compact active nodes only so `hawkes_log_likelihood` never scans empty nodes.
+    let mut active_nodes: Vec<(usize, Vec<f64>)> = per_node.into_iter().collect();
+    active_nodes.sort_unstable_by_key(|&(u, _)| u);
+    let active_series: Vec<Vec<f64>> = active_nodes.into_iter().map(|(_, ts)| ts).collect();
     let mean_rate = (count_to_f64(sources.len()) / (count_to_f64(n_nodes) * duration)).max(1e-6);
     Ok(maximise_hawkes(sources.len(), mean_rate, |eta, decay| {
-        hawkes_log_likelihood(&per_node, duration, eta, decay)
+        hawkes_log_likelihood(&active_series, duration, eta, decay)
     }))
 }
 
@@ -1211,7 +1225,7 @@ pub fn fit_hawkes_params_undirected_core(
             "duration must be finite and > 0, got {duration}"
         )));
     }
-    if edges.len() < 4 || n_nodes == 0 {
+    if edges.is_empty() {
         return Ok((0.0, None));
     }
 
@@ -1222,7 +1236,8 @@ pub fn fit_hawkes_params_undirected_core(
         )));
     }
     let mut prev_t = t0;
-    let mut incident = vec![0_usize; n_nodes];
+    let mut active_map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut active_incident: Vec<usize> = Vec::new();
     let mut events = Vec::with_capacity(edges.len());
     for (&(x, y), &t) in edges.iter().zip(timestamps.iter()) {
         if x >= n_nodes || y >= n_nodes {
@@ -1251,35 +1266,75 @@ pub fn fit_hawkes_params_undirected_core(
                 "timestamp span overflows finite f64 range".to_owned(),
             ));
         }
+        if rel > duration {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "timestamp span ({rel}) exceeds duration ({duration})"
+            )));
+        }
         prev_t = t;
-        incident[x] += 1;
-        incident[y] += 1;
-        events.push((x, y, rel));
+        let lx = *active_map.entry(x).or_insert_with(|| {
+            let id = active_incident.len();
+            active_incident.push(0);
+            id
+        });
+        let ly = *active_map.entry(y).or_insert_with(|| {
+            let id = active_incident.len();
+            active_incident.push(0);
+            id
+        });
+        active_incident[lx] += 1;
+        active_incident[ly] += 1;
+        events.push((lx, ly, rel));
+    }
+    if edges.len() < 4 || n_nodes == 0 {
+        return Ok((0.0, None));
     }
 
     let mean_rate = (count_to_f64(edges.len()) / (count_to_f64(n_nodes) * duration)).max(1e-6);
-    let own_rates: Vec<f64> = incident
+    let inactive_rate = 0.01 * mean_rate;
+    let active_rates: Vec<f64> = active_incident
         .iter()
-        .map(|&count| (count_to_f64(count) / duration - mean_rate).max(0.01 * mean_rate))
+        .map(|&count| (count_to_f64(count) / duration - mean_rate).max(inactive_rate))
         .collect();
+    let n_inactive = n_nodes.saturating_sub(active_rates.len());
+    let total_own_rate: f64 =
+        count_to_f64(n_inactive).mul_add(inactive_rate, active_rates.iter().sum::<f64>());
+    let mut excitation = vec![0.0_f64; active_rates.len()];
+    let mut last = vec![0.0_f64; active_rates.len()];
     Ok(maximise_hawkes(edges.len(), mean_rate, |eta, decay| {
-        undirected_hawkes_log_likelihood(&events, &own_rates, duration, eta, decay)
+        undirected_hawkes_log_likelihood(
+            &events,
+            &active_rates,
+            total_own_rate,
+            duration,
+            eta,
+            decay,
+            &mut excitation,
+            &mut last,
+        )
     }))
 }
 
-/// Log-likelihood of an undirected stream `(x, y, t)` (see
-/// [`fit_hawkes_params_undirected_core`]); `own_rates` are the per-node rates.
+/// Log-likelihood of an undirected stream `(x, y, t)` over compacted active nodes
+/// with reused scratch buffers (zero allocations per likelihood evaluation).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal Hawkes likelihood evaluator with reused scratch buffers"
+)]
 fn undirected_hawkes_log_likelihood(
     events: &[(usize, usize, f64)],
     own_rates: &[f64],
+    total_own_rate: f64,
     duration: f64,
     eta: f64,
     beta: f64,
+    excitation: &mut [f64],
+    last: &mut [f64],
 ) -> f64 {
     let one_minus_eta = 1.0 - eta;
     let alpha = eta * beta;
-    let mut excitation = vec![0.0_f64; own_rates.len()];
-    let mut last = vec![0.0_f64; own_rates.len()];
+    excitation.fill(0.0);
+    last.fill(0.0);
     let mut ll = 0.0_f64;
     let mut tail_sum = 0.0_f64;
     for &(x, y, t) in events {
@@ -1299,7 +1354,7 @@ fn undirected_hawkes_log_likelihood(
         last[y] = t;
         tail_sum -= (-beta * (duration - t).max(0.0)).exp_m1();
     }
-    let baseline = own_rates.iter().sum::<f64>() * one_minus_eta;
+    let baseline = total_own_rate * one_minus_eta;
     ll - baseline.mul_add(duration, eta * tail_sum)
 }
 
@@ -1308,7 +1363,7 @@ fn undirected_hawkes_log_likelihood(
 fn maximise_hawkes(
     n_events: usize,
     mean_rate: f64,
-    log_likelihood: impl Fn(f64, f64) -> f64,
+    mut log_likelihood: impl FnMut(f64, f64) -> f64,
 ) -> (f64, Option<f64>) {
     let ll_poisson = log_likelihood(0.0, mean_rate);
 
@@ -1587,5 +1642,40 @@ mod tests {
         sample_intra_block(&block_a, 1e-17, &mut rng, &mut edge_set);
         sample_inter_block(&block_a, &block_b, 1e-17, &mut rng, &mut edge_set);
         assert!(edge_set.is_empty());
+    }
+
+    #[test]
+    fn coupled_signals_handles_extreme_weights_without_nan() {
+        let edges = [(0, 1), (1, 2), (0, 2)];
+        for w in [1e308_f64, 1e-320_f64] {
+            let weights = [w, w, w];
+            let res = generate_coupled_signals_core(
+                3,
+                &edges,
+                Some(&weights),
+                false,
+                8,
+                2,
+                0.3,
+                0.7,
+                0.1,
+                Some(5),
+            )
+            .unwrap();
+            assert!(
+                res.signals_flat.iter().all(|v| v.is_finite()),
+                "extreme weight {w} produced non-finite signals"
+            );
+        }
+    }
+
+    #[test]
+    fn hawkes_fit_validates_inputs_even_below_four_events_and_rejects_span_overflow() {
+        // Invalid inputs with < 4 events must still error rather than returning (0.0, None).
+        assert!(fit_hawkes_params_core(3, &[5], &[0.0], 1.0).is_err());
+        assert!(fit_hawkes_params_core(3, &[0, 1], &[1.0, 0.5], 1.0).is_err());
+        assert!(fit_hawkes_params_core(3, &[0, 1], &[0.0, 5.0], 1.0).is_err());
+        assert!(fit_hawkes_params_undirected_core(3, &[(1, 1)], &[0.0], 1.0).is_err());
+        assert!(fit_hawkes_params_undirected_core(3, &[(0, 1), (1, 2)], &[0.0, 5.0], 1.0).is_err());
     }
 }
