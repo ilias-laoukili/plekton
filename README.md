@@ -1,18 +1,15 @@
 <div align="center">
-  <p>
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/logo-dark.svg">
-      <img src="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/logo.svg" alt="plekton logo" width="96">
-    </picture>
-  </p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/logo.svg" alt="plekton logo" width="160">
+  </picture>
 
   <h1>plekton</h1>
 
-  <p>Fast synthetic graph generation and sparsification in Rust, with Python bindings.</p>
+  <p>Fast, deterministic synthetic graph generation, estimation, metrics, and sparsification in Rust — zero-copy NumPy bindings, reproducible JSON/NPZ output, and optional PyG, NetworkX, and SciPy interop.</p>
 
   <p>
     <a href="https://github.com/ilias-laoukili/plekton/actions/workflows/ci.yml"><img src="https://github.com/ilias-laoukili/plekton/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://github.com/ilias-laoukili/plekton/actions/workflows/verus.yml"><img src="https://github.com/ilias-laoukili/plekton/actions/workflows/verus.yml/badge.svg" alt="Verus"></a>
     <a href="https://pypi.org/project/plekton/"><img src="https://img.shields.io/pypi/v/plekton" alt="PyPI"></a>
     <a href="https://crates.io/crates/plekton"><img src="https://img.shields.io/crates/v/plekton" alt="crates.io"></a>
     <a href="https://github.com/ilias-laoukili/plekton/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
@@ -20,60 +17,123 @@
   </p>
 </div>
 
-*From Greek πλεκτόν ("woven").* Like crochet — where every stitch depends on local topology and resists naïve mechanization — `plekton` automates the synthesis and sparsification of structured graphs.
+`plekton` synthesizes structured static and temporal graphs, fits generative models from observed networks, measures structural properties, and sparsifies edges — all over one immutable, zero-copy `plekton.Graph` backed by NumPy arrays.
 
-## Quick start
+Named after Greek *πλεκτόν* ("woven") — like crochet, where every stitch depends on local topology and resists naïve mechanization.
 
-Prebuilt wheels cover Linux (x86-64, aarch64), macOS (arm64, x86-64) and Windows (x86-64) on Python ≥ 3.11, with NumPy as the only base dependency:
+---
 
-```bash
-pip install plekton
+## Why `plekton`?
+
+- **Native speed, tiny footprint:** Pure Rust engine with zero-copy NumPy arrays (`16 B/edge`, GIL released on every native call) and prebuilt wheels for Linux, macOS, and Windows (Python ≥ 3.11). NumPy is the only base dependency.
+- **End-to-end synthetic graph workflows:** Static, degree-corrected, attributed, geometric, overlapping, and temporal generators, `fit_* → generate_*` calibration bridges, degree-preserving null models, structural metrics, spectral/disparity sparsification, and leakage-free splits in one coherent API.
+- **Honest metrics, strict inputs:** Undefined or threshold-skipped quantities return `None` — never a fabricated `0.0`. Malformed inputs (self-loops, duplicates, non-positive or non-finite weights, invalid dtypes, and explosive allocations) are rejected immediately instead of silently miscounting.
+- **Reproducible by default:** A fixed `seed` reproduces the exact same graph, labels, features, detections, and sparsified edges across runs and operating systems (`seed=None` draws a seed and records it in `graph.metadata["seed"]`), paired with deterministic `.npz` and canonical JSON (`plekton.graph/v2`) persistence.
+- **Zero dependency bloat:** `import plekton` pulls only NumPy. PyTorch Geometric, NetworkX, SciPy, and PyTorch discrete diffusion remain opt-in extras.
+
+### Scope and limits
+
+- Not a replacement for NetworkX, igraph, or graph-tool for general-purpose graph analytics (shortest paths, flows, centralities, isomorphism, or layout/plotting).
+- `plekton.diffusion` targets small graphs (dense `O(N²)` PyTorch tensors), not million-node networks.
+- `plekton.temporal` covers stationary canonical processes (coupled AR(1) signals, activity-driven + per-source Hawkes events, Markovian dynamic SBM); time-varying node sets `V(t)` and multivariate dyadic Hawkes processes are out of scope for v0.2.
+- `plekton.Graph` represents simple graphs (no self-loops or parallel multi-edges); directed mode is supported where explicitly documented (`mixing_graph`, `EventGraph`, `SnapshotGraph`).
+
+### Sample Output
+
+```text
+>>> graph  = plekton.generate_sbm(1_000, 4, p_in=0.05, p_out=0.002, seed=42)
+>>> scores = sparsify.approx_effective_resistance(graph, seed=42)
+>>> keep   = sparsify.select_mask(graph, scores, "sampled", retention_ratio=0.5, guard="forest", seed=42)
+>>> sparse = graph.edge_subgraph(keep)
+
+graph : Graph(n_nodes=1000, n_edges=7040, labels)
+stats : homophily=0.892  adj_homophily=0.856  transitivity=0.040  components=1
+sparse: Graph(n_nodes=1000, n_edges=3520, labels)  homophily=0.888  components=1
 ```
 
-Optional extras add converters or small-graph diffusion without bloating the base install: `pip install "plekton[scipy]"`, `"plekton[networkx]"`, `"plekton[pyg]"`, `"plekton[diffusion]"`, or `"plekton[all]"`.
+```text
+>>> marriage = plekton.mixing_graph(
+...     600, attributes={"sex": sex, "age": age}, groups=households,
+...     degrees=[1] * 600, max_degree=1,
+...     mixing={"sex": {"within": 0.0}, "age": {"within": 0.8}}, seed=42,
+... )
+
+sex: {'target': 0.0, 'within': 0.0,  'random': 0.5,   'r': -1.0}
+age: {'target': 0.8, 'within': 0.81, 'random': 0.333, 'r': 0.715}
+```
+
+---
+
+## Capabilities
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/capabilities-dark.svg">
+    <img src="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/capabilities.svg" alt="plekton capabilities overview across generation, estimation, metrics, sparsification, temporal views, and workflows" width="800">
+  </picture>
+</p>
+
+> **Honest boundary:** `plekton` focuses on graph synthesis, model fitting, structural evaluation, and edge sparsification — plus `plekton-entity` in Rust for building heterogeneous entity graphs from CSV/TSV/JSONL streams. General-purpose graph algorithms and visualization belong to dedicated tools like NetworkX, igraph, or graph-tool.
+
+---
+
+## Benchmarks & Comparison
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/bench-speed-dark.svg">
+    <img src="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/bench-speed.svg" alt="plekton generation latency and peak memory benchmarks versus NetworkX" width="800">
+  </picture>
+</p>
+
+See [benchmarks/README.md](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/README.md) for methodology, full 100k-node numbers, and reproduction commands.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/comparison-dark.svg">
+    <img src="https://raw.githubusercontent.com/ilias-laoukili/plekton/main/assets/comparison.svg" alt="Comparison of plekton with NetworkX, igraph/graph-tool, and PyTorch Geometric" width="800">
+  </picture>
+</p>
+
+---
+
+## Quick Start
+
+### Install
+
+```bash
+# Base install (NumPy only)
+pip install plekton
+
+# Optional extras
+pip install "plekton[scipy]"       # SciPy CSR/COO interop
+pip install "plekton[networkx]"    # NetworkX conversion
+pip install "plekton[pyg]"         # PyTorch Geometric Data / HeteroData
+pip install "plekton[diffusion]"   # Small-graph discrete diffusion (PyTorch)
+pip install "plekton[all]"         # Everything
+
+# Rust crate
+cargo add plekton
+```
+
+### Generate and sparsify
 
 ```python
 import plekton
-from plekton import sparsify
+from plekton import metrics, sparsify
 
 graph = plekton.generate_sbm(1_000, 4, p_in=0.05, p_out=0.002, seed=42)
 scores = sparsify.approx_effective_resistance(graph, seed=42)
-keep = sparsify.select_mask(graph, scores, "sampled", retention_ratio=0.5, seed=42)
+keep = sparsify.select_mask(
+    graph, scores, "sampled", retention_ratio=0.5, guard="forest", seed=42,
+)
 sparse = graph.edge_subgraph(keep)
-print(f"{graph.n_edges} edges, homophily {graph.metadata['homophily']:.2f}, {sparse.n_edges} kept")
+
+print(graph.n_edges, "->", sparse.n_edges, "edges")
+print("homophily:", round(metrics.homophily(sparse), 3), "components:", metrics.components(sparse))
 ```
 
-Every generator returns a `plekton.Graph`: `n_nodes` nodes and a read-only `(E, 2)` int64 `edges` array listing each undirected edge once (`u < v`), plus optional `labels`, `x`, positive `weights`, and `edge_attrs`; `graph.edge_index` builds the PyG `(2, 2E)` layout on demand, and `graph.save_npz(path)` / `Graph.from_npz(path)` provide deterministic binary persistence. Every metric, fit, null-model, and sparsify function accepts a `Graph` (or an `(E, 2)` array with `n_nodes=`) and rejects malformed inputs instead of silently miscounting.
-
-## Benchmarks
-
-Measured with `python benchmarks/bench.py --quick` on an Apple A18 Pro (Darwin arm64, Python 3.11.17), fresh subprocess per task, median of 3 timed runs after 1 warm-up (SBM rows: K = 5, mean degree 10, homophily 0.75):
-
-| Task | Engine | Nodes | Edges | Median (ms) | Peak RAM (MiB) |
-|---|---|---:|---:|---:|---:|
-| SBM | `plekton` | 10,000 | 49,919 | 3.53 | 36.2 |
-| SBM | `networkx` | 10,000 | 49,658 | 691.81 | 51.1 |
-| DC-SBM (γ = 2.5) | `plekton` | 10,000 | 49,372 | 9.08 | 36.6 |
-| cSBM (F = 32) | `plekton` | 10,000 | 49,919 | 8.51 | 37.6 |
-| BA (m = 5) | `plekton` | 10,000 | 49,985 | 1.29 | 36.8 |
-| `mixing_graph` (2 attributes, degree 6) | `plekton` | 2,000 | 6,000 | 1.64 | 39.0 |
-
-Peak RAM is whole-process `ru_maxrss` (Python interpreter included); NetworkX is the only external engine in the script. See [benchmarks/README.md](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/README.md) to reproduce.
-
-## Features
-
-- **Generation** — sparse SBM, exact degree-corrected DC-SBM (Pareto or fitted θ), attributed cSBM (correlated features, noise models, triangle closing, stitching), Barabási–Albert, multi-attribute `mixing_graph` (IPF, group confinement, clustering rewiring, tie strengths, directed mode), **BTER** (`generate_bter` / `generate_bter_from_fit`, joint degree + clustering-by-degree reproduction), **Hyperbolic S¹/ℍ²** (`generate_hyperbolic`), and **AGM / BIGCLAM** overlapping communities (`generate_agm`, `generate_agm_from_communities`, `generate_overlapping_sbm`). Complexities and algorithms in [docs/models.md](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md).
-- **Estimation (`plekton.fit`)** — method-of-moments DC-SBM fitting (`fit_blockmodel` → `generate_sbm_from_fit`), exact BTER estimation (`fit_bter` → `generate_bter_from_fit`), seeded label propagation, and SLPA overlapping communities (`overlapping_communities` → `generate_agm_from_communities`).
-- **Metrics (`plekton.metrics`)** — edge, node, and degree-adjusted homophily, label informativeness (Platonov et al.), Dirichlet energy (standard & normalized), total effective resistance (Kirchhoff index), attribute mixing (Newman's *r*), local clustering, global transitivity, degree assortativity, components, density, degree summary, two-sample KS distance, and `evaluate_generation`, which compares generated graphs with reference graphs metric by metric (KS, Wasserstein-1, uniqueness, novelty).
-- **Sparsification (`plekton.sparsify`)** — weighted Jacobi-PCG Spielman–Srivastava approximate effective resistance (with convergence diagnostics), true reweighted **spectral sparsification** (`spectral_sparsify` / `spectral_sparsify_weights`, independent & with-replacement), Serrano–Boguñá–Vespignani **disparity filter** (`disparity_filter_mask`, none / Bonferroni / BH), shortest-path metric backbone, and threshold / degree-aware / weighted-sampled selection with `guard="none" | "isolates" | "forest"`.
-- **Null models (`plekton.null`)** — Erdős–Gallai `is_graphical`, simple exact-degree `configuration_model_simple`, Maslov–Sneppen `rewire_degree_preserving`, and Rayon-parallel thread-independent Monte Carlo `null_distribution` (built-in Rust metrics or custom Python callables).
-- **Temporal graphs (`plekton.temporal`)** — three relational views (`SignalGraph` with zero-copy `without_edges()`, `EventGraph` with Perra ADN + exact Ogata-thinned Hawkes events, and `SnapshotGraph` with Markovian dynamic SBM), full `fit_*` → `generate_*_from_fit` bridges for all three views (OLS, Ogata Hawkes MLE, dynamic SBM persistence), inter-view conversions (`slice_time`, `to_snapshot_graph`, `to_static_graph`, `to_event_graph`), and schema-tagged `.npz` persistence.
-- **Small-graph discrete diffusion (`plekton.diffusion`, optional `plekton[diffusion]`)** — DiGress-style `DiscreteGraphDiffusion` in pure PyTorch (deferred `torch` import, labelled & unlabelled variable-size graphs, `weights_only=True` checkpoints); `plekton.metrics.evaluate_generation` scores its samples.
-- **Splits (`plekton.splits`)** — leakage-free group-disjoint splits (binary and multi-class stratified) and chronological splits with interval embargo.
-- **Interop & I/O** — PyTorch Geometric (`pyg`, `hetero`), NetworkX (`nx`), SciPy CSR/COO (`scipy`), canonical JSON (`plekton.graph/v2` via `to_json` / `Graph.from_json`, which also reads the legacy `v1`), deterministic schema-tagged `.npz` (`Graph.save_npz` / `Graph.from_npz`), benchmark `presets`, and parameter `sweep`.
-- **Entity graphs (Rust)** — `plekton-entity` turns CSV/TSV/JSONL records into heterogeneous entity graphs with temporal joins, tumbling windows, DOT, and `plekton.hetero-graph/v1` export.
-
-## Example: multi-attribute mixing
+### Multi-attribute mixing
 
 ```python
 import plekton
@@ -98,27 +158,66 @@ marriage.metadata["mixing"]["sex"]  # {'target': 0.0, 'within': 0.0, 'random': 0
 marriage.metadata["mixing"]["age"]  # within ≈ 0.81 for a target of 0.8 (random: 0.33)
 ```
 
-More recipes (cSBM + PyG, fit → regenerate → sparsify, SLPA + leakage-free splits, SciPy/NetworkX/PyG interop) live in [docs/examples.md](https://github.com/ilias-laoukili/plekton/blob/main/docs/examples.md).
+### Fit from a real graph and regenerate
 
-## Guarantees
+```python
+import plekton
+from plekton import fit, metrics
 
-- **Deterministic** — fixed `seed` reproduces exact graphs and detections via `ChaCha8Rng`, pinned by cross-OS golden tests ([details & scope](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md#determinism)); `seed=None` draws a seed and records it in `graph.metadata["seed"]`.
-- **Lean** — `import plekton` depends only on NumPy; optional converters stay behind extras.
-- **Zero-copy** — canonical edges, labels, and features cross from Rust without copying (16 B/edge; PyG `edge_index` built on demand).
-- **Simple graphs** — SBM, DC-SBM, cSBM, BA, BTER, Hyperbolic, AGM, and configuration-model generators emit simple undirected graphs; `plekton.Graph` refuses self-loops, duplicates, non-positive/non-finite weights, non-finite features, and bad dtypes.
-- **Honest metrics** — undefined or threshold-skipped quantities return `None`, never a fabricated `0.0` ([trade-offs](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md#guarantees-and-trade-offs)).
-- **Formally verified discrete kernels (`plekton-kernels`) & mathematical oracles** — ten combinatorial kernels (upper-triangle pair bijection, `O(N)` Erdős–Gallai graphicability, constructive Havel–Hakimi realization, Maslov–Sneppen double-edge swap, `Guard::Forest` union-find, connected-component counting, `Guard::Isolates` restoration, CSR offsets, overflow-free capacity budgets, and edge canonicalisation) are proven for all `N` (`∀ N`) in [Verus](https://github.com/verus-lang/verus) (Z3, zero `assume`/`admit`/`external_body`/`unsafe`, token-level sync enforced in CI), complemented by independent mathematical/differential/statistical oracles against `numpy.linalg.pinv`, `scipy.sparse.csgraph`, and `networkx` ([details & scope](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md#formal-verification-verus)).
+observed = plekton.generate_sbm(1_000, 4, p_in=0.05, p_out=0.002, seed=42)
+fitted = fit.fit_blockmodel(observed)
+replica = plekton.generate_sbm_from_fit(
+    fitted["n_nodes"],
+    fitted["block_sizes"],
+    fitted["b_matrix"],
+    theta=fitted["theta"],
+    seed=7,
+)
+report = metrics.evaluate_generation([observed], [replica])
+```
 
-## Documentation & Development
+### Temporal graphs
 
-- [Documentation](https://plekton.anamorphlab.com/) — guides, and the Python and Rust API references
+```python
+from plekton import temporal
+
+events = temporal.generate_temporal_events(
+    200, 4, duration=20.0, rate=1.5, homophily=0.8, burstiness=0.4, seed=42,
+)
+snaps = events.to_snapshot_graph(window_size=5.0)
+fitted = temporal.fit_temporal_snapshots(snaps)
+replay = temporal.generate_temporal_snapshots_from_fit(fitted, n_steps=4, seed=7)
+```
+
+More recipes (cSBM + PyG, SLPA overlapping communities, leakage-free splits, SciPy/NetworkX/PyG interop, discrete diffusion) live in [docs/examples.md](https://github.com/ilias-laoukili/plekton/blob/main/docs/examples.md).
+
+---
+
+## Development Setup
+
+```bash
+# Activate repository pre-commit checks
+git config core.hooksPath .githooks
+
+# Rust checks
+cargo fmt --all -- --check
+cargo clippy --workspace --exclude plekton-python --all-targets -- -D warnings
+cargo test --workspace --exclude plekton-python
+
+# Python extension & suite (inside a virtualenv with maturin, pytest, ruff, mypy)
+maturin develop --release
+pytest -q
+```
+
+Documentation and references:
+
+- [Documentation site](https://plekton.anamorphlab.com/) — guides, Python API, and Rust API
 - [Examples](https://github.com/ilias-laoukili/plekton/blob/main/docs/examples.md) — ready-to-run Python recipes
 - [Generative models and scaling](https://github.com/ilias-laoukili/plekton/blob/main/docs/models.md) — definitions, complexities, determinism, and references
-- [JSON Schema reference](https://github.com/ilias-laoukili/plekton/blob/main/docs/json-schema.md) — `generate_from_config` input, `plekton.graph/v2` JSON (and the legacy `v1`), and schema-tagged `.npz` archives
-- [Benchmarks](https://github.com/ilias-laoukili/plekton/blob/main/benchmarks/README.md) — methodology and reproduction commands
-- [Why I wrote plekton](https://ilias.laoukili.com/en/blog/plekton/) — the blog post behind the project
-- [Workspace & contributing guide (AGENTS.md)](https://github.com/ilias-laoukili/plekton/blob/main/AGENTS.md) — crate layout, build/test commands, and engineering invariants
+- [JSON Schema reference](https://github.com/ilias-laoukili/plekton/blob/main/docs/json-schema.md) — `generate_from_config` input, `plekton.graph/v2`, and `.npz` archives
+- [Why I wrote plekton](https://ilias.laoukili.com/en/blog/plekton/) — background and design motivation
+- [Contributing & workspace guide](https://github.com/ilias-laoukili/plekton/blob/main/AGENTS.md) — crate layout, build commands, and invariants
 
 ## License
 
-Apache-2.0 — see [LICENSE](https://github.com/ilias-laoukili/plekton/blob/main/LICENSE).
+Licensed under the [Apache License, Version 2.0](https://github.com/ilias-laoukili/plekton/blob/main/LICENSE).

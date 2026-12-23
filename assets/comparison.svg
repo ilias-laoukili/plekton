@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 372" width="800" height="372" role="img" aria-label="Comparison of plekton with NetworkX, igraph/graph-tool, and PyG">
+  <style>
+    .sans { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+  <rect x="1" y="1" width="798" height="370" rx="12" fill="#FFFFFF" stroke="#E3E3EE" stroke-width="1.2"/>
+  <text x="22" y="34" class="sans" font-size="16" font-weight="600" fill="#1B1B2B">Comparison with existing tools</text>
+  <text x="22" y="53" class="sans" font-size="11.5" fill="#5C5F72">Focused on synthesis, calibration, structural metrics, and sparsification — not general-purpose graph analytics</text>
+  <rect x="234.0" y="70" width="134.0" height="256" rx="9" fill="#F2F6FB" stroke="#E3E3EE" stroke-width="1"/>
+  <text x="22" y="88" class="sans" font-size="11" font-weight="600" fill="#5C5F72">CAPABILITY</text>
+  <text x="246.0" y="88" class="sans" font-size="11.5" font-weight="700" fill="#1B1B2B">plekton</text>
+  <text x="386.0" y="88" class="sans" font-size="11.5" font-weight="600" fill="#5C5F72">NetworkX</text>
+  <text x="518.0" y="88" class="sans" font-size="11.5" font-weight="600" fill="#5C5F72">igraph / graph-tool</text>
+  <text x="672.0" y="88" class="sans" font-size="11.5" font-weight="600" fill="#5C5F72">PyG</text>
+  <text x="22" y="126.0" class="sans" font-size="12" font-weight="500" fill="#1B1B2B">Base install footprint</text>
+  <circle cx="252.0" cy="122.0" r="5.0" fill="#2C3849"/>
+  <text x="264.0" y="126.0" class="sans" font-size="11" font-weight="600" fill="#1B1B2B">NumPy only</text>
+  <circle cx="392.0" cy="122.0" r="5.0" fill="#33567D"/>
+  <text x="404.0" y="126.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Pure Python</text>
+  <circle cx="524.0" cy="122.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.5"/>
+  <path d="M 524.0 117.0 A 5.0 5.0 0 0 0 524.0 127.0 Z" fill="#5C5F72"/>
+  <text x="536.0" y="126.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">C / C++ libs</text>
+  <circle cx="678.0" cy="122.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.5"/>
+  <path d="M 678.0 117.0 A 5.0 5.0 0 0 0 678.0 127.0 Z" fill="#5C5F72"/>
+  <text x="690.0" y="126.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">PyTorch</text>
+  <line x1="22" y1="140" x2="778" y2="140" stroke="#ECECF4" stroke-width="1"/>
+  <text x="22" y="162.0" class="sans" font-size="12" font-weight="500" fill="#1B1B2B">10k-node SBM speed</text>
+  <circle cx="252.0" cy="158.0" r="5.0" fill="#2C3849"/>
+  <text x="264.0" y="162.0" class="sans" font-size="11" font-weight="600" fill="#1B1B2B">7.5 ms</text>
+  <circle cx="392.0" cy="158.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="404.0" y="162.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">1,024 ms</text>
+  <circle cx="524.0" cy="158.0" r="5.0" fill="#33567D"/>
+  <text x="536.0" y="162.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Fast (C/C++)</text>
+  <circle cx="678.0" cy="158.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="690.0" y="162.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">N/A</text>
+  <line x1="22" y1="176" x2="778" y2="176" stroke="#ECECF4" stroke-width="1"/>
+  <text x="22" y="198.0" class="sans" font-size="12" font-weight="500" fill="#1B1B2B">Zero-copy NumPy &amp; replay</text>
+  <circle cx="252.0" cy="194.0" r="5.0" fill="#2C3849"/>
+  <text x="264.0" y="198.0" class="sans" font-size="11" font-weight="600" fill="#1B1B2B">Built-in</text>
+  <circle cx="392.0" cy="194.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="404.0" y="198.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Dict-based</text>
+  <circle cx="524.0" cy="194.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.5"/>
+  <path d="M 524.0 189.0 A 5.0 5.0 0 0 0 524.0 199.0 Z" fill="#5C5F72"/>
+  <text x="536.0" y="198.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Copy / wrap</text>
+  <circle cx="678.0" cy="194.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.5"/>
+  <path d="M 678.0 189.0 A 5.0 5.0 0 0 0 678.0 199.0 Z" fill="#5C5F72"/>
+  <text x="690.0" y="198.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Tensors</text>
+  <line x1="22" y1="212" x2="778" y2="212" stroke="#ECECF4" stroke-width="1"/>
+  <text x="22" y="234.0" class="sans" font-size="12" font-weight="500" fill="#1B1B2B">Spectral &amp; disparity tools</text>
+  <circle cx="252.0" cy="230.0" r="5.0" fill="#2C3849"/>
+  <text x="264.0" y="234.0" class="sans" font-size="11" font-weight="600" fill="#1B1B2B">Built-in</text>
+  <circle cx="392.0" cy="230.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="404.0" y="234.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">External</text>
+  <circle cx="524.0" cy="230.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="536.0" y="234.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">External</text>
+  <circle cx="678.0" cy="230.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="690.0" y="234.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">External</text>
+  <line x1="22" y1="248" x2="778" y2="248" stroke="#ECECF4" stroke-width="1"/>
+  <text x="22" y="270.0" class="sans" font-size="12" font-weight="500" fill="#1B1B2B">Temporal views &amp; fit → gen</text>
+  <circle cx="252.0" cy="266.0" r="5.0" fill="#2C3849"/>
+  <text x="264.0" y="270.0" class="sans" font-size="11" font-weight="600" fill="#1B1B2B">3 views + fit</text>
+  <circle cx="392.0" cy="266.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="404.0" y="270.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Manual</text>
+  <circle cx="524.0" cy="266.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="536.0" y="270.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Manual</text>
+  <circle cx="678.0" cy="266.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="690.0" y="270.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Datasets</text>
+  <line x1="22" y1="284" x2="778" y2="284" stroke="#ECECF4" stroke-width="1"/>
+  <text x="22" y="306.0" class="sans" font-size="12" font-weight="500" fill="#1B1B2B">General analytics &amp; layout</text>
+  <circle cx="252.0" cy="302.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="264.0" y="306.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Non-goal</text>
+  <circle cx="392.0" cy="302.0" r="5.0" fill="#33567D"/>
+  <text x="404.0" y="306.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Authoritative</text>
+  <circle cx="524.0" cy="302.0" r="5.0" fill="#33567D"/>
+  <text x="536.0" y="306.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">Authoritative</text>
+  <circle cx="678.0" cy="302.0" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.5"/>
+  <path d="M 678.0 297.0 A 5.0 5.0 0 0 0 678.0 307.0 Z" fill="#5C5F72"/>
+  <text x="690.0" y="306.0" class="sans" font-size="11" font-weight="400" fill="#5C5F72">GNN layers</text>
+  <circle cx="27.0" cy="350.5" r="5.0" fill="#2C3849"/>
+  <text x="38.0" y="354" class="sans" font-size="10.5" fill="#5C5F72">Built-in / authoritative</text>
+  <circle cx="195.0" cy="350.5" r="5.0" fill="none" stroke="#2C3849" stroke-width="1.5"/>
+  <path d="M 195.0 345.5 A 5.0 5.0 0 0 0 195.0 355.5 Z" fill="#2C3849"/>
+  <text x="206.0" y="354" class="sans" font-size="10.5" fill="#5C5F72">Partial or heavier stack</text>
+  <circle cx="365.0" cy="350.5" r="5.0" fill="none" stroke="#5C5F72" stroke-width="1.4" stroke-opacity="0.7"/>
+  <text x="376.0" y="354" class="sans" font-size="10.5" fill="#5C5F72">External or intentional non-goal</text>
+</svg>
