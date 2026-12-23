@@ -27,13 +27,16 @@ from plekton._graph_io import GraphInput, coerce_graph_json
 from plekton._npz import read_npz_schema, write_npz
 from plekton._plekton import json_to_graph as _json_to_graph
 from plekton._validate import (
-    PKG_VERSION as _PKG_VERSION,
-)
-from plekton._validate import (
+    INT64_MAX,
     check_attr_name,
+    check_uint64_fits_int64,
+    decode_metadata_json,
     read_npz_bool_scalar,
     read_npz_int_scalar,
     read_npz_required,
+)
+from plekton._validate import (
+    PKG_VERSION as _PKG_VERSION,
 )
 from plekton._validate import (
     readonly_view as _readonly,
@@ -76,16 +79,13 @@ def _thaw(value: object) -> object:
     return value
 
 
-_INT64_MAX = int(np.iinfo(np.int64).max)
-
-
 def _check_n_nodes(n_nodes: int) -> int:
     if isinstance(n_nodes, bool):
         msg = "n_nodes must be an integer, not a bool"
         raise TypeError(msg)
     value = operator.index(n_nodes)  # refuses floats with a TypeError
-    if value < 0 or value > _INT64_MAX:
-        msg = f"n_nodes must be in [0, {_INT64_MAX}], got {value}"
+    if value < 0 or value > INT64_MAX:
+        msg = f"n_nodes must be in [0, {INT64_MAX}], got {value}"
         raise ValueError(msg)
     return value
 
@@ -94,9 +94,7 @@ def _check_integer_dtype(arr: np.ndarray, what: str) -> None:
     if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
         msg = f"{what} must hold integer node ids, got dtype {arr.dtype}"
         raise TypeError(msg)
-    if arr.dtype == np.uint64 and arr.size and int(arr.max()) > _INT64_MAX:
-        msg = f"{what} contains value {int(arr.max())} exceeding int64 max ({_INT64_MAX})"
-        raise ValueError(msg)
+    check_uint64_fits_int64(arr, what)
 
 
 def _check_in_range(rows: np.ndarray, n_nodes: int, what: str) -> None:
@@ -138,8 +136,11 @@ def _check_simple(edges: np.ndarray, *, directed: bool) -> None:
             msg = f"arc ({u[i]}, {v[i]}) appears twice (rows {i} and {j})"
             raise ValueError(msg)
         return
-    # Undirected: compare the edges as unordered pairs, so (u, v) and (v, u) collide.
-    repeat = _first_repeat(np.sort(edges, axis=1))
+    # Undirected: compare edges as unordered pairs so (u, v) and (v, u) collide.
+    # When every row is already canonical (u < v), skip copying/sorting rows.
+    reversed_rows = np.flatnonzero(u > v)
+    canonical = edges if reversed_rows.size == 0 else np.sort(edges, axis=1)
+    repeat = _first_repeat(canonical)
     if repeat is not None:
         i, j = repeat
         if u[i] == u[j]:
@@ -151,7 +152,6 @@ def _check_simple(edges: np.ndarray, *, directed: bool) -> None:
                 "A PyG edge_index, transposed or not, is read with Graph.from_edge_index(...)"
             )
         raise ValueError(msg)
-    reversed_rows = np.flatnonzero(u > v)
     if reversed_rows.size:
         i = int(reversed_rows[0])
         msg = (
@@ -208,9 +208,7 @@ def _check_labels(labels: npt.ArrayLike | None, n_nodes: int) -> NDArray[np.int6
     if n_nodes and int(arr.min()) < 0:
         msg = "labels must be non-negative"
         raise ValueError(msg)
-    if arr.dtype == np.uint64 and n_nodes and int(arr.max()) > _INT64_MAX:
-        msg = f"labels contains value {int(arr.max())} exceeding int64 max ({_INT64_MAX})"
-        raise ValueError(msg)
+    check_uint64_fits_int64(arr, "labels")
     out: NDArray[np.int64] = np.ascontiguousarray(arr, dtype=np.int64)
     return out
 
@@ -551,12 +549,15 @@ class Graph:
         edges, labels, x, weights, directed, metadata_json = _json_to_graph(coerce_graph_json(doc))
         metadata: dict[str, Any] = json.loads(metadata_json)
         if x is not None and metadata.get("schema") == "plekton.graph/v1":
-            with np.errstate(over="ignore"):  # an overflow becomes inf, which Graph refuses
+            with np.errstate(over="ignore"):  # overflow becomes inf, refused immediately below
                 x = x.astype(np.float32)
+            if not np.isfinite(x).all():
+                msg = "x must contain only finite values (no NaN or Inf)"
+                raise ValueError(msg)
         n_nodes = int(metadata["n_nodes"])
-        return cls(
+        return trusted_graph(
             edges,
-            n_nodes=n_nodes,
+            n_nodes,
             labels=labels,
             x=x,
             weights=weights,
@@ -580,15 +581,7 @@ class Graph:
                 for key in archive.files
                 if key.startswith("edge_attr__")
             }
-            raw_meta: Any = (
-                json.loads(str(archive["metadata_json"].item()))
-                if "metadata_json" in archive
-                else {}
-            )
-            if not isinstance(raw_meta, dict):
-                msg = f"metadata_json must decode to a dict, got {type(raw_meta).__name__}"
-                raise TypeError(msg)
-            meta: dict[str, Any] = raw_meta
+            meta = decode_metadata_json(archive)
         return cls(
             edges,
             n_nodes=n_nodes,

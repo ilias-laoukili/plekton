@@ -77,14 +77,6 @@ def _resolve_device(device: str) -> _torch.device:
     return torch.device(device)
 
 
-def _check_pos_int(name: str, value: object, *, minimum: int = 1) -> int:
-    return check_int(name, value, minimum=minimum)
-
-
-def _check_pos_float(name: str, value: object) -> float:
-    return check_float(name, value, strictly_positive=True)
-
-
 def _cosine_schedule(n_steps: int, s: float = 0.008) -> tuple[np.ndarray, np.ndarray]:
     """Cosine cumulative retention ``alpha_bar[0..T]`` and per-step ``beta[1..T]``."""
     steps = np.arange(n_steps + 1, dtype=np.float64)
@@ -357,7 +349,7 @@ def _sample_categorical(
     cdf = probs.cumsum(dim=-1)
     cdf[..., -1] = 1.0
     u = torch.rand((*probs.shape[:-1], 1), device=probs.device, generator=generator)
-    return (cdf < u).sum(dim=-1).clamp(max=probs.shape[-1] - 1)
+    return (cdf <= u).sum(dim=-1).clamp(max=probs.shape[-1] - 1)
 
 
 def _tensors_to_graphs(
@@ -437,15 +429,15 @@ class DiscreteGraphDiffusion:
         seed: int | None = None,
     ) -> None:
         """Validate hyperparameters and prepare an unfitted diffusion model."""
-        self.n_steps = _check_pos_int("n_steps", n_steps, minimum=2)
-        self.hidden_dim = _check_pos_int("hidden_dim", hidden_dim, minimum=4)
-        self.n_layers = _check_pos_int("n_layers", n_layers, minimum=1)
-        self.n_heads = _check_pos_int("n_heads", n_heads, minimum=1)
+        self.n_steps = check_int("n_steps", n_steps, minimum=2)
+        self.hidden_dim = check_int("hidden_dim", hidden_dim, minimum=4)
+        self.n_layers = check_int("n_layers", n_layers, minimum=1)
+        self.n_heads = check_int("n_heads", n_heads, minimum=1)
         if self.hidden_dim % self.n_heads != 0:
             msg = f"hidden_dim ({self.hidden_dim}) must be divisible by n_heads ({self.n_heads})"
             raise ValueError(msg)
-        self.max_nodes = _check_pos_int("max_nodes", max_nodes, minimum=2)
-        self.lambda_edge = _check_pos_float("lambda_edge", lambda_edge)
+        self.max_nodes = check_int("max_nodes", max_nodes, minimum=2)
+        self.lambda_edge = check_float("lambda_edge", lambda_edge, strictly_positive=True)
         self.seed = resolve_seed(seed)
 
         self._alpha_bar, self._betas = _cosine_schedule(self.n_steps)
@@ -612,9 +604,9 @@ class DiscreteGraphDiffusion:
         _require_torch()
         import torch  # noqa: PLC0415 - optional extra, deferred until use
 
-        n_epochs = _check_pos_int("epochs", epochs, minimum=1)
-        b_size = _check_pos_int("batch_size", batch_size, minimum=1)
-        lr_val = _check_pos_float("lr", lr)
+        n_epochs = check_int("epochs", epochs, minimum=1)
+        b_size = check_int("batch_size", batch_size, minimum=1)
+        lr_val = check_float("lr", lr, strictly_positive=True)
 
         corpus, label_to_idx = self._validate_corpus(graphs)
         dev = _resolve_device(device)
@@ -751,10 +743,10 @@ class DiscreteGraphDiffusion:
         _require_torch()
         import torch  # noqa: PLC0415 - optional extra, deferred until use
 
-        count = _check_pos_int("n_graphs", n_graphs, minimum=1)
+        count = check_int("n_graphs", n_graphs, minimum=1)
         fixed_n: int | None = None
         if n_nodes is not None:
-            fixed_n = _check_pos_int("n_nodes", n_nodes, minimum=1)
+            fixed_n = check_int("n_nodes", n_nodes, minimum=1)
             if fixed_n > self.max_nodes:
                 msg = f"n_nodes ({fixed_n}) exceeds max_nodes ({self.max_nodes})"
                 raise ValueError(msg)
@@ -909,10 +901,12 @@ class DiscreteGraphDiffusion:
             m_node=m_node,
             label_values=label_values,
         )
+        size_sum = sum(size_probs)
+        edge_sum = sum(m_edge)
         obj._size_values = size_values
-        obj._size_probs = size_probs
-        obj._m_edge = m_edge
-        obj._m_node = m_node
+        obj._size_probs = [p / size_sum for p in size_probs]
+        obj._m_edge = [p / edge_sum for p in m_edge]
+        obj._m_node = None if m_node is None else [p / sum(m_node) for p in m_node]
         obj._label_values = label_values
         n_classes = 0 if obj._label_values is None else len(obj._label_values)
 
@@ -966,15 +960,15 @@ def _validate_loaded_priors(
     if (m_node is None) != (label_values is None):
         msg = "checkpoint m_node and label_values must both be present or both None"
         raise ValueError(msg)
-    if (
-        m_node is not None
-        and label_values is not None
-        and (
+    if m_node is not None and label_values is not None:
+        if any(v < 0 for v in label_values) or len(set(label_values)) != len(label_values):
+            msg = "checkpoint label_values must be unique non-negative integers"
+            raise ValueError(msg)
+        if (
             not m_node
             or len(m_node) != len(label_values)
             or any(not math.isfinite(p) or p < 0.0 for p in m_node)
             or not math.isclose(sum(m_node), 1.0, abs_tol=1e-4)
-        )
-    ):
-        msg = "checkpoint m_node must be a valid probability distribution matching label_values"
-        raise ValueError(msg)
+        ):
+            msg = "checkpoint m_node must be a valid probability distribution matching label_values"
+            raise ValueError(msg)

@@ -75,6 +75,21 @@ def _node_ids(raw_nodes: dict[str, object]) -> dict[str, list[object]]:
 _EDGE_KEYS = ("src_type", "relation", "dst_type", "edge_index")
 
 
+def _edge_triple(edge: dict[str, object]) -> tuple[str, str, str]:
+    """Extract and type-check the ``(src_type, relation, dst_type)`` string triple."""
+    src_type = edge["src_type"]
+    relation = edge["relation"]
+    dst_type = edge["dst_type"]
+    for field, val in (("src_type", src_type), ("relation", relation), ("dst_type", dst_type)):
+        if not isinstance(val, str):
+            msg = f"{SCHEMA} edge {field!r} must be a string, got {type(val).__name__}"
+            raise TypeError(msg)
+    assert isinstance(src_type, str)  # noqa: S101 - verified above
+    assert isinstance(relation, str)  # noqa: S101 - verified above
+    assert isinstance(dst_type, str)  # noqa: S101 - verified above
+    return src_type, relation, dst_type
+
+
 def _edge_block(
     edge: object,
     sizes: dict[str, int],
@@ -87,7 +102,7 @@ def _edge_block(
     if missing:
         msg = f"{SCHEMA} edge entry is missing {', '.join(missing)}"
         raise ValueError(msg)
-    key = (edge["src_type"], edge["relation"], edge["dst_type"])
+    key = _edge_triple(edge)
     try:
         index = np.asarray(edge["edge_index"])
     except ValueError as exc:  # rows of unequal length
@@ -156,7 +171,11 @@ def to_hetero_data(graph: GraphInput, *, require_features: bool = False) -> Hete
         )
         raise ValueError(msg)
 
-    features = document.get("features") or {}
+    raw_features = document.get("features")
+    if raw_features is not None and not isinstance(raw_features, dict):
+        msg = f"{SCHEMA} 'features' must be a mapping, got {type(raw_features).__name__}"
+        raise TypeError(msg)
+    features = raw_features or {}
     stance = features.get("stance")
     if require_features:
         why = features.get("why", "")

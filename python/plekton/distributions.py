@@ -38,22 +38,37 @@ class RealisticFeatureModel:
         if not class_features:
             msg = "class_features must not be empty"
             raise ValueError(msg)
-        dims = {arr.ndim for arr in class_features.values()}
-        if dims != {_FEATURE_DIM_RANK}:
-            msg = "Each class_features array must be 2-D [N_class, F]"
-            raise ValueError(msg)
-        feat_dims = {arr.shape[1] for arr in class_features.values()}
-        if len(feat_dims) != 1:
-            msg = f"All class feature arrays must have the same number of features; got {feat_dims}"
-            raise ValueError(msg)
-        for cid, arr in class_features.items():
+        converted: dict[int, np.ndarray] = {}
+        feat_dim: int | None = None
+        for cid, raw in class_features.items():
+            arr = np.asarray(raw)
+            if arr.dtype == np.bool_ or not (
+                np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+            ):
+                msg = f"Class {cid} feature array must hold real numeric values, got {arr.dtype}"
+                raise TypeError(msg)
+            if arr.ndim != _FEATURE_DIM_RANK:
+                msg = "Each class_features array must be 2-D [N_class, F]"
+                raise ValueError(msg)
             if arr.shape[0] == 0:
                 msg = f"Class {cid} feature array must not be empty"
                 raise ValueError(msg)
-        self.class_features: dict[int, np.ndarray] = {
-            int(k): v.astype(np.float32) for k, v in class_features.items()
-        }
-        self._feat_dim: int = next(iter(self.class_features.values())).shape[1]
+            if feat_dim is None:
+                feat_dim = int(arr.shape[1])
+            elif arr.shape[1] != feat_dim:
+                msg = (
+                    "All class feature arrays must have the same number of features; "
+                    f"got {feat_dim} and {arr.shape[1]}"
+                )
+                raise ValueError(msg)
+            with np.errstate(over="ignore"):
+                cast = np.ascontiguousarray(arr, dtype=np.float32)
+            if not np.isfinite(cast).all():
+                msg = f"Class {cid} feature array must contain only finite float32 values"
+                raise ValueError(msg)
+            converted[int(cid)] = cast
+        self.class_features: dict[int, np.ndarray] = converted
+        self._feat_dim: int = feat_dim if feat_dim is not None else 0
         self._class_ids: list[int] = sorted(self.class_features.keys())
 
     @property

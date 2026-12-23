@@ -263,7 +263,49 @@ def _degeneracy_problems(
                     f"{_SPLIT_NAMES[s]} positive prior {prior:.2%} is {ratio:.1f}x the "
                     f"corpus rate {global_prior:.2%}",
                 )
+            if global_prior < 1.0:
+                neg_global = 1.0 - global_prior
+                neg_prior = 1.0 - prior if raw_prior is not None else 0.0
+                neg_ratio = neg_prior / neg_global
+                if (
+                    neg_prior <= 0.0
+                    or neg_ratio > prior_tolerance
+                    or neg_ratio < 1.0 / prior_tolerance
+                ):
+                    problems.append(
+                        f"{_SPLIT_NAMES[s]} negative prior {neg_prior:.2%} is {neg_ratio:.1f}x the "
+                        f"corpus rate {neg_global:.2%}",
+                    )
     return problems
+
+
+def _rescue_empty_multiclass(
+    masks: list[np.ndarray],
+    counts: list[int],
+    active: list[int],
+    groups: dict[str, list[int]],
+    group_split: dict[str, int],
+) -> None:
+    min_donor_groups = 2
+    for split in active:
+        if counts[split]:
+            continue
+        donors = [
+            (s, [k for k, assigned in group_split.items() if assigned == s])
+            for s in active
+            if s != split
+        ]
+        viable = [(s, ks) for s, ks in donors if len(ks) >= min_donor_groups]
+        if not viable:
+            continue
+        donor, donor_keys = max(viable, key=lambda item: counts[item[0]])
+        smallest = min(donor_keys, key=lambda k: len(groups[k]))
+        idx = groups[smallest]
+        masks[donor][idx] = False
+        counts[donor] -= len(idx)
+        masks[split][idx] = True
+        counts[split] += len(idx)
+        group_split[smallest] = split
 
 
 def _pack_multiclass(
@@ -284,7 +326,8 @@ def _pack_multiclass(
     targets = [f * n for f in fracs]
     class_counts = np.zeros((_N_SPLITS, n_classes), dtype=float)
     class_targets = np.array([f * total_per_class for f in fracs], dtype=float)
-    denom = np.maximum(class_targets, 1.0)
+    # Use unfloored positive targets so smaller active splits (e.g. val) compete fairly.
+    denom = np.where(class_targets > 0.0, class_targets, 1.0)
 
     group_hists = {k: np.bincount(inv[idx], minlength=n_classes) for k, idx in groups.items()}
     rng = np.random.default_rng(seed)
@@ -292,6 +335,7 @@ def _pack_multiclass(
     rng.shuffle(keys)
     keys.sort(key=lambda k: -len(groups[k]))
 
+    group_split: dict[str, int] = {}
     for key in keys:
         idx = groups[key]
         hist = group_hists[key]
@@ -314,7 +358,9 @@ def _pack_multiclass(
         masks[best][idx] = True
         counts[best] += len(idx)
         class_counts[best] += hist
+        group_split[key] = best
 
+    _rescue_empty_multiclass(masks, counts, active, groups, group_split)
     return masks
 
 
@@ -394,7 +440,7 @@ def grouped_split(
     """
     _validate_fracs(fracs)
     _validate_tolerances(size_tolerance, prior_tolerance)
-    if not group_keys:
+    if len(group_keys) == 0:
         msg = "group_keys must not be empty"
         raise ValueError(msg)
 
@@ -473,6 +519,9 @@ def _validate_temporal_inputs(
     if not np.isfinite(ends).all():
         msg = "end_timestamps must all be finite"
         raise ValueError(msg)
+    if (ends < starts).any():
+        msg = "end_timestamps must be >= timestamps for every record"
+        raise ValueError(msg)
     return starts, ends
 
 
@@ -526,6 +575,11 @@ def temporal_split(
         size_tolerance,
     )
     n = starts.size
+    if labels is not None:
+        lbl_arr = np.asarray(labels)
+        if lbl_arr.ndim != 1 or lbl_arr.shape[0] != n:
+            msg = f"labels must be 1-D with {n} entries; got shape {lbl_arr.shape}"
+            raise ValueError(msg)
 
     order = np.argsort(starts, kind="stable")
     sorted_starts = starts[order]

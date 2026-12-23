@@ -28,6 +28,7 @@ import numpy as np
 from plekton._graph import Graph, as_graph, check_weights, trusted_graph
 from plekton._plekton import sparsify as _ext
 from plekton._seed import resolve_seed
+from plekton._validate import check_int
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import numpy.typing as npt
@@ -43,9 +44,21 @@ __all__ = [
 ]
 
 
-def _f64(values: npt.ArrayLike) -> np.ndarray:
-    """Coerce a per-edge score/distance vector to contiguous ``float64``."""
-    return np.ascontiguousarray(values, dtype=np.float64)
+_NDIM_2 = 2
+
+
+def _f64(values: npt.ArrayLike, *, name: str = "scores") -> np.ndarray:
+    """Validate and coerce a 1-D real numeric vector to contiguous ``float64``."""
+    arr = np.asarray(values)
+    if arr.dtype == np.bool_ or not (
+        np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+    ):
+        msg = f"{name} must hold real numeric values, got dtype {arr.dtype}"
+        raise TypeError(msg)
+    if arr.ndim != 1:
+        msg = f"{name} must be a 1-D array, got shape {arr.shape}"
+        raise ValueError(msg)
+    return np.ascontiguousarray(arr, dtype=np.float64)
 
 
 def _warn_unconverged(
@@ -84,7 +97,24 @@ def similarity_scores(
         if source is None:
             msg = "sparsify.similarity_scores: feature_cosine needs features; the graph has no x"
             raise ValueError(msg)
-        feats = np.ascontiguousarray(source, dtype=np.float32)
+        raw_feats = np.asarray(source)
+        if raw_feats.dtype == np.bool_ or not (
+            np.issubdtype(raw_feats.dtype, np.floating)
+            or np.issubdtype(raw_feats.dtype, np.integer)
+        ):
+            msg = (
+                "sparsify.similarity_scores: features must hold real numeric values, "
+                f"got dtype {raw_feats.dtype}"
+            )
+            raise TypeError(msg)
+        if raw_feats.ndim != _NDIM_2:
+            msg = (
+                "sparsify.similarity_scores: features must be a 2-D (n_nodes, F) matrix, "
+                f"got shape {raw_feats.shape}"
+            )
+            raise ValueError(msg)
+        with np.errstate(over="ignore"):
+            feats = np.ascontiguousarray(raw_feats, dtype=np.float32)
         if not np.isfinite(feats).all():
             msg = "sparsify.similarity_scores: features must contain only finite values"
             raise ValueError(msg)
@@ -149,6 +179,8 @@ def approx_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL 
     When ``return_diagnostics=False``, emits a ``RuntimeWarning`` if any PCG
     column did not converge within ``max_cg_iters``.
     """
+    iters = check_int("max_cg_iters", max_cg_iters, minimum=1)
+    dim = None if max_dim is None else check_int("max_dim", max_dim, minimum=1)
     g = as_graph(graph, n_nodes, caller="sparsify.approx_effective_resistance")
     w = g.weights if weights is None else check_weights(weights, g.n_edges)
     scores, total_er, converged, unconverged, max_iters, k = (
@@ -158,8 +190,8 @@ def approx_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL 
             w,
             epsilon,
             resolve_seed(seed),
-            max_dim,
-            max_cg_iters,
+            dim,
+            iters,
             cg_tol,
         )
     )
@@ -176,7 +208,7 @@ def approx_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL 
             "sparsify.approx_effective_resistance",
             unconverged_cols=unconverged,
             projection_dim=k,
-            max_cg_iters=max_cg_iters,
+            max_cg_iters=iters,
         )
     return scores
 
@@ -217,16 +249,18 @@ def select_mask(  # noqa: PLR0913 - the graph, the score, and the selection poli
       connected components. May exceed ``retention_ratio`` when the requested
       budget is smaller than ``n_nodes - n_components``.
     """
+    min_deg = check_int("min_per_node", min_per_node, minimum=0)
+    resolved_seed = resolve_seed(seed) if (strategy == "sampled" or seed is not None) else 0
     g = as_graph(graph, n_nodes, caller="sparsify.select_mask")
     return _ext.select_mask(
         g.edges,
         g.n_nodes,
-        _f64(scores),
+        _f64(scores, name="scores"),
         strategy,
         retention_ratio,
         keep_lowest,
-        min_per_node,
-        resolve_seed(seed),
+        min_deg,
+        resolved_seed,
         guard,
     )
 
@@ -290,9 +324,9 @@ def spectral_sparsify_weights(  # noqa: PLR0913 - spectral mode + JL/PCG control
     ``n_samples`` (``mode="with_replacement"``) must be at least 1 and at most
     the larger of ``10**8`` and the edge count.
     """
-    if n_samples is not None and n_samples < 1:
-        msg = f"n_samples must be >= 1, got {n_samples}"
-        raise ValueError(msg)
+    samples = None if n_samples is None else check_int("n_samples", n_samples, minimum=1)
+    iters = check_int("max_cg_iters", max_cg_iters, minimum=1)
+    dim = None if max_dim is None else check_int("max_dim", max_dim, minimum=1)
     g = as_graph(graph, n_nodes, caller="sparsify.spectral_sparsify_weights")
     w = g.weights if weights is None else check_weights(weights, g.n_edges)
     mask, kept_weights, converged, unconverged, max_iters, k = _ext.spectral_sparsify(
@@ -301,11 +335,11 @@ def spectral_sparsify_weights(  # noqa: PLR0913 - spectral mode + JL/PCG control
         w,
         retention_ratio,
         mode,
-        n_samples,
+        samples,
         epsilon,
         resolve_seed(seed),
-        max_dim,
-        max_cg_iters,
+        dim,
+        iters,
         cg_tol,
     )
     if return_diagnostics:
@@ -324,7 +358,7 @@ def spectral_sparsify_weights(  # noqa: PLR0913 - spectral mode + JL/PCG control
             "sparsify.spectral_sparsify_weights",
             unconverged_cols=unconverged,
             projection_dim=k,
-            max_cg_iters=max_cg_iters,
+            max_cg_iters=iters,
         )
     return mask, kept_weights
 
@@ -465,7 +499,7 @@ def metric_backbone_mask(
     return _ext.metric_backbone_mask(
         g.edges,
         g.n_nodes,
-        _f64(distances),
+        _f64(distances, name="distances"),
         epsilon,
         distances_are_similarity,
         similarity_transform,

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.lib import format as np_format
 
-from plekton._validate import check_attr_name
+from plekton._validate import check_attr_name, read_npz_str_scalar
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -69,7 +69,7 @@ def read_npz_schema(archive: Mapping[str, np.ndarray], expected: str) -> None:
     if "plekton_schema" not in archive:
         msg = f"missing 'plekton_schema' header in .npz archive (expected {expected!r})"
         raise ValueError(msg)
-    schema = str(archive["plekton_schema"].item())
+    schema = read_npz_str_scalar(archive, "plekton_schema")
     if schema != expected:
         msg = f"unsupported .npz schema {schema!r}; expected {expected!r}"
         raise ValueError(msg)

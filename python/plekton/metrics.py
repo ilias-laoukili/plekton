@@ -20,7 +20,6 @@ and generated (by any generator), and compares them metric by metric.
 
 from __future__ import annotations
 
-import math
 import warnings
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -28,6 +27,8 @@ import numpy as np
 
 from plekton._graph import Graph, as_graph, check_weights, node_labels
 from plekton._plekton import metrics as _ext
+from plekton._seed import resolve_seed
+from plekton._validate import check_float, check_int
 from plekton.sparsify import approx_effective_resistance as _approx_er
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -212,18 +213,11 @@ def total_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL &
     """
     g = as_graph(graph, n_nodes, caller="metrics.total_effective_resistance")
     w = g.weights if weights is None else check_weights(weights, g.n_edges)
-    if not math.isfinite(epsilon) or epsilon <= 0.0:
-        msg = f"epsilon must be a finite number > 0, got {epsilon}"
-        raise ValueError(msg)
-    if not math.isfinite(cg_tol) or cg_tol <= 0.0:
-        msg = f"cg_tol must be a finite number > 0, got {cg_tol}"
-        raise ValueError(msg)
-    if max_cg_iters < 1:
-        msg = f"max_cg_iters must be >= 1, got {max_cg_iters}"
-        raise ValueError(msg)
-    if max_dim is not None and max_dim < 1:
-        msg = f"max_dim must be >= 1, got {max_dim}"
-        raise ValueError(msg)
+    eps = check_float("epsilon", epsilon, strictly_positive=True)
+    tol = check_float("cg_tol", cg_tol, strictly_positive=True)
+    iters = check_int("max_cg_iters", max_cg_iters, minimum=1)
+    dim = None if max_dim is None else check_int("max_dim", max_dim, minimum=1)
+    resolved = resolve_seed(seed)
 
     # Disconnected graphs and graphs with < 2 nodes have undefined / infinite R_tot;
     # short-circuit in O(V + E) so we never waste JL+CG work or emit spurious warnings.
@@ -241,11 +235,11 @@ def total_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL &
     _, diag = _approx_er(
         g,
         weights=w,
-        epsilon=epsilon,
-        seed=seed,
-        max_dim=max_dim,
-        max_cg_iters=max_cg_iters,
-        cg_tol=cg_tol,
+        epsilon=eps,
+        seed=resolved,
+        max_dim=dim,
+        max_cg_iters=iters,
+        cg_tol=tol,
         return_diagnostics=True,
     )
     val: float | None = diag["total_effective_resistance"]
@@ -255,7 +249,7 @@ def total_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL &
         msg = (
             "metrics.total_effective_resistance: Jacobi-preconditioned CG did not converge on "
             f"{diag['unconverged_cols']}/{diag['projection_dim']} projected columns within "
-            f"max_cg_iters={max_cg_iters}; raise max_cg_iters or pass return_diagnostics=True"
+            f"max_cg_iters={iters}; raise max_cg_iters or pass return_diagnostics=True"
         )
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return val

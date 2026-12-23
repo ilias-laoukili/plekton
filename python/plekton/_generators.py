@@ -69,10 +69,12 @@ def generate_sbm(
     draws Pareto degree weights. Returns an undirected ``Graph`` with
     ``labels`` and ``metadata = {"homophily", "seed"}``.
     """
+    n = _check_int("n_nodes", n_nodes, minimum=0)
+    k = _check_int("n_communities", n_communities, minimum=0)
     used = resolve_seed(seed)
     edges, labels, homophily = _ext.generate_sbm(
-        n_nodes,
-        n_communities,
+        n,
+        k,
         p_in,
         p_out,
         theta_exponent,
@@ -80,7 +82,7 @@ def generate_sbm(
     )
     return trusted_graph(
         edges,
-        n_nodes,
+        n,
         labels=labels,
         metadata=_metadata(homophily, used),
     )
@@ -99,19 +101,24 @@ def generate_sbm_from_fit(
     Takes the output of :func:`plekton.fit.fit_blockmodel`. Returns an undirected
     ``Graph`` with ``labels`` and ``metadata = {"homophily", "seed"}``.
     """
+    n = _check_int("n_nodes", n_nodes, minimum=0)
+    sizes = [_check_int("block_sizes", s, minimum=0) for s in block_sizes]
     used = resolve_seed(seed)
     b = np.ascontiguousarray(b_matrix, dtype=np.float64)
+    if b.ndim != _NDIM_2:
+        msg = f"b_matrix must be a 2D (K, K) matrix, got shape {b.shape}"
+        raise ValueError(msg)
     weights = None if theta is None else np.ascontiguousarray(theta, dtype=np.float64)
     edges, labels, homophily = _ext.generate_sbm_from_fit(
-        n_nodes,
-        list(block_sizes),
+        n,
+        sizes,
         b,
         weights,
         used,
     )
     return trusted_graph(
         edges,
-        n_nodes,
+        n,
         labels=labels,
         metadata=_metadata(homophily, used),
     )
@@ -131,11 +138,15 @@ def generate_ba(
     sequential blocks of ``n_nodes / n_communities`` nodes. Returns an undirected
     ``Graph`` with ``labels`` and ``metadata = {"homophily", "seed"}``.
     """
+    n = _check_int("n_nodes", n_nodes, minimum=0)
+    m_val = _check_int("m", m, minimum=0)
+    m0_val = None if m0 is None else _check_int("m0", m0, minimum=0)
+    k = _check_int("n_communities", n_communities, minimum=0)
     used = resolve_seed(seed)
-    edges, labels, homophily = _ext.generate_ba(n_nodes, m, m0, n_communities, used)
+    edges, labels, homophily = _ext.generate_ba(n, m_val, m0_val, k, used)
     return trusted_graph(
         edges,
-        n_nodes,
+        n,
         labels=labels,
         metadata=_metadata(homophily, used),
     )
@@ -169,13 +180,16 @@ def generate_csbm(  # noqa: PLR0913 - the cSBM keyword surface, one argument per
     ``labels``, ``x`` (float32 ``(n_nodes, feat_dim)``) and
     ``metadata = {"homophily", "seed"}``.
     """
+    n = _check_int("n_nodes", n_nodes, minimum=0)
+    k = _check_int("n_communities", n_communities, minimum=0)
+    f_dim = _check_int("feat_dim", feat_dim, minimum=0)
     used = resolve_seed(seed)
     edges, x, labels, effective_h = _ext.generate_csbm(
-        n_nodes,
-        n_communities,
+        n,
+        k,
         homophily,
         avg_degree,
-        feat_dim,
+        f_dim,
         mu,
         feature_dist,
         None if class_weights is None else list(class_weights),
@@ -192,7 +206,7 @@ def generate_csbm(  # noqa: PLR0913 - the cSBM keyword surface, one argument per
     )
     return trusted_graph(
         edges,
-        n_nodes,
+        n,
         labels=labels,
         x=x,
         metadata=_metadata(effective_h, used),

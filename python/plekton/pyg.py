@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 
-from plekton._graph import Graph
+from plekton._graph import Graph, require_plain_edges
 
 if TYPE_CHECKING:
     from plekton._graph_io import GraphInput
@@ -44,13 +44,12 @@ def to_pyg(graph: Graph | GraphInput, *, drop_edge_attrs: bool = False) -> Data:
     and ``edge_weight`` when ``weights`` are present.
     """
     if isinstance(graph, Graph):
-        if graph.edge_attrs and not drop_edge_attrs:
-            names = ", ".join(sorted(graph.edge_attrs))
-            msg = (
-                f"to_pyg does not carry edge attributes ({names}); pass "
-                "drop_edge_attrs=True to convert without them"
-            )
-            raise ValueError(msg)
+        require_plain_edges(
+            graph,
+            target="to_pyg",
+            verb="convert",
+            drop_edge_attrs=drop_edge_attrs,
+        )
         parsed = graph
     else:
         parsed = Graph.from_json(graph)
@@ -67,15 +66,22 @@ def to_pyg(graph: Graph | GraphInput, *, drop_edge_attrs: bool = False) -> Data:
     if parsed.labels is not None:
         data.y = torch.from_numpy(parsed.labels.copy())
     if parsed.weights is not None:
-        w = (
-            parsed.weights.copy()
-            if parsed.directed
-            else np.concatenate((parsed.weights, parsed.weights))
-        )
+        with np.errstate(over="ignore", under="ignore"):
+            w_f32 = np.ascontiguousarray(parsed.weights, dtype=np.float32)
+        if not (np.isfinite(w_f32).all() and (w_f32 > 0.0).all()):
+            msg = (
+                "to_pyg: edge weights overflowed or underflowed to non-positive/non-finite float32"
+            )
+            raise ValueError(msg)
+        w = w_f32.copy() if parsed.directed else np.concatenate((w_f32, w_f32))
         data.edge_weight = torch.from_numpy(w)
     if parsed.x is not None:
         # Copy when read-only so torch.from_numpy never warns or aliases immutable Graph.x.
-        x_arr = np.ascontiguousarray(parsed.x, dtype=np.float32)
+        with np.errstate(over="ignore"):
+            x_arr = np.ascontiguousarray(parsed.x, dtype=np.float32)
+        if not np.isfinite(x_arr).all():
+            msg = "to_pyg: node features x overflowed to non-finite float32"
+            raise ValueError(msg)
         if not x_arr.flags.writeable:
             x_arr = x_arr.copy()
         data.x = torch.from_numpy(x_arr)

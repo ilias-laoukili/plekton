@@ -31,13 +31,13 @@ import numpy as np
 
 from plekton._generators import HOMOPHILY_WITHOUT_EDGES
 from plekton._graph import (
-    _INT64_MAX,
     Graph,
     require_plain_edges,
     require_undirected_plain,
     thaw_metadata,
 )
-from plekton._graph_io import GraphInput, coerce_graph_dict
+from plekton._graph_io import GraphInput, coerce_graph_json
+from plekton._validate import INT64_MAX
 from plekton._validate import PKG_VERSION as _PKG_VERSION
 
 # The reason the Rust JSON writer records for a graph without nodes, word for word.
@@ -127,17 +127,25 @@ def to_networkx(
             drop_edge_attrs=drop_edge_attrs,
         )
 
-    doc = coerce_graph_dict(graph)
-    parsed = Graph.from_json(doc)
+    doc: dict[str, Any] | None
+    if isinstance(graph, dict):
+        doc = graph
+        parsed = Graph.from_json(doc)
+    else:
+        raw = coerce_graph_json(graph)
+        parsed = Graph.from_json(raw)
+        doc = json.loads(raw) if ('"original_id"' in raw or "\\u" in raw) else None
     out = _graph_to_networkx(
         parsed,
         directed=directed,
         drop_edge_attrs=drop_edge_attrs,
     )
-    for node in doc.get("nodes", []):
-        original_id = node.get("original_id")
-        if original_id is not None:
-            out.nodes[int(node["id"])]["original_id"] = original_id
+    if doc is not None:
+        raw_nodes: Any = doc.get("nodes", [])
+        for node in raw_nodes:
+            original_id = node.get("original_id")
+            if original_id is not None:
+                out.nodes[int(node["id"])]["original_id"] = original_id
     return out
 
 
@@ -209,9 +217,9 @@ def _parse_community(attrs: dict[str, Any]) -> tuple[int, bool]:
     if community < 0:
         msg = f"networkx_to_json: community must be >= 0, got {community}"
         raise ValueError(msg)
-    if community > _INT64_MAX:
+    if community > INT64_MAX:
         # plekton reads labels as int64: a larger one would make the file unreadable.
-        msg = f"networkx_to_json: community must be <= {_INT64_MAX} (int64), got {community}"
+        msg = f"networkx_to_json: community must be <= {INT64_MAX} (int64), got {community}"
         raise ValueError(msg)
     return community, True
 

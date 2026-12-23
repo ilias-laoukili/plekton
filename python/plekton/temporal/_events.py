@@ -18,25 +18,25 @@ from plekton._seed import resolve_seed
 from plekton._validate import (
     PKG_VERSION,
     check_attr_name,
+    check_float,
+    check_int,
     check_uint64_fits_int64,
+    decode_metadata_json,
     read_npz_bool_scalar,
     read_npz_int_scalar,
     read_npz_required,
+    readonly_view,
 )
 from plekton.temporal._common import (
     EVENT_GRAPH_SCHEMA,
     NDIM_2,
     aggregate_edges,
     check_event_edges,
-    check_float_param,
-    check_int_param,
     check_node_labels_1d,
     check_slice_bound,
     check_times,
-    decode_metadata_json,
     reject_mutation,
     ro_store,
-    ro_view,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -52,7 +52,12 @@ def _check_event_ids(event_ids: npt.ArrayLike | None, n_events: int) -> NDArray[
     if event_ids is None:
         return np.arange(n_events, dtype=np.int64)
     raw_ids = np.asarray(event_ids)
-    if raw_ids.ndim == 1 and raw_ids.size == 0 and not isinstance(event_ids, np.ndarray):
+    if (
+        raw_ids.ndim == 1
+        and raw_ids.size == 0
+        and n_events == 0
+        and not isinstance(event_ids, np.ndarray)
+    ):
         return np.empty(0, dtype=np.int64)
     if raw_ids.dtype == np.bool_ or not np.issubdtype(raw_ids.dtype, np.integer):
         msg = f"event_ids must hold integer values, got dtype {raw_ids.dtype}"
@@ -124,7 +129,7 @@ class EventGraph:
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
         """Create an :class:`EventGraph` with validated non-decreasing timestamps and unique ids."""
-        n = check_int_param("n_nodes", n_nodes, minimum=0)
+        n = check_int("n_nodes", n_nodes, minimum=0)
         if not isinstance(directed, bool):
             msg = f"directed must be a bool, got {type(directed).__name__}"
             raise TypeError(msg)
@@ -277,10 +282,8 @@ class EventGraph:
         t_end: float | None,
     ) -> tuple[float, float]:
         """Return the checked ``[t0, t1]`` range, refused above ``MAX_SNAPSHOTS`` windows."""
-        t0 = (
-            float(self._timestamps[0]) if t_start is None else check_float_param("t_start", t_start)
-        )
-        t1 = float(self._timestamps[-1]) if t_end is None else check_float_param("t_end", t_end)
+        t0 = float(self._timestamps[0]) if t_start is None else check_float("t_start", t_start)
+        t1 = float(self._timestamps[-1]) if t_end is None else check_float("t_end", t_end)
         if t1 < t0:
             msg = f"invalid window range [{t0}, {t1}]"
             raise ValueError(msg)
@@ -319,11 +322,11 @@ class EventGraph:
             _trusted_snapshot_graph,
         )
 
-        win = check_float_param("window_size", window_size)
+        win = check_float("window_size", window_size)
         if win <= 0.0:
             msg = f"window_size must be finite and > 0, got {window_size}"
             raise ValueError(msg)
-        stride = win if step is None else check_float_param("step", step)
+        stride = win if step is None else check_float("step", step)
         if stride <= 0.0:
             msg = f"step must be finite and > 0, got {step}"
             raise ValueError(msg)
@@ -348,10 +351,11 @@ class EventGraph:
         weight_chunks: list[NDArray[np.float64]] = []
         offsets: list[int] = [0]
 
+        tol = min(1e-6 * stride, 1e-12 * max(abs(t0), abs(t1), stride))
         k = 0
         while True:
             w_lo = t0 + k * stride
-            if k > 0 and w_lo >= t1:
+            if k > 0 and (w_lo >= t1 - tol if win >= stride else w_lo > t1 + tol):
                 break
             if starts_t and w_lo <= starts_t[-1]:
                 msg = (
@@ -361,14 +365,14 @@ class EventGraph:
                 raise ValueError(msg)
             next_lo = t0 + (k + 1) * stride
             w_hi = next_lo if tumbling else (w_lo + win)
-            is_last = next_lo >= t1
+            is_last = next_lo >= t1 - tol if win >= stride else next_lo > t1 + tol
             lo_idx = int(np.searchsorted(self._timestamps, w_lo, side="left"))
-            if is_last and w_hi >= t1:
+            if is_last and w_hi >= t1 - tol:
                 hi_idx = int(np.searchsorted(self._timestamps, t1, side="right"))
             else:
                 hi_bound = min(w_hi, t1) if t_end is not None else w_hi
                 hi_side: Literal["left", "right"] = (
-                    "right" if (t_end is not None and w_hi >= t1) else "left"
+                    "right" if (t_end is not None and w_hi >= t1 - tol) else "left"
                 )
                 hi_idx = int(np.searchsorted(self._timestamps, hi_bound, side=hi_side))
             hi_idx = max(hi_idx, lo_idx)
@@ -485,19 +489,19 @@ def _trusted_event_graph(
 ) -> EventGraph:
     obj = EventGraph.__new__(EventGraph)
     object.__setattr__(obj, "_n_nodes", n_nodes)
-    object.__setattr__(obj, "_event_ids", ro_view(event_ids))
-    object.__setattr__(obj, "_edges", ro_view(edges))
-    object.__setattr__(obj, "_timestamps", ro_view(timestamps))
+    object.__setattr__(obj, "_event_ids", readonly_view(event_ids))
+    object.__setattr__(obj, "_edges", readonly_view(edges))
+    object.__setattr__(obj, "_timestamps", readonly_view(timestamps))
     object.__setattr__(
         obj,
         "_event_attrs",
-        freeze_metadata({k: ro_view(v) for k, v in event_attrs.items()}),
+        freeze_metadata({k: readonly_view(v) for k, v in event_attrs.items()}),
     )
     object.__setattr__(obj, "_directed", directed)
     object.__setattr__(
         obj,
         "_node_labels",
-        None if node_labels is None else ro_view(node_labels),
+        None if node_labels is None else readonly_view(node_labels),
     )
     object.__setattr__(obj, "_metadata", freeze_metadata(metadata))
     return obj
@@ -533,18 +537,16 @@ def generate_temporal_events(  # noqa: PLR0913 - ADN + Hawkes point-process para
     - ``hawkes_decay`` (``beta > 0``): exponential kernel decay rate (defaults
       to ``10.0 * rate``).
     """
-    n = check_int_param("n_nodes", n_nodes, minimum=2)
-    k = check_int_param("n_communities", n_communities, minimum=1)
-    dur = check_float_param("duration", duration)
-    r_val = check_float_param("rate", rate)
-    h_val = check_float_param("homophily", homophily)
-    b_val = check_float_param("burstiness", burstiness)
+    n = check_int("n_nodes", n_nodes, minimum=2)
+    k = check_int("n_communities", n_communities, minimum=1)
+    dur = check_float("duration", duration)
+    r_val = check_float("rate", rate)
+    h_val = check_float("homophily", homophily)
+    b_val = check_float("burstiness", burstiness)
     act_exp = (
-        None
-        if activity_exponent is None
-        else check_float_param("activity_exponent", activity_exponent)
+        None if activity_exponent is None else check_float("activity_exponent", activity_exponent)
     )
-    decay = None if hawkes_decay is None else check_float_param("hawkes_decay", hawkes_decay)
+    decay = None if hawkes_decay is None else check_float("hawkes_decay", hawkes_decay)
     if not isinstance(directed, bool):
         msg = f"directed must be a bool, got {type(directed).__name__}"
         raise TypeError(msg)

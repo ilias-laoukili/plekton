@@ -57,6 +57,26 @@ def _step_neighbor_means(
     return out
 
 
+def _edge_weights_and_inv_deg(g: Graph) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(u, v, scaled_weights, inv_deg)`` with scale-invariant edge weights."""
+    u = g.edges[:, 0]
+    v = g.edges[:, 1]
+    w = (
+        np.ones(g.n_edges, dtype=np.float64)
+        if g.weights is None
+        else np.asarray(g.weights, dtype=np.float64)
+    )
+    if w.size > 0:
+        w_max = float(np.max(w))
+        if w_max > 0.0:
+            w = w / w_max
+    deg = np.bincount(v, weights=w, minlength=g.n_nodes).astype(np.float64, copy=False)
+    if not g.directed:
+        deg = deg + np.bincount(u, weights=w, minlength=g.n_nodes)
+    inv_deg = np.divide(1.0, deg, out=np.zeros_like(deg), where=deg > 0.0)
+    return u, v, w, inv_deg
+
+
 def fit_coupled_signals(signal_graph: SignalGraph) -> dict[str, Any]:
     """Estimate graph-coupled AR parameters ``(persistence, coupling, noise_std)`` via OLS.
 
@@ -74,17 +94,7 @@ def fit_coupled_signals(signal_graph: SignalGraph) -> dict[str, Any]:
 
     g = signal_graph.graph
     n_nodes = g.n_nodes
-    u = g.edges[:, 0]
-    v = g.edges[:, 1]
-    w = (
-        np.ones(g.n_edges, dtype=np.float64)
-        if g.weights is None
-        else np.asarray(g.weights, dtype=np.float64)
-    )
-    deg = np.bincount(v, weights=w, minlength=n_nodes).astype(np.float64, copy=False)
-    if not g.directed:
-        deg = deg + np.bincount(u, weights=w, minlength=n_nodes)
-    inv_deg = np.divide(1.0, deg, out=np.zeros_like(deg), where=deg > 0.0)
+    u, v, w, inv_deg = _edge_weights_and_inv_deg(g)
 
     # Accumulate normal-equation sufficient statistics one step at a time (no (E, T, d) spike).
     s11 = s12 = s22 = r1 = r2 = sum_y = sum_y2 = 0.0
@@ -108,10 +118,10 @@ def fit_coupled_signals(signal_graph: SignalGraph) -> dict[str, Any]:
         n_obs += int(y.size)
 
     det = s11 * s22 - s12 * s12
-    if det > _OLS_DET_EPS:
+    if s11 > 0.0 and s22 > 0.0 and det > _OLS_DET_EPS * s11 * s22:
         persistence = (s22 * r1 - s12 * r2) / det
         coupling = (-s12 * r1 + s11 * r2) / det
-    elif s11 > _OLS_DET_EPS:
+    elif s11 > 0.0:
         persistence = r1 / s11
         coupling = 0.0
     else:
@@ -131,7 +141,7 @@ def fit_coupled_signals(signal_graph: SignalGraph) -> dict[str, Any]:
     noise_std = float(math.sqrt(rss / n_obs)) if n_obs > 0 else 0.0
     mean_y = sum_y / n_obs if n_obs > 0 else 0.0
     ss_tot = max(0.0, sum_y2 - n_obs * mean_y * mean_y)
-    r2_score: float | None = float(1.0 - rss / ss_tot) if ss_tot > _OLS_DET_EPS else None
+    r2_score: float | None = float(1.0 - rss / ss_tot) if ss_tot > _OLS_DET_EPS * sum_y2 else None
 
     return {
         "n_nodes": signal_graph.n_nodes,
@@ -258,7 +268,7 @@ def fit_temporal_events(
 
     ts = np.asarray(event_graph.timestamps, dtype=np.float64)
     span = float(ts[-1] - ts[0])
-    duration = span if span > 0.0 else max(float(ts[-1]), 1.0)
+    duration = span if span > 0.0 else 1.0
     rate = float(event_graph.n_events) / (float(event_graph.n_nodes) * duration)
 
     u = event_graph.edges[:, 0]

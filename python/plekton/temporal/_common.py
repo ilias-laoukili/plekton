@@ -4,21 +4,13 @@
 
 from __future__ import annotations
 
-import json
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from plekton._validate import (
-    check_float,
-    check_int,
-    check_uint64_fits_int64,
-    readonly_view,
-)
+from plekton._validate import check_float, check_uint64_fits_int64
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from collections.abc import Mapping
-
     import numpy.typing as npt
     from numpy.typing import NDArray
 
@@ -48,32 +40,17 @@ def ro_store(arr: np.ndarray, original: object) -> np.ndarray:
     return ro_owned(arr) if arr is not original else ro_copy(arr)
 
 
-def ro_view(arr: np.ndarray) -> np.ndarray:
-    """Return a zero-copy read-only view of ``arr``."""
-    return readonly_view(arr)
-
-
 def reject_mutation(cls_name: str, attr: str) -> None:
     """Raise ``AttributeError`` for attempts to mutate immutable temporal views."""
     msg = f"{cls_name} is immutable (cannot modify attribute {attr!r})"
     raise AttributeError(msg)
 
 
-def check_int_param(name: str, value: object, *, minimum: int = 0) -> int:
-    """Validate an integer scalar parameter."""
-    return check_int(name, value, minimum=minimum)
-
-
-def check_float_param(name: str, value: object, *, allow_inf: bool = False) -> float:
-    """Validate a finite real scalar parameter."""
-    return check_float(name, value, allow_inf=allow_inf)
-
-
 def check_slice_bound(name: str, value: float | None) -> float | None:
     """Validate an optional time-slice endpoint (allowing ``±inf``)."""
     if value is None:
         return None
-    return check_float_param(name, value, allow_inf=True)
+    return check_float(name, value, allow_inf=True)
 
 
 def check_real_array(name: str, values: npt.ArrayLike) -> np.ndarray:
@@ -169,20 +146,6 @@ def check_event_edges(
             out = out.copy()
             out[swap] = out[swap, ::-1]
     return out
-
-
-def decode_metadata_json(
-    archive: Mapping[str, np.ndarray],
-    key: str = "metadata_json",
-) -> dict[str, Any]:
-    """Decode an optional JSON metadata dictionary from an open ``.npz`` archive."""
-    if key not in archive:
-        return {}
-    raw = json.loads(str(archive[key].item()))
-    if not isinstance(raw, dict):
-        msg = f"{key} must decode to a dict, got {type(raw).__name__}"
-        raise TypeError(msg)
-    return raw
 
 
 def aggregate_edges(

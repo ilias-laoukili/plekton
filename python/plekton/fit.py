@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from plekton._graph import Graph, as_graph, node_labels
 from plekton._plekton import fit as _ext
 from plekton._seed import resolve_seed
+from plekton._validate import check_int
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     import numpy as np
@@ -61,6 +62,7 @@ def fit_blockmodel(
 
     ``seed`` only applies to ``labels="detect"``.
     """
+    rounds_val = check_int("max_rounds", max_rounds, minimum=0)
     g = as_graph(graph, n_nodes, caller="fit.fit_blockmodel")
     if isinstance(labels, str):
         if labels != "detect":
@@ -73,7 +75,7 @@ def fit_blockmodel(
             None,
             attribute,
             used,
-            max_rounds,
+            rounds_val,
         )
         detected["seed"] = used
         return detected
@@ -92,7 +94,7 @@ def fit_blockmodel(
         declared,
         attribute,
         _UNUSED_SEED,
-        max_rounds,
+        rounds_val,
     )
     result["seed"] = None
     return result
@@ -109,8 +111,9 @@ def label_propagation(
 
     ``seed=None`` draws a seed; pass one explicitly to reproduce the result.
     """
+    rounds_val = check_int("max_rounds", max_rounds, minimum=0)
     g = as_graph(graph, n_nodes, caller="fit.label_propagation")
-    lbls, converged = _ext.label_propagation(g.edges, g.n_nodes, resolve_seed(seed), max_rounds)
+    lbls, converged = _ext.label_propagation(g.edges, g.n_nodes, resolve_seed(seed), rounds_val)
     return lbls, bool(converged)
 
 
@@ -126,12 +129,13 @@ def overlapping_communities(
 
     ``seed=None`` draws a seed; pass one explicitly to reproduce the result.
     """
+    rounds_val = check_int("rounds", rounds, minimum=0)
     g = as_graph(graph, n_nodes, caller="fit.overlapping_communities")
     result: list[list[int]] = _ext.overlapping_communities(
         g.edges,
         g.n_nodes,
         resolve_seed(seed),
-        rounds,
+        rounds_val,
         threshold,
     )
     return result

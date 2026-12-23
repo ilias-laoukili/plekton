@@ -89,6 +89,14 @@ def _win32_peak_mib() -> float:
         counters = _ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(counters)
         kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ProcessMemoryCounters),
+            wintypes.DWORD,
+        ]
+        kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
         proc = kernel32.GetCurrentProcess()
         if not kernel32.K32GetProcessMemoryInfo(proc, ctypes.byref(counters), counters.cb):
             return float("nan")
@@ -242,7 +250,7 @@ def _worker_nx_sbm(n_nodes: int, reps: int) -> BenchRow:
     import networkx as nx  # noqa: PLC0415
 
     p_in, p_out = _sbm_probs(n_nodes)
-    block_sizes = [n_nodes // _K] * _K
+    block_sizes = [n_nodes // _K + (1 if i < n_nodes % _K else 0) for i in range(_K)]
     probs = [[p_in if i == j else p_out for j in range(_K)] for i in range(_K)]
     ms, graph = _time_median_ms(
         lambda: nx.stochastic_block_model(block_sizes, probs, seed=_SEED),

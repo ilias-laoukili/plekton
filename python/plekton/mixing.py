@@ -37,6 +37,7 @@ from plekton._plekton import (
     mixing_graph_native,
 )
 from plekton._seed import resolve_seed
+from plekton._validate import check_int
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from plekton._graph import Graph
@@ -74,15 +75,17 @@ def mixing_graph(  # noqa: PLR0913 - one keyword argument per field of MixingReq
     ``(0, 1)`` (``spread`` and ``same`` are optional); the per-edge tie strengths
     are stored in ``edge_attrs["strength"]``.
     """
+    n = check_int("nodes", nodes, minimum=0)
+    max_deg = None if max_degree is None else check_int("max_degree", max_degree, minimum=0)
     used = resolve_seed(seed)
     result: dict[str, Any] = mixing_graph_native(
-        nodes,
+        n,
         attributes=attributes,
         groups=groups,
         degrees=degrees,
         mean_degree=mean_degree,
         degree_spread=degree_spread,
-        max_degree=max_degree,
+        max_degree=max_deg,
         mixing=mixing,
         clustering=clustering,
         strength=strength,
@@ -102,7 +105,7 @@ def mixing_graph(  # noqa: PLR0913 - one keyword argument per field of MixingReq
         metadata["metrics_skipped"] = result["metrics_skipped"]
     return trusted_graph(
         result["edges"],
-        nodes,
+        n,
         directed=bool(result["directed"]),
         metadata=metadata,
         edge_attrs=None if strengths is None else {"strength": strengths},

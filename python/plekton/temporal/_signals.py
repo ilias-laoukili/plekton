@@ -16,23 +16,22 @@ from plekton._plekton import temporal as _ext
 from plekton._seed import resolve_seed
 from plekton._validate import (
     PKG_VERSION,
+    check_float,
+    check_int,
+    decode_metadata_json,
     read_npz_bool_scalar,
     read_npz_int_scalar,
     read_npz_required,
+    readonly_view,
 )
 from plekton.temporal._common import (
     NDIM_3,
     SIGNAL_GRAPH_SCHEMA,
-    check_float_param,
-    check_int_param,
     check_real_array,
     check_slice_bound,
     check_times,
-    decode_metadata_json,
     reject_mutation,
-    ro_copy,
-    ro_owned,
-    ro_view,
+    ro_store,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -85,8 +84,8 @@ class SignalGraph:
             msg = "signals must contain only finite values (no NaN or Inf)"
             raise ValueError(msg)
         t_arr = check_times(times, int(sig.shape[1]), strictly_increasing=True)
-        sig_ro = ro_owned(sig) if sig is not signals else ro_copy(sig)
-        t_ro = ro_owned(t_arr) if t_arr is not times else ro_copy(t_arr)
+        sig_ro = ro_store(sig, signals)
+        t_ro = ro_store(t_arr, times)
         object.__setattr__(self, "_graph", graph)
         object.__setattr__(self, "_signals", sig_ro)
         object.__setattr__(self, "_times", t_ro)
@@ -260,8 +259,8 @@ def _trusted_signal_graph(
 ) -> SignalGraph:
     obj = SignalGraph.__new__(SignalGraph)
     object.__setattr__(obj, "_graph", graph)
-    object.__setattr__(obj, "_signals", ro_view(signals))
-    object.__setattr__(obj, "_times", ro_view(times))
+    object.__setattr__(obj, "_signals", readonly_view(signals))
+    object.__setattr__(obj, "_times", readonly_view(times))
     object.__setattr__(obj, "_metadata", freeze_metadata(metadata))
     return obj
 
@@ -285,11 +284,11 @@ def generate_coupled_signals(
     if not isinstance(graph, Graph):
         msg = f"generate_coupled_signals expects a plekton.Graph, got {type(graph).__name__}"
         raise TypeError(msg)
-    steps = check_int_param("n_steps", n_steps, minimum=1)
-    d = check_int_param("n_dims", n_dims, minimum=1)
-    c_val = check_float_param("coupling", coupling)
-    p_val = check_float_param("persistence", persistence)
-    n_val = check_float_param("noise_std", noise_std)
+    steps = check_int("n_steps", n_steps, minimum=1)
+    d = check_int("n_dims", n_dims, minimum=1)
+    c_val = check_float("coupling", coupling)
+    p_val = check_float("persistence", persistence)
+    n_val = check_float("noise_std", noise_std)
     resolved = resolve_seed(seed)
     signals, times = _ext.generate_coupled_signals(
         graph.n_nodes,

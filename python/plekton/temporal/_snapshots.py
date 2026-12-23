@@ -18,24 +18,24 @@ from plekton._plekton import temporal as _ext
 from plekton._seed import resolve_seed
 from plekton._validate import (
     PKG_VERSION,
+    check_float,
+    check_int,
     check_uint64_fits_int64,
+    decode_metadata_json,
     read_npz_bool_scalar,
     read_npz_int_scalar,
     read_npz_required,
+    readonly_view,
 )
 from plekton.temporal._common import (
     NDIM_2,
     NDIM_3,
     SNAPSHOT_GRAPH_SCHEMA,
     check_event_edges,
-    check_float_param,
-    check_int_param,
     check_real_array,
     check_times,
-    decode_metadata_json,
     reject_mutation,
     ro_store,
-    ro_view,
 )
 from plekton.temporal._events import EventGraph, _trusted_event_graph
 
@@ -176,7 +176,7 @@ class SnapshotGraph:
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
         """Create a :class:`SnapshotGraph` from CSR-packed ``edges``, ``offsets``, and ``times``."""
-        n = check_int_param("n_nodes", n_nodes, minimum=0)
+        n = check_int("n_nodes", n_nodes, minimum=0)
         if not isinstance(directed, bool):
             msg = f"directed must be a bool, got {type(directed).__name__}"
             raise TypeError(msg)
@@ -459,15 +459,15 @@ def _trusted_snapshot_graph(  # noqa: PLR0913 - mirrors SnapshotGraph stored fie
 ) -> SnapshotGraph:
     obj = SnapshotGraph.__new__(SnapshotGraph)
     object.__setattr__(obj, "_n_nodes", n_nodes)
-    object.__setattr__(obj, "_edges", ro_view(edges))
-    object.__setattr__(obj, "_offsets", ro_view(offsets))
-    object.__setattr__(obj, "_times", ro_view(times))
-    object.__setattr__(obj, "_weights", None if weights is None else ro_view(weights))
-    object.__setattr__(obj, "_node_x", None if node_x is None else ro_view(node_x))
+    object.__setattr__(obj, "_edges", readonly_view(edges))
+    object.__setattr__(obj, "_offsets", readonly_view(offsets))
+    object.__setattr__(obj, "_times", readonly_view(times))
+    object.__setattr__(obj, "_weights", None if weights is None else readonly_view(weights))
+    object.__setattr__(obj, "_node_x", None if node_x is None else readonly_view(node_x))
     object.__setattr__(
         obj,
         "_node_labels",
-        None if node_labels is None else ro_view(node_labels),
+        None if node_labels is None else readonly_view(node_labels),
     )
     object.__setattr__(obj, "_directed", directed)
     object.__setattr__(obj, "_metadata", freeze_metadata(metadata))
@@ -494,13 +494,13 @@ def generate_temporal_snapshots(
     the density drops; a pair gains an edge with ``(p_new - p_old) / (1 - p_old)``
     when it rises). Deterministic per ``seed``.
     """
-    n = check_int_param("n_nodes", n_nodes, minimum=1)
-    k = check_int_param("n_communities", n_communities, minimum=1)
-    steps = check_int_param("n_steps", n_steps, minimum=1)
-    pin = check_float_param("p_in", p_in)
-    pout = check_float_param("p_out", p_out)
-    pstay = check_float_param("p_stay", p_stay)
-    pswitch = check_float_param("label_switch_prob", label_switch_prob)
+    n = check_int("n_nodes", n_nodes, minimum=1)
+    k = check_int("n_communities", n_communities, minimum=1)
+    steps = check_int("n_steps", n_steps, minimum=1)
+    pin = check_float("p_in", p_in)
+    pout = check_float("p_out", p_out)
+    pstay = check_float("p_stay", p_stay)
+    pswitch = check_float("label_switch_prob", label_switch_prob)
     resolved = resolve_seed(seed)
     times, edges, offsets, labels_per_step = _ext.generate_temporal_snapshots(
         n,

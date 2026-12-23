@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import numpy as np
 
@@ -120,3 +121,34 @@ def read_npz_bool_scalar(archive: Mapping[str, np.ndarray], key: str) -> bool:
         )
         raise ValueError(msg)
     return bool(arr.item())
+
+
+def read_npz_str_scalar(archive: Mapping[str, np.ndarray], key: str) -> str:
+    """Read a strict 0-D string scalar from an ``.npz`` archive."""
+    arr = read_npz_required(archive, key)
+    if arr.ndim != 0 or not np.issubdtype(arr.dtype, np.str_):
+        msg = (
+            f".npz entry {key!r} must be a 0-D string scalar, "
+            f"got shape {arr.shape}, dtype {arr.dtype}"
+        )
+        raise ValueError(msg)
+    return str(arr.item())
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    msg = f"non-standard JSON constant {token!r} is not allowed in metadata_json"
+    raise ValueError(msg)
+
+
+def decode_metadata_json(
+    archive: Mapping[str, np.ndarray],
+    key: str = "metadata_json",
+) -> dict[str, Any]:
+    """Decode an optional strict JSON metadata dictionary from an open ``.npz`` archive."""
+    if key not in archive:
+        return {}
+    raw: Any = json.loads(read_npz_str_scalar(archive, key), parse_constant=_reject_json_constant)
+    if not isinstance(raw, dict):
+        msg = f"{key} must decode to a dict, got {type(raw).__name__}"
+        raise TypeError(msg)
+    return raw

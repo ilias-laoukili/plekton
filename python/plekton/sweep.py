@@ -47,18 +47,19 @@ import contextlib
 import copy
 import itertools
 import json
-import operator
 import os
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import plekton as _rs
 from plekton._seed import derive_seed, resolve_seed
+from plekton._validate import check_int
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterator
 
 
 def _base_seed(base: dict[str, Any], base_seed: int | None) -> int | None:
@@ -78,27 +79,14 @@ def _base_seed(base: dict[str, Any], base_seed: int | None) -> int | None:
     return chosen
 
 
-def _validate_positive_int(value: int, name: str) -> int:
-    if isinstance(value, bool):
-        msg = f"{name} must be an integer >= 1, not a bool"
-        raise TypeError(msg)
-    parsed = operator.index(value)
-    if parsed < 1:
-        msg = f"{name} must be >= 1"
-        raise ValueError(msg)
-    return parsed
-
-
 def _build_configs(
     base: dict[str, Any],
     sweep_params: dict[str, list[Any]],
     count: int,
     root: int | None,
-) -> list[dict[str, Any]]:
+) -> Iterator[dict[str, Any]]:
     keys = sorted(sweep_params.keys())
-    combos = list(itertools.product(*[sweep_params[key] for key in keys]))
-    configs: list[dict[str, Any]] = []
-    for combo in combos:
+    for combo in itertools.product(*[sweep_params[key] for key in keys]):
         for replica in range(count):
             config = copy.deepcopy(base)
             config.setdefault("parameters", {})
@@ -107,13 +95,38 @@ def _build_configs(
             config["seed"] = (
                 resolve_seed(None) if root is None else derive_seed(root, config, replica)
             )
-            configs.append(config)
-    return configs
+            yield config
 
 
 def _generate_entry(config: dict[str, Any]) -> dict[str, Any]:
     graph_json = _rs.generate_from_config(json.dumps(config))
     return {"config": config, "graph": json.loads(graph_json)}
+
+
+def _iter_entries(
+    configs: Iterator[dict[str, Any]],
+    *,
+    n_workers: int,
+    stack: contextlib.ExitStack,
+) -> Iterator[dict[str, Any]]:
+    """Yield generated sweep entries in deterministic order with bounded in-flight memory."""
+    if n_workers == 1:
+        for cfg in configs:
+            yield _generate_entry(cfg)
+        return
+    pool = stack.enter_context(ThreadPoolExecutor(max_workers=n_workers))
+    max_inflight = 2 * n_workers
+    pending: deque[Future[dict[str, Any]]] = deque()
+    try:
+        for cfg in configs:
+            pending.append(pool.submit(_generate_entry, cfg))
+            if len(pending) >= max_inflight:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for fut in pending:
+            fut.cancel()
 
 
 def sweep(
@@ -191,8 +204,8 @@ def sweep(
     15
 
     """
-    count = _validate_positive_int(count_per_config, "count_per_config")
-    n_workers = _validate_positive_int(workers, "workers")
+    count = check_int("count_per_config", count_per_config, minimum=1)
+    n_workers = check_int("workers", workers, minimum=1)
     if not isinstance(keep_in_memory, bool):
         msg = f"keep_in_memory must be a bool, got {type(keep_in_memory).__name__}"
         raise TypeError(msg)
@@ -216,14 +229,7 @@ def sweep(
             if jsonl_mode and out_path is not None
             else None
         )
-        entries: Iterable[dict[str, Any]]
-        if n_workers > 1 and len(configs) > 1:
-            pool = stack.enter_context(ThreadPoolExecutor(max_workers=n_workers))
-            entries = pool.map(_generate_entry, configs)
-        else:
-            entries = (_generate_entry(cfg) for cfg in configs)
-
-        for entry in entries:
+        for entry in _iter_entries(configs, n_workers=n_workers, stack=stack):
             if keep_in_memory:
                 results.append(entry)
             if jsonl_file is not None:
