@@ -169,6 +169,211 @@ pub fn approx_er_scores(
     approx_er_scores_weighted(n_nodes, edges, None, config).map(|out| out.scores)
 }
 
+enum LaplacianPlan {
+    Single {
+        lap: WeightedLaplacian,
+        weight_scale: Option<f64>,
+        scaled_weights: Option<Vec<f64>>,
+        is_connected: bool,
+    },
+    Multi(ComponentLaplacians),
+}
+
+struct RawApproxEr {
+    raw_scores: Vec<f64>,
+    trace_acc: f64,
+    plan: LaplacianPlan,
+    diagnostics: ApproxErDiagnostics,
+}
+
+fn discover_nontrivial_components(n_nodes: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut ds = plekton_kernels::union_find::DisjointSet::new(n_nodes);
+    let mut has_edge = vec![false; n_nodes];
+    for &(u, v) in edges {
+        if u != v {
+            has_edge[u] = true;
+            has_edge[v] = true;
+            ds.union(u, v);
+        }
+    }
+    let mut root_to_cid: Vec<Option<usize>> = vec![None; n_nodes];
+    let mut comps: Vec<Vec<usize>> = Vec::new();
+    for (u, &incident) in has_edge.iter().enumerate() {
+        if !incident {
+            continue;
+        }
+        let root = ds.find(u);
+        let cid = *root_to_cid[root].get_or_insert_with(|| {
+            let id = comps.len();
+            comps.push(Vec::new());
+            id
+        });
+        comps[cid].push(u);
+    }
+    comps
+}
+
+fn solve_approx_er_raw(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    config: &ApproxErConfig,
+) -> Result<RawApproxEr, SparsifyError> {
+    let comps = discover_nontrivial_components(n_nodes, edges);
+    let plan = if comps.len() > 1 {
+        LaplacianPlan::Multi(build_component_laplacians(n_nodes, edges, weights, comps))
+    } else {
+        let (weight_scale, scaled_weights) = scale_positive_weights(edges, weights);
+        let lap = build_weighted_laplacian(n_nodes, edges, scaled_weights.as_deref());
+        let is_connected =
+            n_nodes >= 2 && lap.comp_offsets.len() == 2 && lap.comp_members.len() == n_nodes;
+        LaplacianPlan::Single {
+            lap,
+            weight_scale,
+            scaled_weights,
+            is_connected,
+        }
+    };
+
+    let k = jl_dimension(n_nodes, config);
+    let (batch_cap, mut batch) = allocate_streaming_batch(n_nodes, k)?;
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "k <= MAX_PROJECTION_COLS; 1/sqrt(k) scale is inherently floating-point"
+    )]
+    let scale = 1.0 / (k as f64).sqrt();
+    let sqrt_weights: Option<Vec<f64>> = match &plan {
+        LaplacianPlan::Single { scaled_weights, .. } => scaled_weights
+            .as_deref()
+            .map(|ws| ws.iter().map(|w| w.sqrt()).collect()),
+        LaplacianPlan::Multi(mc) => mc.edge_sqrt_weights.clone(),
+    };
+    let track_trace = matches!(
+        plan,
+        LaplacianPlan::Single {
+            is_connected: true,
+            ..
+        }
+    );
+
+    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let mut raw_scores = vec![0.0_f64; edges.len()];
+    let mut trace_acc = 0.0_f64;
+    let unconverged_cols = AtomicUsize::new(0);
+    let max_iters_reached = AtomicUsize::new(0);
+
+    let mut start = 0usize;
+    while start < k {
+        let cols = (k - start).min(batch_cap);
+        let active = &mut batch[..cols * n_nodes];
+        fill_projection_batch(
+            active,
+            n_nodes,
+            cols,
+            edges,
+            sqrt_weights.as_deref(),
+            scale,
+            &mut rng,
+        );
+
+        solve_projection_batch(
+            &plan,
+            active,
+            n_nodes,
+            config,
+            &unconverged_cols,
+            &max_iters_reached,
+        );
+
+        if track_trace {
+            trace_acc += accumulate_centered_trace(active, n_nodes, cols);
+        }
+        accumulate_edge_scores(&mut raw_scores, edges, active, n_nodes, cols);
+        start += cols;
+    }
+
+    let unconverged = unconverged_cols.into_inner();
+    let diagnostics = ApproxErDiagnostics {
+        converged: unconverged == 0,
+        unconverged_cols: unconverged,
+        max_iters_reached: max_iters_reached.into_inner(),
+        projection_dim: k,
+    };
+    Ok(RawApproxEr {
+        raw_scores,
+        trace_acc,
+        plan,
+        diagnostics,
+    })
+}
+
+/// Compute scale-invariant statistical leverages `ℓ_e = w_e · R̃_e` directly in
+/// each component's local weight scale so disconnected components with arbitrary
+/// weight ratios (`1e-300` beside `1e300`) never overflow or underflow.
+pub(crate) fn approx_er_leverages_weighted(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    config: &ApproxErConfig,
+) -> Result<(Vec<f64>, ApproxErDiagnostics), SparsifyError> {
+    validate_er_inputs(n_nodes, edges, weights, config)?;
+    let n_edges = edges.len();
+    if n_edges == 0 || n_nodes == 0 {
+        return Ok((
+            vec![0.0; n_edges],
+            ApproxErDiagnostics {
+                converged: true,
+                unconverged_cols: 0,
+                max_iters_reached: 0,
+                projection_dim: 0,
+            },
+        ));
+    }
+
+    let RawApproxEr {
+        raw_scores,
+        plan,
+        diagnostics,
+        ..
+    } = solve_approx_er_raw(n_nodes, edges, weights, config)?;
+
+    let leverages = raw_scores
+        .iter()
+        .enumerate()
+        .map(|(idx, &score)| {
+            let (u, v) = edges[idx];
+            if u == v {
+                return 0.0;
+            }
+            let (floor, local_w) = match &plan {
+                LaplacianPlan::Single {
+                    lap,
+                    scaled_weights,
+                    ..
+                } => (
+                    lap.resistance_floor,
+                    scaled_weights.as_deref().map_or(1.0, |ws| ws[idx]),
+                ),
+                LaplacianPlan::Multi(mc) => {
+                    let cid = mc.edge_comp[idx];
+                    (
+                        mc.laps[cid].resistance_floor,
+                        mc.edge_scaled_weights.as_deref().map_or(1.0, |ws| ws[idx]),
+                    )
+                }
+            };
+            let prod = local_w * score.max(floor);
+            if prod.is_finite() && prod > 0.0 {
+                prod
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    Ok((leverages, diagnostics))
+}
+
 /// Compute approximate effective-resistance scores with optional positive edge
 /// weights, total effective resistance, and Jacobi-preconditioned CG
 /// convergence diagnostics.
@@ -180,7 +385,7 @@ pub fn approx_er_scores(
 ///
 /// # Errors
 /// - [`SparsifyError::InvalidEpsilon`] if `config.epsilon` is not finite and `> 0`.
-/// - [`SparsifyError::InvalidTolerance`] if `config.cg_tol` is not finite and `>= 0`.
+/// - [`SparsifyError::InvalidCgTolerance`] if `config.cg_tol` is not finite or `<= 0`.
 /// - [`SparsifyError::WeightsLengthMismatch`] or [`SparsifyError::InvalidWeight`] if
 ///   `weights` is supplied with wrong length or non-finite / non-positive entries.
 /// - [`SparsifyError::EdgeOutOfRange`] if any edge endpoint is `>= n_nodes`.
@@ -208,89 +413,65 @@ pub fn approx_er_scores_weighted(
         });
     }
 
-    let (weight_scale, scaled_weights) = scale_positive_weights(edges, weights);
+    let RawApproxEr {
+        mut raw_scores,
+        trace_acc,
+        plan,
+        diagnostics,
+    } = solve_approx_er_raw(n_nodes, edges, weights, config)?;
 
-    let lap = build_weighted_laplacian(n_nodes, edges, scaled_weights.as_deref());
-    let k = jl_dimension(n_nodes, config);
-    let (batch_cap, mut batch) = allocate_streaming_batch(n_nodes, k)?;
-
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "k <= MAX_PROJECTION_COLS; 1/sqrt(k) scale is inherently floating-point"
-    )]
-    let scale = 1.0 / (k as f64).sqrt();
-    let sqrt_weights: Option<Vec<f64>> = scaled_weights
-        .as_deref()
-        .map(|ws| ws.iter().map(|w| w.sqrt()).collect());
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let mut scores = vec![0.0_f64; n_edges];
-    let is_connected =
-        n_nodes >= 2 && lap.comp_offsets.len() == 2 && lap.comp_members.len() == n_nodes;
-    let mut trace_acc = 0.0_f64;
-    let unconverged_cols = AtomicUsize::new(0);
-    let max_iters_reached = AtomicUsize::new(0);
-
-    let mut start = 0usize;
-    while start < k {
-        let cols = (k - start).min(batch_cap);
-        let active = &mut batch[..cols * n_nodes];
-        fill_projection_batch(
-            active,
-            n_nodes,
-            cols,
-            edges,
-            sqrt_weights.as_deref(),
-            scale,
-            &mut rng,
-        );
-
-        active.par_chunks_mut(n_nodes).for_each_init(
-            || CgScratch::new(n_nodes),
-            |scratch, column| {
-                let (iters, converged) =
-                    pcg_jacobi_into(&lap, column, config.max_cg_iters, config.cg_tol, scratch);
-                if !converged {
-                    unconverged_cols.fetch_add(1, Ordering::Relaxed);
-                }
-                max_iters_reached.fetch_max(iters, Ordering::Relaxed);
-            },
-        );
-
-        if is_connected {
-            trace_acc += accumulate_centered_trace(active, n_nodes, cols);
-        }
-        accumulate_edge_scores(&mut scores, edges, active, n_nodes, cols);
-        start += cols;
-    }
-
-    for (score, &(u, v)) in scores.iter_mut().zip(edges.iter()) {
-        if u != v {
-            let unscaled = score.max(lap.resistance_floor);
-            *score = weight_scale.map_or(unscaled, |m| {
-                let res = unscaled / m;
-                if res > 0.0 {
+    finalize_er_scores(&mut raw_scores, edges, &plan);
+    let total_effective_resistance = match &plan {
+        LaplacianPlan::Single {
+            is_connected: true,
+            weight_scale,
+            ..
+        } => {
+            let raw = count_to_f64(n_nodes) * trace_acc;
+            Some(weight_scale.map_or(raw, |m| {
+                let res = raw / m;
+                if res.is_finite() {
                     res
                 } else {
-                    f64::MIN_POSITIVE
+                    f64::MAX
                 }
-            });
+            }))
         }
-    }
-    let unconverged = unconverged_cols.into_inner();
-    let total_effective_resistance = is_connected.then(|| {
-        let raw = count_to_f64(n_nodes) * trace_acc;
-        weight_scale.map_or(raw, |m| raw / m)
-    });
+        _ => None,
+    };
     Ok(ApproxErOutput {
-        scores,
+        scores: raw_scores,
         total_effective_resistance,
-        diagnostics: ApproxErDiagnostics {
-            converged: unconverged == 0,
-            unconverged_cols: unconverged,
-            max_iters_reached: max_iters_reached.into_inner(),
-            projection_dim: k,
-        },
+        diagnostics,
     })
+}
+
+fn finalize_er_scores(scores: &mut [f64], edges: &[(usize, usize)], plan: &LaplacianPlan) {
+    for (idx, (score, &(u, v))) in scores.iter_mut().zip(edges.iter()).enumerate() {
+        if u == v {
+            continue;
+        }
+        let (floor, edge_scale) = match plan {
+            LaplacianPlan::Single {
+                lap, weight_scale, ..
+            } => (lap.resistance_floor, *weight_scale),
+            LaplacianPlan::Multi(mc) => {
+                let cid = mc.edge_comp[idx];
+                (mc.laps[cid].resistance_floor, mc.scales[cid])
+            }
+        };
+        let unscaled = score.max(floor);
+        *score = edge_scale.map_or(unscaled, |m| {
+            let res = unscaled / m;
+            if !res.is_finite() {
+                f64::MAX
+            } else if res > 0.0 {
+                res
+            } else {
+                f64::MIN_POSITIVE
+            }
+        });
+    }
 }
 
 fn scale_positive_weights(
@@ -432,6 +613,167 @@ fn build_weighted_laplacian(
     }
 }
 
+/// Per-component independently scaled Laplacians for disconnected graphs so
+/// each component converges against its own residual scale and weight range.
+struct ComponentLaplacians {
+    members: Vec<Vec<usize>>,
+    laps: Vec<WeightedLaplacian>,
+    scales: Vec<Option<f64>>,
+    edge_comp: Vec<usize>,
+    edge_scaled_weights: Option<Vec<f64>>,
+    edge_sqrt_weights: Option<Vec<f64>>,
+    max_comp_n: usize,
+}
+
+fn build_component_laplacians(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    weights: Option<&[f64]>,
+    members: Vec<Vec<usize>>,
+) -> ComponentLaplacians {
+    let n_comps = members.len();
+    let mut node_comp = vec![0usize; n_nodes];
+    let mut node_local = vec![0usize; n_nodes];
+    let mut max_comp_n = 0usize;
+    for (cid, slice) in members.iter().enumerate() {
+        max_comp_n = max_comp_n.max(slice.len());
+        for (local_idx, &u) in slice.iter().enumerate() {
+            node_comp[u] = cid;
+            node_local[u] = local_idx;
+        }
+    }
+
+    let mut comp_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_comps];
+    let mut comp_weights: Vec<Vec<f64>> = if weights.is_some() {
+        vec![Vec::new(); n_comps]
+    } else {
+        Vec::new()
+    };
+    let mut edge_comp = vec![0usize; edges.len()];
+    for (idx, &(u, v)) in edges.iter().enumerate() {
+        if u == v {
+            continue;
+        }
+        let cid = node_comp[u];
+        edge_comp[idx] = cid;
+        comp_edges[cid].push((node_local[u], node_local[v]));
+        if let Some(ws) = weights {
+            comp_weights[cid].push(ws[idx]);
+        }
+    }
+
+    let mut laps = Vec::with_capacity(n_comps);
+    let mut scales = Vec::with_capacity(n_comps);
+    for cid in 0..n_comps {
+        let cw = weights.map(|_| comp_weights[cid].as_slice());
+        let (c_scale, c_scaled) = scale_positive_weights(&comp_edges[cid], cw);
+        laps.push(build_weighted_laplacian(
+            members[cid].len(),
+            &comp_edges[cid],
+            c_scaled.as_deref(),
+        ));
+        scales.push(c_scale);
+    }
+
+    let edge_scaled_weights = weights.map(|ws| {
+        edges
+            .iter()
+            .enumerate()
+            .map(|(idx, &(u, v))| {
+                if u == v {
+                    0.0
+                } else {
+                    let scale = scales[edge_comp[idx]].unwrap_or(1.0);
+                    ws[idx] / scale
+                }
+            })
+            .collect::<Vec<f64>>()
+    });
+    let edge_sqrt_weights = edge_scaled_weights
+        .as_ref()
+        .map(|sw| sw.iter().map(|w| w.sqrt()).collect());
+
+    ComponentLaplacians {
+        members,
+        laps,
+        scales,
+        edge_comp,
+        edge_scaled_weights,
+        edge_sqrt_weights,
+        max_comp_n,
+    }
+}
+
+fn solve_projection_batch(
+    plan: &LaplacianPlan,
+    active: &mut [f64],
+    n_nodes: usize,
+    config: &ApproxErConfig,
+    unconverged_cols: &AtomicUsize,
+    max_iters_reached: &AtomicUsize,
+) {
+    match plan {
+        LaplacianPlan::Multi(mc) => {
+            active.par_chunks_mut(n_nodes).for_each_init(
+                || (CgScratch::new(mc.max_comp_n), vec![0.0_f64; mc.max_comp_n]),
+                |(scratch, local_b), column| {
+                    let (iters, converged) = solve_components_into(
+                        mc,
+                        column,
+                        config.max_cg_iters,
+                        config.cg_tol,
+                        scratch,
+                        local_b,
+                    );
+                    if !converged {
+                        unconverged_cols.fetch_add(1, Ordering::Relaxed);
+                    }
+                    max_iters_reached.fetch_max(iters, Ordering::Relaxed);
+                },
+            );
+        }
+        LaplacianPlan::Single { lap, .. } => {
+            active.par_chunks_mut(n_nodes).for_each_init(
+                || CgScratch::new(n_nodes),
+                |scratch, column| {
+                    let (iters, converged) =
+                        pcg_jacobi_into(lap, column, config.max_cg_iters, config.cg_tol, scratch);
+                    if !converged {
+                        unconverged_cols.fetch_add(1, Ordering::Relaxed);
+                    }
+                    max_iters_reached.fetch_max(iters, Ordering::Relaxed);
+                },
+            );
+        }
+    }
+}
+
+fn solve_components_into(
+    mc: &ComponentLaplacians,
+    column: &mut [f64],
+    max_iters: usize,
+    tol: f64,
+    scratch: &mut CgScratch,
+    local_b: &mut [f64],
+) -> (usize, bool) {
+    let mut max_it = 0usize;
+    let mut all_conv = true;
+    for (cid, nodes) in mc.members.iter().enumerate() {
+        let n_c = nodes.len();
+        for (local_i, &u) in nodes.iter().enumerate() {
+            local_b[local_i] = column[u];
+        }
+        let (iters, conv) =
+            pcg_jacobi_into(&mc.laps[cid], &mut local_b[..n_c], max_iters, tol, scratch);
+        max_it = max_it.max(iters);
+        all_conv &= conv;
+        for (local_i, &u) in nodes.iter().enumerate() {
+            column[u] = local_b[local_i];
+        }
+    }
+    (max_it, all_conv)
+}
+
 /// Budget-checked allocation for the active streaming projection batch.
 fn allocate_streaming_batch(n_nodes: usize, k: usize) -> Result<(usize, Vec<f64>), SparsifyError> {
     let too_large = || SparsifyError::ProjectionTooLarge { n_nodes, k };
@@ -569,70 +911,82 @@ fn pcg_jacobi_into(
     };
     let dot = |a: &[f64], c: &[f64]| -> f64 { a.iter().zip(c).map(|(x, y)| x * y).sum() };
 
-    scratch.x.fill(0.0);
-    scratch.residual.copy_from_slice(b);
-    lap.project_range(&mut scratch.residual);
-    let b_norm = dot(&scratch.residual, &scratch.residual).sqrt();
+    let x = &mut scratch.x[..n];
+    let residual = &mut scratch.residual[..n];
+    let precond = &mut scratch.precond[..n];
+    let direction = &mut scratch.direction[..n];
+    let ap = &mut scratch.ap[..n];
+
+    x.fill(0.0);
+    residual.copy_from_slice(b);
+    lap.project_range(residual);
+    let b_norm = dot(residual, residual).sqrt();
     if !b_norm.is_finite() {
-        b.copy_from_slice(&scratch.x);
+        b.copy_from_slice(x);
         return (0, false);
     }
     if b_norm == 0.0 {
-        b.copy_from_slice(&scratch.x);
+        b.copy_from_slice(x);
         return (0, true);
     }
     let target = tol * b_norm;
     if b_norm <= target {
-        b.copy_from_slice(&scratch.x);
+        b.copy_from_slice(x);
         return (0, true);
     }
 
     for i in 0..n {
-        scratch.precond[i] = lap.inv_diag[i] * scratch.residual[i];
+        precond[i] = lap.inv_diag[i] * residual[i];
     }
-    lap.project_range(&mut scratch.precond);
-    scratch.direction.copy_from_slice(&scratch.precond);
-    let mut rz_old = dot(&scratch.residual, &scratch.precond);
+    lap.project_range(precond);
+    direction.copy_from_slice(precond);
+    let mut rz_old = dot(residual, precond);
 
     let mut iters = 0usize;
     let mut converged = false;
     for step in 1..=max_iters {
         iters = step;
-        matvec(&scratch.direction, &mut scratch.ap);
-        let denom = dot(&scratch.direction, &scratch.ap);
+        matvec(direction, ap);
+        let denom = dot(direction, ap);
         if denom <= 0.0 || !denom.is_finite() {
-            converged = dot(&scratch.residual, &scratch.residual).sqrt() <= target;
+            converged = dot(residual, residual).sqrt() <= target;
             break;
         }
         let alpha = rz_old / denom;
+        if !alpha.is_finite() {
+            break;
+        }
         let mut res_sq = 0.0_f64;
         for i in 0..n {
-            scratch.x[i] += alpha * scratch.direction[i];
-            scratch.residual[i] -= alpha * scratch.ap[i];
-            res_sq += scratch.residual[i] * scratch.residual[i];
+            x[i] += alpha * direction[i];
+            residual[i] -= alpha * ap[i];
+            res_sq += residual[i] * residual[i];
         }
         if res_sq.sqrt() <= target {
             converged = true;
             break;
         }
-        lap.project_range(&mut scratch.residual);
+        lap.project_range(residual);
         for i in 0..n {
-            scratch.precond[i] = lap.inv_diag[i] * scratch.residual[i];
+            precond[i] = lap.inv_diag[i] * residual[i];
         }
-        lap.project_range(&mut scratch.precond);
-        let rz_new = dot(&scratch.residual, &scratch.precond);
-        if rz_old <= 0.0 || !rz_old.is_finite() {
+        lap.project_range(precond);
+        let rz_new = dot(residual, precond);
+        if rz_new <= 0.0 || !rz_new.is_finite() || rz_old <= 0.0 || !rz_old.is_finite() {
             break;
         }
         let beta = rz_new / rz_old;
+        if !beta.is_finite() {
+            break;
+        }
         for i in 0..n {
-            scratch.direction[i] = scratch.precond[i] + beta * scratch.direction[i];
+            direction[i] = precond[i] + beta * direction[i];
         }
         rz_old = rz_new;
     }
 
-    lap.project_range(&mut scratch.x);
-    b.copy_from_slice(&scratch.x);
+    lap.project_range(x);
+    b.copy_from_slice(x);
     (iters, converged)
 }
 
@@ -1021,5 +1375,43 @@ mod tests {
             .scores
             .iter()
             .all(|&s| s.is_finite() && s.mul_add(1e307, -1.0).abs() < 0.35));
+    }
+
+    #[test]
+    fn disconnected_wide_weight_span_converges_independently_per_component() {
+        // Component 1: K_20 with weight 1.0 (exact ER = 2/20 = 0.1).
+        // Component 2: 30-node path with weight 1e-14 (exact ER = 1e14).
+        let mut edges = Vec::new();
+        let mut weights = Vec::new();
+        for u in 0..20 {
+            for v in (u + 1)..20 {
+                edges.push((u, v));
+                weights.push(1.0);
+            }
+        }
+        let path_start = edges.len();
+        for u in 20..49 {
+            edges.push((u, u + 1));
+            weights.push(1e-14);
+        }
+        let cfg = ApproxErConfig {
+            epsilon: 0.15,
+            seed: 19,
+            max_dim: Some(128),
+            max_cg_iters: 500,
+            cg_tol: 1e-6,
+        };
+        let out = approx_er_scores_weighted(50, &edges, Some(&weights), &cfg).unwrap();
+        assert!(
+            out.diagnostics.converged,
+            "per-component PCG must converge cleanly across 14-decade weight span"
+        );
+        assert!(out.total_effective_resistance.is_none());
+        let mean_path_er: f64 = out.scores[path_start..].iter().sum::<f64>() / 29.0;
+        let rel = (mean_path_er - 1e14).abs() / 1e14;
+        assert!(
+            rel < 0.2,
+            "weak path ER drifted: got {mean_path_er}, expected ~1e14 (rel={rel})"
+        );
     }
 }

@@ -25,7 +25,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::{
-    approx_er::{approx_er_scores_weighted, ApproxErConfig, ApproxErDiagnostics},
+    approx_er::{approx_er_leverages_weighted, ApproxErConfig, ApproxErDiagnostics},
     SparsifyError,
 };
 
@@ -75,17 +75,24 @@ fn solve_bernoulli_scale(leverages: &[f64], target: f64) -> f64 {
         return 0.0;
     }
     let eval = |c: f64| -> f64 { leverages.iter().map(|&l| (c * l).min(1.0)).sum() };
+    let mut lo = 0.0_f64;
     let mut hi = 1.0_f64;
     let upper_cap = (1.0 / min_pos).min(f64::MAX / 4.0);
-    while eval(hi) < target && hi < upper_cap {
-        let next = hi * 2.0;
-        if !next.is_finite() {
-            hi = upper_cap;
-            break;
+    if eval(hi) < target {
+        while eval(hi) < target && hi < upper_cap {
+            lo = hi;
+            let next = hi * 2.0;
+            if !next.is_finite() {
+                hi = upper_cap;
+                break;
+            }
+            hi = next.min(upper_cap);
         }
-        hi = next.min(upper_cap);
+    } else {
+        while hi > f64::MIN_POSITIVE && eval(hi * 0.5) >= target {
+            hi *= 0.5;
+        }
     }
-    let mut lo = 0.0_f64;
     for _ in 0..64 {
         let mid = f64::midpoint(lo, hi);
         if eval(mid) < target {
@@ -129,7 +136,12 @@ fn sample_independent(
     let target = retention_ratio * plekton_metrics::count_to_f64(n_active);
     let c = solve_bernoulli_scale(leverages, target);
     for (i, &edge) in edges.iter().enumerate() {
-        let prob = (c * leverages[i]).min(1.0);
+        let raw_prob = c * leverages[i];
+        let prob = if raw_prob.is_finite() {
+            raw_prob.min(1.0)
+        } else {
+            0.0
+        };
         if prob > 0.0 && (prob >= 1.0 || rng.gen::<f64>() < prob) {
             kept_mask[i] = true;
             kept_edges.push(edge);
@@ -159,10 +171,6 @@ fn sample_with_replacement(
     if active_indices.is_empty() {
         return (kept_edges, kept_mask, kept_weights);
     }
-    let total_lev: f64 = active_indices.iter().map(|&i| leverages[i]).sum();
-    if total_lev <= 0.0 {
-        return (kept_edges, kept_mask, kept_weights);
-    }
 
     #[allow(
         clippy::cast_possible_truncation,
@@ -174,20 +182,22 @@ fn sample_with_replacement(
             .max(1)
     });
 
+    // Accumulate unnormalised prefix sums so float drift never piles onto the last edge.
     let mut cdf = Vec::with_capacity(active_indices.len());
     let mut acc = 0.0_f64;
     for &idx in &active_indices {
-        acc += leverages[idx] / total_lev;
+        acc += leverages[idx];
         cdf.push(acc);
     }
-    if let Some(last) = cdf.last_mut() {
-        *last = 1.0;
+    let total_lev = acc;
+    if total_lev <= 0.0 || !total_lev.is_finite() {
+        return (kept_edges, kept_mask, kept_weights);
     }
 
     let mut counts = vec![0usize; n_edges];
     let last_slot = active_indices.len().saturating_sub(1);
     for _ in 0..q {
-        let u: f64 = rng.gen();
+        let u: f64 = rng.gen::<f64>() * total_lev;
         let slot = cdf.partition_point(|&val| val <= u).min(last_slot);
         counts[active_indices[slot]] += 1;
     }
@@ -214,7 +224,7 @@ fn sample_with_replacement(
 /// # Errors
 /// Returns [`SparsifyError::InvalidRatio`], [`SparsifyError::InvalidSampleCount`],
 /// [`SparsifyError::TooManySamples`], or any error propagated from
-/// [`approx_er_scores_weighted`].
+/// [`crate::approx_er::approx_er_scores_weighted`].
 pub fn sparsify_spectral(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -236,28 +246,18 @@ pub fn sparsify_spectral(
         }
     }
 
-    let er_out = approx_er_scores_weighted(n_nodes, edges, weights, config)?;
+    // Compute leverages ℓ_e = w_e · R̃_e directly in each connected component's
+    // local weight scale so multi-component graphs spanning 600+ orders of magnitude
+    // (e.g. 1e-200 beside 1e200) never underflow or overflow.
+    let (leverages, diagnostics) = approx_er_leverages_weighted(n_nodes, edges, weights, config)?;
     if edges.is_empty() {
         return Ok(SpectralSparsifyResult {
             kept_edges: Vec::new(),
             kept_mask: Vec::new(),
             kept_weights: Vec::new(),
-            diagnostics: er_out.diagnostics,
+            diagnostics,
         });
     }
-
-    let leverages: Vec<f64> = er_out
-        .scores
-        .iter()
-        .enumerate()
-        .map(|(i, &r)| {
-            if edges[i].0 == edges[i].1 {
-                0.0
-            } else {
-                (weights.map_or(1.0, |w| w[i]) * r).max(0.0)
-            }
-        })
-        .collect();
 
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     rng.set_stream(1);
@@ -280,7 +280,7 @@ pub fn sparsify_spectral(
         kept_edges,
         kept_mask,
         kept_weights,
-        diagnostics: er_out.diagnostics,
+        diagnostics,
     })
 }
 
@@ -509,5 +509,124 @@ mod tests {
         .unwrap();
         assert!(!rw.kept_mask[0] && !rw.kept_mask[4]);
         assert_ne!(rw.kept_edges.len(), 0);
+    }
+
+    #[test]
+    fn spectral_handles_extreme_weights_and_sub_2_minus_64_bernoulli_scale() {
+        // Tiny sub-normal-adjacent weights (1e-309) and huge weights (1e308) must both
+        // yield scale-invariant finite positive kept weights without NaN/Inf/zero collapse.
+        let tri = [(0, 1), (1, 2), (0, 2)];
+        let cfg = ApproxErConfig {
+            seed: 11,
+            max_dim: Some(64),
+            ..ApproxErConfig::default()
+        };
+        for scale in [1e-300_f64, 1e308_f64] {
+            let weights = [scale, scale, scale];
+            let res = sparsify_spectral(
+                3,
+                &tri,
+                Some(&weights),
+                1.0,
+                SpectralMode::Independent,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(res.kept_edges.len(), 3);
+            assert!(
+                res.kept_weights.iter().all(|&w| w.is_finite() && w > 0.0),
+                "scale={scale}: got {:?}",
+                res.kept_weights
+            );
+        }
+
+        // solve_bernoulli_scale when target needs c < 2^-64: huge leverages.
+        let huge_levs = [1e25, 1e25, 1e25, 1e25];
+        let c = solve_bernoulli_scale(&huge_levs, 2.0);
+        let achieved: f64 = huge_levs.iter().map(|&l| (c * l).min(1.0)).sum();
+        assert!(
+            (achieved - 2.0).abs() < 1e-6,
+            "sub-2^-64 scale failed: achieved={achieved}, c={c}"
+        );
+    }
+
+    #[test]
+    fn with_replacement_tail_edge_sampling_is_unbiased() {
+        // Last edge has small leverage compared to earlier edges; unnormalized CDF
+        // prefix sum must not drop or over-sample the tail edge.
+        let edges = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 4)];
+        let weights = [100.0, 100.0, 100.0, 100.0, 1.0];
+        let x = [0.0, 0.2, 0.5, 0.8, 1.3];
+        let exact = laplacian_quad(&edges, Some(&weights), &x);
+        let trials = 200usize;
+        let mut sum_q = 0.0;
+        for seed in 0..trials {
+            let cfg = ApproxErConfig {
+                epsilon: 0.2,
+                seed: 500 + seed as u64,
+                max_dim: Some(64),
+                ..ApproxErConfig::default()
+            };
+            let res = sparsify_spectral(
+                5,
+                &edges,
+                Some(&weights),
+                0.6,
+                SpectralMode::WithReplacement {
+                    n_samples: Some(25),
+                },
+                &cfg,
+            )
+            .unwrap();
+            sum_q += laplacian_quad(&res.kept_edges, Some(&res.kept_weights), &x);
+        }
+        let mean_q = sum_q / plekton_metrics::count_to_f64(trials);
+        assert!(
+            ((mean_q - exact) / exact).abs() < 0.12,
+            "mean_q={mean_q}, exact={exact}"
+        );
+    }
+
+    #[test]
+    fn spectral_preserves_disconnected_components_with_extreme_weight_gap() {
+        // Two disjoint bridge edges separated by 400 orders of magnitude (1e200 vs 1e-200).
+        // Both have exact leverage 1.0 and must neither error nor drop the weak component.
+        let edges = [(0, 1), (2, 3)];
+        let weights = [1e200_f64, 1e-200_f64];
+        let cfg = ApproxErConfig {
+            seed: 9,
+            max_dim: Some(64),
+            ..ApproxErConfig::default()
+        };
+        let (levs, diag) = approx_er_leverages_weighted(4, &edges, Some(&weights), &cfg).unwrap();
+        assert!(diag.converged);
+        assert!((levs[0] - 1.0).abs() < 0.35, "lev0={}", levs[0]);
+        assert!((levs[1] - 1.0).abs() < 0.35, "lev1={}", levs[1]);
+
+        let ind = sparsify_spectral(
+            4,
+            &edges,
+            Some(&weights),
+            1.0,
+            SpectralMode::Independent,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ind.kept_edges.len(), 2);
+        assert!(ind.kept_weights.iter().all(|w| w.is_finite() && *w > 0.0));
+
+        let wr = sparsify_spectral(
+            4,
+            &edges,
+            Some(&weights),
+            1.0,
+            SpectralMode::WithReplacement {
+                n_samples: Some(40),
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(wr.kept_edges.len(), 2);
+        assert!(wr.kept_weights.iter().all(|w| w.is_finite() && *w > 0.0));
     }
 }

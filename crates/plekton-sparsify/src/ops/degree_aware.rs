@@ -2,7 +2,7 @@
 // Copyright 2026 Ilias Laoukili
 //! Degree-aware selection with a per-node minimum-edge guarantee.
 
-use super::{cmp_score_desc, indices_by_score_desc};
+use super::cmp_score_desc;
 
 /// Select edges keeping each node's top `min_per_node` incident edges, then
 /// filling the remaining budget from the global score ranking.
@@ -45,7 +45,12 @@ pub fn select(
             let keep = min_per_node.min(edges_of_node.len());
             if keep < edges_of_node.len() {
                 edges_of_node.select_nth_unstable_by(keep - 1, |&a, &b| {
-                    cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b))
+                    let a_loop = edges[a].0 == edges[a].1;
+                    let b_loop = edges[b].0 == edges[b].1;
+                    a_loop
+                        .cmp(&b_loop)
+                        .then_with(|| cmp_score_desc(scores[a], scores[b]))
+                        .then(a.cmp(&b))
                 });
             }
             for &edge_index in &edges_of_node[..keep] {
@@ -54,19 +59,51 @@ pub fn select(
         }
     }
 
-    // Phase 2 — fill the remaining budget from the global ranking.
-    let mut kept = mask.iter().filter(|&&m| m).count();
+    // Phase 2 — fill the remaining budget from unselected edges in O(E) time.
+    let kept = mask.iter().filter(|&&m| m).count();
     if kept < num_keep {
-        for edge_index in indices_by_score_desc(scores) {
-            if kept >= num_keep {
-                break;
-            }
-            if !mask[edge_index] {
-                mask[edge_index] = true;
-                kept += 1;
-            }
+        let need = num_keep - kept;
+        let mut remaining: Vec<usize> = (0..n_edges).filter(|&i| !mask[i]).collect();
+        if need < remaining.len() {
+            remaining.select_nth_unstable_by(need - 1, |&a, &b| {
+                cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b))
+            });
+        }
+        for &edge_index in remaining.iter().take(need) {
+            mask[edge_index] = true;
         }
     }
 
     mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase1_ranks_real_edges_ahead_of_self_loops_and_phase2_fills_budget() {
+        // Node 0 has self-loop (0, 0) with higher score and real edge (0, 1) with lower score.
+        let edges = [(0, 0), (0, 1), (1, 2), (2, 3), (3, 1)];
+        let scores = [10.0, 0.1, 0.5, 0.9, 0.8];
+        let mask = select(4, &edges, &scores, 3, 1);
+        assert!(
+            !mask[0],
+            "phase 1 must prefer real edge (0, 1) over self-loop"
+        );
+        assert!(mask[1], "node 0 must keep its real edge (0, 1)");
+        assert!(mask[3], "node 3/2 must keep highest edge (2, 3)");
+        assert_eq!(mask.iter().filter(|&&m| m).count(), 3);
+    }
+
+    #[test]
+    fn phase2_respects_budget_and_handles_full_or_zero_keep() {
+        let edges = [(0, 1), (1, 2), (2, 3), (3, 0)];
+        let scores = [0.2, 0.9, 0.1, 0.7];
+        assert_eq!(select(4, &edges, &scores, 4, 1), vec![true; 4]);
+        assert_eq!(
+            select(4, &edges, &scores, 2, 0),
+            vec![false, true, false, true]
+        );
+    }
 }

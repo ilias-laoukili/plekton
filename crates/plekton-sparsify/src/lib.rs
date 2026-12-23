@@ -432,27 +432,33 @@ fn restore_isolates(
     scores: &[f64],
     mask: &mut Vec<bool>,
 ) {
-    let mut best_scored: Vec<Option<(f64, usize)>> = vec![None; n_nodes];
+    // `(is_non_loop, score, edge_index)` — real edges always rank ahead of self-loops
+    // so a tie (e.g. Jaccard 0.0) never restores `(u, u)` instead of a real bridge.
+    let mut best_scored: Vec<Option<(bool, f64, usize)>> = vec![None; n_nodes];
 
-    let mut note = |node: usize, edge_index: usize| {
+    let mut note = |node: usize, edge_index: usize, non_loop: bool| {
         let score = scores[edge_index];
-        if best_scored[node]
-            .is_none_or(|current| ops::cmp_score_desc(score, current.0) == Ordering::Less)
-        {
-            best_scored[node] = Some((score, edge_index));
+        let better = best_scored[node].is_none_or(|current| {
+            (non_loop && !current.0)
+                || (non_loop == current.0
+                    && ops::cmp_score_desc(score, current.1) == Ordering::Less)
+        });
+        if better {
+            best_scored[node] = Some((non_loop, score, edge_index));
         }
     };
 
     for (edge_index, &(u, v)) in edges.iter().enumerate() {
-        note(u, edge_index);
-        if v != u {
-            note(v, edge_index);
+        let non_loop = u != v;
+        note(u, edge_index, non_loop);
+        if non_loop {
+            note(v, edge_index, true);
         }
     }
 
     let best_incident: Vec<Option<usize>> = best_scored
         .into_iter()
-        .map(|entry| entry.map(|(_, idx)| idx))
+        .map(|entry| entry.map(|(_, _, idx)| idx))
         .collect();
     plekton_kernels::isolates::apply_isolates_guard(n_nodes, edges, &best_incident, mask);
 }
@@ -467,17 +473,22 @@ fn restore_forest(n_nodes: usize, edges: &[(usize, usize)], scores: &[f64], mask
     }
     let mut ds = plekton_kernels::union_find::DisjointSet::new(n_nodes);
 
-    let mut unselected: Vec<usize> = Vec::new();
     for (idx, &(u, v)) in edges.iter().enumerate() {
-        if u == v {
-            continue;
-        }
-        if mask[idx] {
+        if u != v && mask[idx] {
             ds.union(u, v);
-        } else {
-            unselected.push(idx);
         }
     }
+    if ds.n_components() <= 1 {
+        return;
+    }
+
+    let mut unselected: Vec<usize> = edges
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(u, v))| {
+            (u != v && !mask[idx] && ds.find(u) != ds.find(v)).then_some(idx)
+        })
+        .collect();
 
     unselected.sort_by(|&a, &b| ops::cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b)));
     for idx in unselected {
@@ -789,5 +800,23 @@ mod tests {
         assert_eq!(res2.kept_edges.len(), 4);
         assert!(!res2.kept_mask[2], "lowest edge in triangle 1 dropped");
         assert!(!res2.kept_mask[3], "lowest edge in triangle 2 dropped");
+    }
+
+    #[test]
+    fn isolates_guard_prefers_real_edge_over_self_loop_even_on_tie() {
+        // Self-loop (0, 0) appears before real edge (0, 1) with equal or higher score.
+        // Guard::Isolates must restore (0, 1) rather than the self-loop.
+        let edges = [(0, 0), (0, 1), (1, 2)];
+        let scores = [0.5, 0.0, 1.0];
+        let strategy = Strategy::Threshold {
+            retention_ratio: 0.34, // keeps only (1, 2), leaving node 0 isolated
+            keep_lowest: false,
+        };
+        let res = sparsify(3, &edges, &scores, &strategy, Guard::Isolates).unwrap();
+        assert!(
+            !res.kept_mask[0],
+            "self-loop must not be chosen over real edge"
+        );
+        assert!(res.kept_mask[1], "real edge (0, 1) must save node 0");
     }
 }

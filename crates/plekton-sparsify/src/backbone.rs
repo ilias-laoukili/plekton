@@ -46,6 +46,11 @@ pub enum ProximityTransform {
     Inverse,
 }
 
+#[inline]
+fn linear_proximity_distance(score: f64, s_max: f64) -> f64 {
+    (1.0 - score.max(0.0) / s_max).clamp(0.0, 1.0)
+}
+
 /// Convert per-edge similarity scores into distances using the chosen [`ProximityTransform`].
 ///
 /// # Errors
@@ -70,7 +75,7 @@ pub fn proximity_to_distance_with(
     Ok(match transform {
         ProximityTransform::Linear => scores
             .iter()
-            .map(|&s| (1.0 - s.max(0.0) / s_max).clamp(0.0, 1.0))
+            .map(|&s| linear_proximity_distance(s, s_max))
             .collect(),
         ProximityTransform::Inverse => scores
             .iter()
@@ -110,7 +115,7 @@ pub fn proximity_to_distance(scores: &[f64], is_distance_metric: bool) -> Vec<f6
             } else if is_distance_metric {
                 s.max(0.0) / s_max
             } else {
-                (1.0 - s.max(0.0) / s_max).clamp(0.0, 1.0)
+                linear_proximity_distance(s, s_max)
             }
         })
         .collect()

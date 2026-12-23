@@ -34,13 +34,3 @@ pub fn cmp_score_asc(a: f64, b: f64) -> Ordering {
         (false, false) => a.total_cmp(&b),
     }
 }
-
-/// Indices `0..scores.len()` sorted by **descending** score.
-///
-/// Ties break by ascending index so the ordering is fully deterministic; `NaN`
-/// scores rank after all finite scores.
-pub fn indices_by_score_desc(scores: &[f64]) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..scores.len()).collect();
-    indices.sort_by(|&a, &b| cmp_score_desc(scores[a], scores[b]).then(a.cmp(&b)));
-    indices
-}

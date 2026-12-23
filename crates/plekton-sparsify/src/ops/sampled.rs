@@ -5,9 +5,10 @@
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-/// Floor applied to edge weights so a zero-scoring edge still has a (tiny)
-/// non-zero chance of being kept.
-const WEIGHT_FLOOR: f64 = 1e-8;
+/// Scale-relative floor factor applied to edge weights so zero-scoring edges
+/// still have a tiny positive chance of being kept without crushing small
+/// positive scores (such as high-weight effective resistances).
+const WEIGHT_FLOOR_FACTOR: f64 = 1e-8;
 
 /// The stream of `ChaCha8Rng::seed_from_u64(seed)` that sampling reads.
 ///
@@ -51,12 +52,30 @@ pub fn select(scores: &[f64], num_keep: usize, seed: u64) -> Vec<bool> {
         return vec![true; n_edges];
     }
 
+    let max_score = scores
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .fold(0.0_f64, f64::max);
+
     let mut rng = sampling_rng(seed);
 
     // Draw one uniform per edge, in order, so the stream is deterministic.
+    // Dividing by `max_score` rescales all keys by a positive constant (strictly
+    // order-preserving) and keeps weights in `[WEIGHT_FLOOR_FACTOR, 1.0]` so tiny
+    // positive scores (e.g. 1e-307) never overflow `ln(u) / weight` to `-inf`.
     let mut keyed: Vec<(f64, usize)> = (0..n_edges)
         .map(|edge_index| {
-            let weight = scores[edge_index].max(WEIGHT_FLOOR);
+            let s = scores[edge_index];
+            let weight = if max_score > 0.0 {
+                if s.is_finite() {
+                    (s / max_score).max(WEIGHT_FLOOR_FACTOR)
+                } else {
+                    WEIGHT_FLOOR_FACTOR
+                }
+            } else {
+                1.0
+            };
             // Clamp away from exactly 0.0 so ln() stays finite.
             let uniform: f64 = rng.gen::<f64>().max(f64::MIN_POSITIVE);
             (uniform.ln() / weight, edge_index)
@@ -101,5 +120,24 @@ mod tests {
             .filter_map(|(edge_index, &keep)| keep.then_some(edge_index))
             .collect();
         assert_eq!(kept, [2, 3, 4, 8, 10, 11]);
+    }
+
+    #[test]
+    fn tiny_scores_do_not_overflow_keys_to_neg_infinity() {
+        // Without scale normalization, scores at 1e-307 overflow `ln(u) / w` to `-inf`,
+        // causing ties broken by ascending index (always picking edge 0 instead of edge 9).
+        let mut scores = [1e-307_f64; 10];
+        scores[9] = 1e-303_f64;
+        let mut heavy_hits = 0usize;
+        for seed in 0..50_u64 {
+            let mask = select(&scores, 1, seed);
+            if mask[9] {
+                heavy_hits += 1;
+            }
+        }
+        assert!(
+            heavy_hits >= 45,
+            "expected heavy last edge (10000x score) to dominate, got {heavy_hits}/50"
+        );
     }
 }
