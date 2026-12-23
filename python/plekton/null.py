@@ -88,8 +88,8 @@ def _check_degrees(degrees: npt.ArrayLike) -> tuple[np.ndarray, bool]:
     if np.issubdtype(arr.dtype, np.unsignedinteger) and int(arr.max()) >= arr.shape[0]:
         return np.empty(0, dtype=np.int64), True
     out = np.ascontiguousarray(arr, dtype=np.int64)
-    if int(out.min()) < 0:
-        msg = f"degrees must be non-negative, got min {int(out.min())}"
+    if int(np.min(out)) < 0:
+        msg = f"degrees must be non-negative, got min {int(np.min(out))}"
         raise ValueError(msg)
     return out, False
 

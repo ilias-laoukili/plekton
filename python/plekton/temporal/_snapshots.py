@@ -127,7 +127,7 @@ def _check_snapshot_labels(
         raise ValueError(msg)
     check_uint64_fits_int64(arr, "node_labels")
     out: NDArray[np.int64] = np.ascontiguousarray(arr, dtype=np.int64)
-    if out.size and int(out.min()) < 0:
+    if out.size and int(np.min(out)) < 0:
         msg = "node_labels must be non-negative"
         raise ValueError(msg)
     return out

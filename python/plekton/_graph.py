@@ -259,7 +259,7 @@ def _check_weights(
     if not np.isfinite(out).all():
         msg = "weights must contain only finite values (no NaN or Inf)"
         raise ValueError(msg)
-    if n_edges and float(out.min()) <= 0.0:
+    if n_edges and float(np.min(out)) <= 0.0:
         msg = "weights must be strictly positive (> 0)"
         raise ValueError(msg)
     return out

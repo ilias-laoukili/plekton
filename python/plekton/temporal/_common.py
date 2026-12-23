@@ -108,7 +108,7 @@ def check_node_labels_1d(
         raise ValueError(msg)
     check_uint64_fits_int64(arr, "node_labels")
     out: NDArray[np.int64] = np.ascontiguousarray(arr, dtype=np.int64)
-    if n_nodes and int(out.min()) < 0:
+    if n_nodes and int(np.min(out)) < 0:
         msg = "node_labels must be non-negative"
         raise ValueError(msg)
     return out
@@ -134,7 +134,7 @@ def check_event_edges(
     out: NDArray[np.int64] = np.ascontiguousarray(raw, dtype=np.int64)
     if out.shape[0] == 0:
         return out
-    if int(out.min()) < 0 or int(out.max()) >= n_nodes:
+    if int(np.min(out)) < 0 or int(np.max(out)) >= n_nodes:
         msg = f"edge endpoints must be in 0..{n_nodes}"
         raise IndexError(msg)
     if bool((out[:, 0] == out[:, 1]).any()):

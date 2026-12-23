@@ -339,7 +339,7 @@ def generate_agm(
         msg = f"affiliations must be a real numeric matrix, got dtype {arr.dtype}"
         raise TypeError(msg)
     f_mat = np.ascontiguousarray(arr, dtype=np.float64)
-    if not np.isfinite(f_mat).all() or (f_mat.size > 0 and float(f_mat.min()) < 0.0):
+    if not np.isfinite(f_mat).all() or (f_mat.size > 0 and float(np.min(f_mat)) < 0.0):
         msg = "affiliations must contain only finite non-negative values"
         raise ValueError(msg)
     n_nodes, n_comms = f_mat.shape

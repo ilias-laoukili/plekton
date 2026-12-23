@@ -105,7 +105,8 @@ def _build_denoiser(
     node_in = (n_classes if n_classes > 0 else 1) + 2
     edge_in = 3
 
-    class _GraphTransformerLayer(torch.nn.Module):
+    # torch is Any when the extra is absent; unused-ignore keeps the torch-typed CI job clean.
+    class _GraphTransformerLayer(torch.nn.Module):  # type: ignore[misc, unused-ignore]
         def __init__(self) -> None:
             super().__init__()
             self.n_heads = n_heads
@@ -175,7 +176,7 @@ def _build_denoiser(
             e = e * pair_mask.unsqueeze(-1).float()
             return h, e
 
-    class _Denoiser(torch.nn.Module):
+    class _Denoiser(torch.nn.Module):  # type: ignore[misc, unused-ignore]
         def __init__(self) -> None:
             super().__init__()
             self.n_classes = n_classes
