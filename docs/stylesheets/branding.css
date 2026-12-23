@@ -35,13 +35,16 @@
   right: 0;
   z-index: 2147483000;
   box-sizing: border-box;
+  width: 100%;
   height: var(--brand-topbar-h);
+  overflow: visible;
   display: flex;
   align-items: center;
   gap: 18px;
   padding: 0 16px;
   font-family: var(--brand-font-sans);
   font-size: 14px;
+  line-height: 20px;
   background: var(--brand-navy);
   color: #fff;
   border-bottom: 1px solid #2b2b38;

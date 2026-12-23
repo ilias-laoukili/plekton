@@ -35,6 +35,8 @@ hooks:
   - docs/hooks.py
 exclude_docs: |
   /*.py
+  __pycache__/
+  *.pyc
   /overrides/
 
 plugins:

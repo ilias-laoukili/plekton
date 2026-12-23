@@ -56,3 +56,30 @@
 .md-typeset .note > summary::before {
   background-color: var(--brand-link);
 }
+
+/* Light/dark SVG charts follow html[data-theme] toggled by the shared topbar. */
+.plekton-chart-wrap {
+  margin: 1rem 0;
+}
+.plekton-chart {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.plekton-chart-dark { display: none; }
+:root[data-theme="dark"] .plekton-chart-light { display: none; }
+:root[data-theme="dark"] .plekton-chart-dark { display: block; }
+@media (max-width: 600px) {
+  .plekton-chart-wrap {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .plekton-chart-wrap .plekton-chart {
+    min-width: 620px;
+  }
+}
+
+/* Keep Material's copy-code icon legible in both themes (not faded into --brand-border). */
+.md-code__button { color: var(--brand-muted); opacity: .7; }
+.md-code__button:hover,
+.md-code__button:focus-visible { color: var(--brand-link); opacity: 1; }

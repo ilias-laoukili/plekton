@@ -6,7 +6,7 @@
      in docs/overrides/ and docs/build.py. -->
 <nav class="plekton-topbar" data-md-component="header" data-pagefind-ignore aria-label="Site">
   <label class="plekton-drawer" for="__drawer" title="Navigation" aria-label="Navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg></label>
-  <a class="plekton-brand" href="/"><img src="/assets/logo-dark.svg" alt="" width="22" height="22"> plekton</a>
+  <a class="plekton-brand" href="/"><img src="/assets/logo-dark.svg" alt="" width="20" height="20"> plekton</a>
   <a href="/" data-section="docs">Docs</a>
   <a href="/api/core/" data-section="api">Python API</a>
   <a href="/rust/plekton/" data-section="rust">Rust API</a>
@@ -37,7 +37,7 @@
   var input = document.getElementById("plekton-search-input");
   var resultsEl = document.getElementById("plekton-search-results");
   var seg = document.getElementById("plekton-theme-seg");
-  var pagefind = null, pfFailed = false, lastFocus = null, debounceT = null;
+  var pagefind = null, pfPromise = null, pfFailed = false, lastFocus = null, debounceT = null;
   var items = [], selIdx = -1, searchSeq = 0;
 
   function note(text) {
@@ -62,9 +62,12 @@
   }
   function ensurePagefind() {
     if (pagefind || pfFailed) { return Promise.resolve(); }
-    return import("/pagefind/pagefind.js")
-      .then(function (m) { pagefind = m; })
-      .catch(function () { pfFailed = true; });
+    if (!pfPromise) {
+      pfPromise = import("/pagefind/pagefind.js")
+        .then(function (m) { pagefind = m; })
+        .catch(function () { pfFailed = true; });
+    }
+    return pfPromise;
   }
   function setSelected(i) {
     if (!items.length) { return; }
@@ -111,19 +114,23 @@
     var seq = ++searchSeq;
     ensurePagefind().then(function () {
       if (pfFailed) { note("No search index here: python docs/build.py builds it."); return; }
-      pagefind.search(q).then(function (res) {
-        if (seq !== searchSeq) { return; }
-        Promise.all(res.results.slice(0, 30).map(function (r) { return r.data(); }))
-          .then(function (datas) {
-            if (seq !== searchSeq) { return; }
-            var groups = {};
-            datas.forEach(function (d) {
-              var g = (d.meta && d.meta.section) || "Docs";
-              (groups[g] = groups[g] || []).push(d);
+      pagefind.search(q)
+        .then(function (res) {
+          if (seq !== searchSeq) { return; }
+          return Promise.all(res.results.slice(0, 30).map(function (r) { return r.data(); }))
+            .then(function (datas) {
+              if (seq !== searchSeq) { return; }
+              var groups = {};
+              datas.forEach(function (d) {
+                var g = (d.meta && d.meta.section) || "Docs";
+                (groups[g] = groups[g] || []).push(d);
+              });
+              render(groups);
             });
-            render(groups);
-          });
-      });
+        })
+        .catch(function () {
+          if (seq === searchSeq) { note("Search is temporarily unavailable."); }
+        });
     });
   }
 
@@ -155,9 +162,15 @@
     }
   }, true);
 
-  /* Theme control: stores the preference; plektonTheme (head.html) applies it. */
+  /* Theme control: stores the shared anamorph-theme cookie (+ localStorage fallback);
+     plektonTheme (head.html) applies it. */
   function pref() {
-    try { return localStorage.getItem("plekton-theme") || "auto"; } catch (err) { return "auto"; }
+    return typeof plektonReadTheme === "function" ? plektonReadTheme() : "auto";
+  }
+  function writePref(choice) {
+    var domain = /(^|\.)anamorphlab\.com$/.test(location.hostname) ? "; domain=.anamorphlab.com" : "";
+    document.cookie = "anamorph-theme=" + choice + "; path=/; max-age=31536000; samesite=lax" + domain;
+    try { localStorage.setItem("plekton-theme", choice); } catch (err) {}
   }
   function sync() {
     var p = pref();
@@ -170,7 +183,7 @@
   seg.addEventListener("click", function (e) {
     var b = e.target.closest("button");
     if (!b) { return; }
-    try { localStorage.setItem("plekton-theme", b.dataset.themeChoice); } catch (err) {}
+    writePref(b.dataset.themeChoice);
     sync();
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", sync);
