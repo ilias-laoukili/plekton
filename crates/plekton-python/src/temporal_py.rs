@@ -16,13 +16,9 @@ use plekton::{
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
 use crate::{
-    edges_py::{read_edges, try_to_i64, usize_edges_to_array2},
+    edges_py::{read_edges, try_to_i64, usize_edges_to_array2_synth as edges_to_array2},
     err as map_err,
 };
-
-fn edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, SynthGraphError> {
-    usize_edges_to_array2(edges).map_err(SynthGraphError::GenerationFailed)
-}
 
 type SignalsPyOut<'py> = (Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<f64>>);
 
@@ -224,19 +220,14 @@ fn fit_hawkes_params(
     timestamps: PyReadonlyArray1<'_, f64>,
     duration: f64,
 ) -> PyResult<(f64, Option<f64>)> {
-    let src_slice = sources
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("sources must be C-contiguous"))?;
-    let mut src_usize = Vec::with_capacity(src_slice.len());
-    for &s in src_slice {
+    let src_view = sources.as_array();
+    let mut src_usize = Vec::with_capacity(src_view.len());
+    for &s in src_view {
         let u = usize::try_from(s)
             .map_err(|_| PyValueError::new_err(format!("negative source node id {s}")))?;
         src_usize.push(u);
     }
-    let ts_vec = timestamps
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("timestamps must be C-contiguous"))?
-        .to_vec();
+    let ts_vec: Vec<f64> = timestamps.as_array().iter().copied().collect();
     py.allow_threads(|| fit_hawkes_params_core(n_nodes, &src_usize, &ts_vec, duration))
         .map_err(map_err)
 }
@@ -253,8 +244,7 @@ fn fit_hawkes_params_undirected(
 ) -> PyResult<(f64, Option<f64>)> {
     let ends = |array: &PyReadonlyArray1<'_, i64>| -> PyResult<Vec<usize>> {
         array
-            .as_slice()
-            .map_err(|_| PyValueError::new_err("event ends must be C-contiguous"))?
+            .as_array()
             .iter()
             .map(|&id| {
                 usize::try_from(id)
@@ -272,10 +262,7 @@ fn fit_hawkes_params_undirected(
         )));
     }
     let edges: Vec<(usize, usize)> = src_vec.into_iter().zip(dst_vec).collect();
-    let ts_vec = timestamps
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("timestamps must be C-contiguous"))?
-        .to_vec();
+    let ts_vec: Vec<f64> = timestamps.as_array().iter().copied().collect();
     py.allow_threads(|| fit_hawkes_params_undirected_core(n_nodes, &edges, &ts_vec, duration))
         .map_err(map_err)
 }

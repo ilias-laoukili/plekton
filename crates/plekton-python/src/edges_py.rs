@@ -51,6 +51,14 @@ pub fn usize_edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, 
     pairs_to_array2(pairs)
 }
 
+/// Convert `Vec<(usize, usize)>` into an owned `(E, 2)` array, mapping errors to
+/// [`plekton::SynthGraphError::GenerationFailed`].
+pub fn usize_edges_to_array2_synth(
+    edges: Vec<(usize, usize)>,
+) -> Result<Array2<i64>, plekton::SynthGraphError> {
+    usize_edges_to_array2(edges).map_err(plekton::SynthGraphError::GenerationFailed)
+}
+
 /// Read an `[E, 2]` int64 edge array into `(usize, usize)` pairs, validating
 /// that every endpoint lies in `[0, n_nodes)`.
 #[allow(

@@ -17,13 +17,9 @@ use plekton::{
 use pyo3::{prelude::*, types::PyModule};
 
 use crate::{
-    edges_py::{to_i64, usize_edges_to_array2 as edges_to_arr},
+    edges_py::{to_i64, usize_edges_to_array2_synth as usize_edges_to_array2},
     err as map_err,
 };
-
-fn usize_edges_to_array2(edges: Vec<(usize, usize)>) -> Result<Array2<i64>, SynthGraphError> {
-    edges_to_arr(edges).map_err(SynthGraphError::GenerationFailed)
-}
 
 #[pyfunction]
 #[pyo3(signature = (degree_counts, clustering_by_degree, seed))]

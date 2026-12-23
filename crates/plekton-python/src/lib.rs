@@ -420,16 +420,32 @@ fn graph_to_json<'py>(
             .as_ref()
             .map(|(flat, feat_dim)| (flat.as_slice(), *feat_dim));
         if !directed && weights_vec.is_none() {
-            // Canonicalise in place without allocating a second edge buffer.
-            raw_edges.retain_mut(|edge| {
+            // Validate endpoints & forbid self-loops before canonicalising so
+            // invalid pairs like (-5, -5) or (999, 999) are never silently dropped.
+            let bound = i64::try_from(n_nodes).unwrap_or(i64::MAX);
+            for edge in &mut raw_edges {
+                if edge.0 < 0 || edge.1 < 0 {
+                    return Err(SynthGraphError::InvalidParameter(format!(
+                        "edge ({}, {}) must have non-negative endpoints",
+                        edge.0, edge.1
+                    )));
+                }
+                if edge.0 >= bound || edge.1 >= bound {
+                    return Err(SynthGraphError::InvalidParameter(format!(
+                        "edge ({}, {}) out of bounds for n_nodes={n_nodes}",
+                        edge.0, edge.1
+                    )));
+                }
                 if edge.0 == edge.1 {
-                    return false;
+                    return Err(SynthGraphError::InvalidParameter(format!(
+                        "edge ({}, {}) is a self-loop",
+                        edge.0, edge.1
+                    )));
                 }
                 if edge.0 > edge.1 {
                     std::mem::swap(&mut edge.0, &mut edge.1);
                 }
-                true
-            });
+            }
             raw_edges.sort_unstable();
             raw_edges.dedup();
         }
@@ -610,12 +626,12 @@ fn validate_json_edges(
             if source == target {
                 return Err(format!("self-loop ({source}, {target}) is not allowed"));
             }
-            let key = if directed {
-                (source, target)
-            } else {
-                plekton_kernels::canonical::canon_edge(source, target)
-            };
-            if !seen.insert(key) {
+            if !directed && source > target {
+                return Err(format!(
+                    "undirected edge ({source}, {target}) is not canonical (expected source < target)"
+                ));
+            }
+            if !seen.insert((source, target)) {
                 return Err(format!(
                     "duplicate edge ({source}, {target}) is not allowed"
                 ));

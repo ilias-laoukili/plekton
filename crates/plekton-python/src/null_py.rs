@@ -23,7 +23,7 @@ use pyo3::{
 };
 
 use crate::{
-    edges_py::{read_edges, read_labels, usize_edges_to_array2 as edges_to_array2},
+    edges_py::{read_edges, read_labels, usize_edges_to_array2_synth as edges_to_array2},
     err as map_err,
 };
 
@@ -85,7 +85,7 @@ fn configuration_model_simple<'py>(
     let arr = py
         .allow_threads(|| {
             let edges = cm_simple(&degs, n_swaps, Some(seed))?;
-            edges_to_array2(edges).map_err(SynthGraphError::GenerationFailed)
+            edges_to_array2(edges)
         })
         .map_err(map_err)?;
     Ok(arr.into_pyarray(py))
@@ -104,7 +104,7 @@ fn rewire_degree_preserving<'py>(
     let arr = py
         .allow_threads(|| {
             let rewired = rewire_core(n_nodes, &edge_pairs, n_swaps, Some(seed))?;
-            edges_to_array2(rewired).map_err(SynthGraphError::GenerationFailed)
+            edges_to_array2(rewired)
         })
         .map_err(map_err)?;
     Ok(arr.into_pyarray(py))
@@ -134,7 +134,7 @@ fn rewire_degree_preserving_batch<'py>(
             )?;
             batch
                 .into_iter()
-                .map(|e| edges_to_array2(e).map_err(SynthGraphError::GenerationFailed))
+                .map(edges_to_array2)
                 .collect::<Result<Vec<Array2<i64>>, SynthGraphError>>()
         })
         .map_err(map_err)?;
