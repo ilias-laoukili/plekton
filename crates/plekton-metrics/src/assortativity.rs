@@ -66,24 +66,43 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
         return None;
     }
 
-    // Canonicalise to simple undirected edges in input order (ignore self-loops,
-    // OOB, duplicates) so simple graphs keep bit-identical summation order.
-    let mut seen: std::collections::HashSet<(usize, usize)> =
-        std::collections::HashSet::with_capacity(edges.len());
-    let mut simple: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
+    // Fast path: already strictly-ascending canonical simple edges need zero extra
+    // allocation and preserve exact input summation order.
+    let mut is_sorted_simple = true;
+    let mut prev: Option<(usize, usize)> = None;
     for &(u, v) in edges {
-        if let Some(edge) = plekton_kernels::canonical::canon_simple_edge(n_nodes, u, v) {
-            if seen.insert(edge) {
-                simple.push(edge);
+        if u >= v || v >= n_nodes || prev.is_some_and(|p| p >= (u, v)) {
+            is_sorted_simple = false;
+            break;
+        }
+        prev = Some((u, v));
+    }
+
+    let deduped: Vec<(usize, usize)>;
+    let simple: &[(usize, usize)] = if is_sorted_simple {
+        edges
+    } else {
+        // Canonicalise to simple undirected edges in input order (ignore self-loops,
+        // OOB, duplicates) so simple graphs keep bit-identical summation order.
+        let mut seen: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::with_capacity(edges.len());
+        let mut buf: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
+        for &(u, v) in edges {
+            if let Some(edge) = plekton_kernels::canonical::canon_simple_edge(n_nodes, u, v) {
+                if seen.insert(edge) {
+                    buf.push(edge);
+                }
             }
         }
-    }
+        deduped = buf;
+        &deduped
+    };
     if simple.is_empty() {
         return None;
     }
 
     let mut degree = vec![0usize; n_nodes];
-    for &(source, target) in &simple {
+    for &(source, target) in simple {
         degree[source] += 1;
         degree[target] += 1;
     }
@@ -97,7 +116,7 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
     //   var  = Σ_i ((j_i - mean)² + (k_i - mean)²) / 2
     // Plain IEEE ops (no fused mul_add) keep rounding identical across OS/CPU targets.
     let mut sum_half_degree = 0.0f64;
-    for &(source, target) in &simple {
+    for &(source, target) in simple {
         let d_s = crate::count_to_f64(degree[source]);
         let d_t = crate::count_to_f64(degree[target]);
         sum_half_degree += f64::midpoint(d_s, d_t);
@@ -109,7 +128,7 @@ pub fn degree_assortativity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<
         clippy::suboptimal_flops,
         reason = "plain IEEE rounding keeps JSON digests identical across OS/CPU targets"
     )]
-    for &(source, target) in &simple {
+    for &(source, target) in simple {
         let dj = crate::count_to_f64(degree[source]) - mean;
         let dk = crate::count_to_f64(degree[target]) - mean;
         cov += dj * dk;
@@ -228,6 +247,16 @@ mod tests {
         assert_eq!(
             degree_assortativity(3, &[(0, 1), (1, 2), (0, 0)]),
             Some(-1.0)
+        );
+    }
+
+    #[test]
+    fn sorted_simple_fast_path_matches_unsorted_order_exactly() {
+        let sorted = vec![(0, 1), (0, 2), (0, 3), (1, 2), (2, 4), (3, 4), (4, 5)];
+        let unsorted = vec![(4, 5), (0, 2), (2, 1), (3, 4), (0, 1), (0, 3), (2, 4)];
+        assert_eq!(
+            degree_assortativity(6, &sorted),
+            degree_assortativity(6, &unsorted)
         );
     }
 }

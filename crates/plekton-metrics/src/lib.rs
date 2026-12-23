@@ -118,6 +118,31 @@ pub(crate) fn sorted_neighbours(
     neighbours
 }
 
+/// Build `(degrees, oriented)` for exact `O(E^{3/2})` Chiba–Nishizeki triangle counting.
+///
+/// Each simple undirected edge `{u, v}` is oriented from lower `(degree, id)` to
+/// higher `(degree, id)`. Because `sorted_neighbours` produces sorted deduplicated
+/// lists, every `oriented[u]` is already sorted ascending and deduplicated.
+pub(crate) fn oriented_simple_adjacency(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let adj = sorted_neighbours(n_nodes, edges, true);
+    let degrees: Vec<usize> = adj.iter().map(Vec::len).collect();
+    let oriented: Vec<Vec<usize>> = (0..n_nodes)
+        .into_par_iter()
+        .map(|u| {
+            let key_u = (degrees[u], u);
+            adj[u]
+                .iter()
+                .copied()
+                .filter(|&v| key_u < (degrees[v], v))
+                .collect()
+        })
+        .collect();
+    (degrees, oriented)
+}
+
 /// Count elements common to two sorted deduplicated slices in `O(min(|a|, |b|) log max)`.
 #[inline]
 pub(crate) fn sorted_intersection_count(a: &[usize], b: &[usize]) -> usize {

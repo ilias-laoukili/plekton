@@ -70,31 +70,26 @@ pub fn transitivity(n_nodes: usize, edges: &[(usize, usize)]) -> Option<f64> {
         return None;
     }
 
-    let adjacency = crate::sorted_neighbours(n_nodes, edges, true);
+    let (degrees, oriented) = crate::oriented_simple_adjacency(n_nodes, edges);
 
-    // Count triangles over deduplicated simple edges (u < v): each triangle is
-    // counted 3× (once per edge), so divide by 3. Integer addition is exact and
-    // associative, so parallel summation is deterministic.
+    // Exact O(E^{3/2}) Chiba–Nishizeki triangle counting: each triangle {u, v, w}
+    // is counted once at its minimum `(degree, id)` vertex. Integer addition is
+    // exact and associative, so parallel summation is deterministic.
     let triangle_count: usize = (0..n_nodes)
         .into_par_iter()
         .map(|u| {
-            let neighbours_u = &adjacency[u];
-            neighbours_u
+            let nbrs_u = &oriented[u];
+            nbrs_u
                 .iter()
-                .filter(|&&v| v > u)
-                .map(|&v| crate::sorted_intersection_count(neighbours_u, &adjacency[v]))
+                .map(|&v| crate::sorted_intersection_count(nbrs_u, &oriented[v]))
                 .sum::<usize>()
         })
-        .sum::<usize>()
-        / 3;
+        .sum();
 
     // Open triplets: `Σ_v deg(v) · (deg(v) - 1) / 2`.
-    let open_triplet_count: usize = adjacency
+    let open_triplet_count: usize = degrees
         .iter()
-        .map(|neighbours| {
-            let degree = neighbours.len();
-            degree.saturating_sub(1) * degree / 2
-        })
+        .map(|&degree| degree.saturating_sub(1) * degree / 2)
         .sum();
 
     if open_triplet_count == 0 {
