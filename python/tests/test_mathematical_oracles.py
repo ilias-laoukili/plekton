@@ -14,7 +14,6 @@ from __future__ import annotations
 import math
 from typing import Literal
 
-import networkx as nx
 import numpy as np
 import plekton
 import pytest
@@ -381,6 +380,7 @@ def test_platonov_homophily_and_li_match_independent_reference() -> None:
 
 def test_structural_metrics_and_similarities_match_networkx() -> None:
     """Differential check of clustering, transitivity, assortativity, components, density, sims."""
+    nx = pytest.importorskip("networkx")
     for g in (
         plekton.generate_sbm(40, 4, 0.30, 0.04, seed=21),
         plekton.generate_ba(35, m=3, seed=22),

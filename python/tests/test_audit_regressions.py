@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import networkx as nx
 import numpy as np
 import plekton
 import pytest
@@ -27,7 +26,6 @@ from plekton import (
     temporal,
 )
 from plekton import _plekton as ext
-from plekton.nx import networkx_to_json, to_networkx
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -124,6 +122,9 @@ def test_json_to_graph_and_networkx_strict_validation() -> None:
     }
     with pytest.raises(ValueError, match=r"outside 0\.\.2"):
         ext.json_to_graph(json.dumps(bad_doc))
+
+    nx = pytest.importorskip("networkx")
+    from plekton.nx import networkx_to_json, to_networkx  # noqa: PLC0415
 
     with pytest.raises(ValueError, match=r"outside 0\.\.2"):
         to_networkx(bad_doc)
@@ -578,6 +579,9 @@ def test_second_audit_regressions_temporal_diffusion_nx_and_verus_sync(tmp_path:
     assert np.isclose(sum(reloaded._m_node), 1.0, atol=1e-12)  # noqa: SLF001
 
     # #12: to_networkx preserves original_id even when JSON key is unicode-escaped.
+    pytest.importorskip("networkx")
+    from plekton.nx import to_networkx  # noqa: PLC0415
+
     escaped_json = (
         '{"metadata":{"schema":"plekton.graph/v2","n_nodes":2,"n_edges":1,"directed":false,'
         '"weighted":false},"nodes":[{"id":0,"\\u006friginal_id":"alpha"},'
