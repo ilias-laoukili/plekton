@@ -27,7 +27,9 @@ FORBIDDEN_TCB_TOKENS: frozenset[str] = frozenset(
     {
         "assume",
         "assume_specification",
+        "assume_termination",
         "admit",
+        "exec_allows_no_decreases_clause",
         "external_body",
         "external_fn_specification",
         "external_type_specification",
@@ -46,7 +48,6 @@ _TOKEN_RE = re.compile(
     r"""
     \s+                                       | # whitespace
     //[^\n]*                                  | # line comment
-    /\*[\s\S]*?\*/                            | # block comment
     "(?:\\.|[^"\\])*"                         | # string literal
     '(?:\\.|[^'\\])'                          | # char literal
     '[A-Za-z_][A-Za-z0-9_]*                   | # lifetime
@@ -59,10 +60,44 @@ _TOKEN_RE = re.compile(
     re.VERBOSE,
 )
 
+_RAW_STR_START_RE = re.compile(r'(?:b|c)?r(#*)"')
+_CFG_TEST_ATTR: list[str] = ["#", "[", "cfg", "(", "test", ")", "]"]
 _CLAUSE_KEYWORDS: frozenset[str] = frozenset({"requires", "ensures", "invariant", "decreases"})
 _BLOCK_EXPR_KEYWORDS: frozenset[str] = frozenset({"match", "if", "else"})
 _CLOSE_FOR: dict[str, str] = {"{": "}", "(": ")", "[": "]"}
 _MIN_PAREN_TOKENS = 2
+
+
+def _scan_block_comment(source: str, start: int) -> int:
+    """Return index past a possibly nested Rust ``/* ... */`` block comment."""
+    depth = 1
+    pos = start + 2
+    n = len(source)
+    while pos < n and depth > 0:
+        two = source[pos : pos + 2]
+        if two == "/*":
+            depth += 1
+            pos += 2
+        elif two == "*/":
+            depth -= 1
+            pos += 2
+        else:
+            pos += 1
+    if depth != 0:
+        msg = f"unterminated block comment at offset {start}"
+        raise ValueError(msg)
+    return pos
+
+
+def _scan_raw_string(source: str, start: int, hashes: str) -> int:
+    """Return index past a Rust raw string literal starting at ``start``."""
+    quote_pos = source.index('"', start)
+    closing = '"' + hashes
+    end_pos = source.find(closing, quote_pos + 1)
+    if end_pos == -1:
+        msg = f"unterminated raw string literal at offset {start}"
+        raise ValueError(msg)
+    return end_pos + len(closing)
 
 
 def tokenize(source: str) -> list[str]:
@@ -71,13 +106,22 @@ def tokenize(source: str) -> list[str]:
     pos = 0
     n = len(source)
     while pos < n:
+        if source[pos : pos + 2] == "/*":
+            pos = _scan_block_comment(source, pos)
+            continue
+        raw_match = _RAW_STR_START_RE.match(source, pos)
+        if raw_match is not None:
+            end = _scan_raw_string(source, pos, raw_match.group(1))
+            tokens.append(source[pos:end])
+            pos = end
+            continue
         match = _TOKEN_RE.match(source, pos)
         if match is None:
             msg = f"unrecognized token starting with {source[pos : pos + 16]!r} at offset {pos}"
             raise ValueError(msg)
         tok = match.group(0)
         pos = match.end()
-        if not tok[0].isspace() and not tok.startswith(("//", "/*")):
+        if not tok[0].isspace() and not tok.startswith("//"):
             tokens.append(tok)
     return tokens
 
@@ -116,12 +160,33 @@ def _skip_attribute(tokens: list[str], idx: int) -> int:
 
 
 def _extract_verus_body(tokens: list[str]) -> list[str]:
-    """Extract the token slice inside ``verus! { ... }``."""
-    for idx in range(len(tokens) - 2):
-        if tokens[idx] == "verus" and tokens[idx + 1] == "!" and tokens[idx + 2] == "{":
+    """Extract all ``verus! { ... }`` bodies and reject executable items outside them."""
+    body: list[str] = []
+    found_verus = False
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "#":
+            idx = _skip_attribute(tokens, idx)
+            continue
+        if tok == "use":
+            while idx < n and tokens[idx] != ";":
+                idx += 1
+            idx += 1
+            continue
+        if idx + 2 < n and tok == "verus" and tokens[idx + 1] == "!" and tokens[idx + 2] == "{":
             end = find_matching(tokens, idx + 2)
-            return tokens[idx + 3 : end]
-    return tokens
+            body.extend(tokens[idx + 3 : end])
+            found_verus = True
+            idx = end + 1
+            continue
+        msg = f"unexpected token {tok!r} outside verus! {{ ... }} at token index {idx}"
+        raise ValueError(msg)
+    if not found_verus:
+        msg = "missing verus! { ... } block in verified module"
+        raise ValueError(msg)
+    return body
 
 
 def _is_ghost_fn_start(tokens: list[str], idx: int) -> bool:
@@ -248,6 +313,22 @@ def _strip_verus_tokens(tokens: list[str]) -> list[str]:
     return out
 
 
+def _skip_cfg_test_item(tokens: list[str], idx: int) -> int:
+    """Skip the Rust item after ``#[cfg(test)]`` (either ``...;`` or ``... { ... }``)."""
+    pos = idx
+    n = len(tokens)
+    while pos < n and tokens[pos] == "#":
+        pos = _skip_attribute(tokens, pos)
+    while pos < n:
+        tok = tokens[pos]
+        if tok == ";":
+            return pos + 1
+        if tok == "{":
+            return find_matching(tokens, pos) + 1
+        pos = find_matching(tokens, pos) + 1 if tok in _CLOSE_FOR else pos + 1
+    return pos
+
+
 def _strip_kernel_tokens(tokens: list[str]) -> list[str]:
     """Strip Rust-only attributes, imports, ``const`` fn qualifiers, and ``#[cfg(test)]`` blocks."""
     out: list[str] = []
@@ -258,8 +339,8 @@ def _strip_kernel_tokens(tokens: list[str]) -> list[str]:
         if tok == "#":
             next_idx = _skip_attribute(tokens, idx)
             attr_tokens = tokens[idx:next_idx]
-            if "cfg" in attr_tokens and "test" in attr_tokens:
-                idx = _skip_through_brace_block(tokens, next_idx)
+            if attr_tokens == _CFG_TEST_ATTR:
+                idx = _skip_cfg_test_item(tokens, next_idx)
                 continue
             idx = next_idx
             continue
@@ -395,29 +476,39 @@ def main() -> int:
     """Run TCB audit, module parity check, and executable token-stream comparison."""
     errors: list[str] = []
 
-    verus_files = sorted(p.name for p in VERUS_SRC.glob("*.rs"))
-    kernel_files = sorted(p.name for p in KERNELS_SRC.glob("*.rs"))
+    verus_files = sorted(p.relative_to(VERUS_SRC).as_posix() for p in VERUS_SRC.rglob("*.rs"))
+    kernel_files = sorted(p.relative_to(KERNELS_SRC).as_posix() for p in KERNELS_SRC.rglob("*.rs"))
     if verus_files != kernel_files:
         errors.append(f"module mismatch: verus={verus_files} vs kernels={kernel_files}")
 
     for name in verus_files:
         errors.extend(audit_tcb(VERUS_SRC / name))
 
+    kernel_set = set(kernel_files)
     for name in verus_files:
-        if name == "lib.rs":
+        if name not in kernel_set:
             continue
         verus_raw = tokenize((VERUS_SRC / name).read_text(encoding="utf-8"))
         kernel_raw = tokenize((KERNELS_SRC / name).read_text(encoding="utf-8"))
 
-        struct_name = "DisjointSet" if name == "union_find.rs" else None
-        verus_exec = _normalize_exec_idioms(
-            _strip_verus_tokens(_extract_verus_body(verus_raw)),
-            struct_name=struct_name,
-        )
-        kernel_exec = _normalize_exec_idioms(
-            _strip_kernel_tokens(kernel_raw),
-            struct_name=struct_name,
-        )
+        if name == "lib.rs":
+            verus_exec = _strip_kernel_tokens(verus_raw)
+            kernel_exec = _strip_kernel_tokens(kernel_raw)
+        else:
+            struct_name = "DisjointSet" if name == "union_find.rs" else None
+            try:
+                verus_body = _extract_verus_body(verus_raw)
+            except ValueError as exc:
+                errors.append(f"{name}: {exc}")
+                continue
+            verus_exec = _normalize_exec_idioms(
+                _strip_verus_tokens(verus_body),
+                struct_name=struct_name,
+            )
+            kernel_exec = _normalize_exec_idioms(
+                _strip_kernel_tokens(kernel_raw),
+                struct_name=struct_name,
+            )
 
         if verus_exec != kernel_exec:
             diff_pos = next(
