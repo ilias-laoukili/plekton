@@ -379,8 +379,7 @@ fn measure(entities: &[Entity], edges: &[(usize, usize)], top_hubs: usize) -> Me
     // for all simple-graph metrics.
     let mut simple_edges: Vec<(usize, usize)> = edges
         .iter()
-        .filter(|&&(u, v)| u != v && u < n && v < n)
-        .map(|&(u, v)| (u.min(v), u.max(v)))
+        .filter_map(|&(u, v)| plekton_kernels::canonical::canon_simple_edge(n, u, v))
         .collect();
     simple_edges.sort_unstable();
     simple_edges.dedup();

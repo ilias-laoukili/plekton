@@ -34,8 +34,7 @@ const PALETTE: [&str; 8] = [
 
 /// Escape a string for a DOT quoted identifier (used when `text` contains no `\`).
 fn escape(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    text.replace('"', "\\\"")
         .replace('\r', "\\r")
         .replace('\n', "\\n")
         .replace('\0', "\\0")
@@ -59,6 +58,9 @@ fn dot_value(text: &str) -> String {
             '\r' => out.push_str("&#13;"),
             '\n' => out.push_str("<BR/>"),
             '\0' => out.push_str("\\0"),
+            c if c.is_control() && c != '\t' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
             _ => out.push(ch),
         }
     }
@@ -427,5 +429,22 @@ mod tests {
         // Must never emit an unclosed quoted string ending in `\"`.
         assert!(!dot.contains(r#"\"","#), "{dot}");
         assert!(!dot.contains(r#"\"]"#), "{dot}");
+    }
+
+    #[test]
+    fn xml_illegal_control_chars_in_html_labels_are_escaped() {
+        let graph = build(
+            Extraction {
+                entities: vec![Entity::new("win:path:C:\\dir\x00\x07\\", "path")],
+                records_parsed: 1,
+                ..Extraction::default()
+            },
+            DEFAULT_TOP_HUBS,
+        );
+        let dot = to_dot(&graph);
+        assert!(!dot.contains('\x00'), "raw NUL leaked into DOT:\n{dot}");
+        assert!(!dot.contains('\x07'), "raw BEL leaked into DOT:\n{dot}");
+        assert!(dot.contains(r"\0"), "{dot}");
+        assert!(dot.contains(r"\x07"), "{dot}");
     }
 }

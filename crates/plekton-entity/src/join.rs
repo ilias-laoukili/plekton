@@ -38,7 +38,7 @@
 //! and never *raise the cap* — raising it makes the next run bigger, which is the opposite of
 //! what a budget is for.
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
     model::{Extraction, Relation},
@@ -139,6 +139,11 @@ pub enum JoinError {
         /// What it was read as.
         base: String,
     },
+    /// The join window was negative, non-finite, or exceeded `i64` nanosecond range.
+    InvalidWindow {
+        /// The supplied window, in seconds.
+        window_s: f64,
+    },
 }
 
 impl std::fmt::Display for JoinError {
@@ -185,6 +190,10 @@ impl std::fmt::Display for JoinError {
                 "`{at}` does not parse as `{base}`, which is the base its contract declares. \
                  The contract and the artifact disagree, and this will not guess which is right."
             ),
+            Self::InvalidWindow { window_s } => write!(
+                f,
+                "join window `{window_s}` must be finite, >= 0.0, and representable in i64 nanoseconds"
+            ),
         }
     }
 }
@@ -204,38 +213,200 @@ struct Observed {
     value: String,
 }
 
-/// Read one timestamp on the base its contract declared.
+/// Validate and convert `window_s` (seconds) into non-negative `i64` nanoseconds.
+fn window_to_nanos(window_s: f64) -> Result<i64, JoinError> {
+    const MAX_NS_EXCL: f64 = 9_223_372_036_854_775_808.0;
+    if !window_s.is_finite() || window_s < 0.0 {
+        return Err(JoinError::InvalidWindow { window_s });
+    }
+    let nanos = window_s * 1e9;
+    if !nanos.is_finite() || nanos >= MAX_NS_EXCL {
+        return Err(JoinError::InvalidWindow { window_s });
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "range-checked finite and strictly inside [0, 2^63) nanoseconds above"
+    )]
+    Ok(nanos as i64)
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<i128> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0_i128;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_frac_nanos(bytes: &[u8]) -> Option<i128> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut nanos = 0_i128;
+    for i in 0..9 {
+        let digit = bytes.get(i).map_or(0, |&b| i128::from(b - b'0'));
+        nanos = nanos * 10 + digit;
+    }
+    Some(nanos)
+}
+
+const fn days_in_month(year: i128, month: i128) -> i128 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-from-epoch day count (exact for all proleptic Gregorian dates).
+const fn days_from_civil(year: i128, month: i128, day: i128) -> i128 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Zero-dependency RFC 3339 timestamp parser returning Unix nanoseconds (`i64`).
+fn parse_rfc3339_nanos(at: &str) -> Option<i64> {
+    let b = at.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    if !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let year = parse_ascii_digits(&b[0..4])?;
+    let month = parse_ascii_digits(&b[5..7])?;
+    let day = parse_ascii_digits(&b[8..10])?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let min = parse_ascii_digits(&b[14..16])?;
+    let sec = parse_ascii_digits(&b[17..19])?;
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let mut pos = 19usize;
+    let frac_nanos = if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        parse_frac_nanos(&b[start..pos])?
+    } else {
+        0
+    };
+    let tz = &b[pos..];
+    let offset_secs: i128 = if tz == b"Z" || tz == b"z" {
+        0
+    } else if tz.len() == 6 && matches!(tz[0], b'+' | b'-') && tz[3] == b':' {
+        let oh = parse_ascii_digits(&tz[1..3])?;
+        let om = parse_ascii_digits(&tz[4..6])?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        let mag = oh * 3600 + om * 60;
+        if tz[0] == b'-' {
+            -mag
+        } else {
+            mag
+        }
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?
+        .checked_sub(offset_secs)?;
+    let nanos = total_secs
+        .checked_mul(1_000_000_000)?
+        .checked_add(frac_nanos)?;
+    i64::try_from(nanos).ok()
+}
+
+/// Parse decimal `unix_seconds` (`[-]<secs>[.<frac>]`) directly into exact `i64`
+/// nanoseconds without `f64` sub-256ns rounding loss; falls back to `f64` only
+/// for scientific notation (`e`/`E`).
+fn parse_unix_seconds_nanos(at: &str) -> Option<i64> {
+    if at.is_empty() {
+        return None;
+    }
+    if at.as_bytes().iter().any(|&c| c == b'e' || c == b'E') {
+        const MIN_NS: f64 = -9_223_372_036_854_775_808.0;
+        const MAX_NS_EXCL: f64 = 9_223_372_036_854_775_808.0;
+        let seconds: f64 = at.parse().ok()?;
+        let nanos = seconds * 1e9;
+        if !nanos.is_finite() || !(MIN_NS..MAX_NS_EXCL).contains(&nanos) {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "range-checked strictly inside i64 nanoseconds above"
+        )]
+        return Some(nanos as i64);
+    }
+    let b = at.as_bytes();
+    let (neg, rest) = match b[0] {
+        b'-' => (true, &b[1..]),
+        b'+' => (false, &b[1..]),
+        _ => (false, b),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = rest
+        .iter()
+        .position(|&c| c == b'.')
+        .map_or((rest, None), |dot| (&rest[..dot], Some(&rest[dot + 1..])));
+    if int_part.is_empty() && frac_part.is_none_or(<[u8]>::is_empty) {
+        return None;
+    }
+    let secs = if int_part.is_empty() {
+        0_i128
+    } else {
+        parse_ascii_digits(int_part)?
+    };
+    let frac = match frac_part {
+        None | Some([]) => 0_i128,
+        Some(f) => parse_frac_nanos(f)?,
+    };
+    let abs_nanos = secs.checked_mul(1_000_000_000)?.checked_add(frac)?;
+    let signed = if neg { -abs_nanos } else { abs_nanos };
+    i64::try_from(signed).ok()
+}
+
+/// Read one timestamp on the base its contract declared (`"rfc3339"` or `"unix_seconds"`).
 fn instant(at: &str, base: &str) -> Result<i64, JoinError> {
-    let unparseable = || JoinError::Unparseable {
+    let parsed = if base == "rfc3339" {
+        parse_rfc3339_nanos(at)
+    } else {
+        parse_unix_seconds_nanos(at)
+    };
+    parsed.ok_or_else(|| JoinError::Unparseable {
         at: at.to_owned(),
         base: base.to_owned(),
-    };
-    match base {
-        "rfc3339" => chrono::DateTime::parse_from_rfc3339(at)
-            .ok()
-            .and_then(|stamp| stamp.timestamp_nanos_opt())
-            .ok_or_else(unparseable),
-        "unix_seconds" => {
-            // `i64::MAX` is 2^63 - 1; 2^63 as f64 is exact (`9.223372036854776e18`),
-            // so strict `<` guarantees the cast cannot saturate.
-            const MIN_NS: f64 = -9_223_372_036_854_775_808.0;
-            const MAX_NS_EXCL: f64 = 9_223_372_036_854_775_808.0;
-            let seconds: f64 = at.parse().map_err(|_| unparseable())?;
-            let nanos = seconds * 1e9;
-            if !nanos.is_finite() || !(MIN_NS..MAX_NS_EXCL).contains(&nanos) {
-                return Err(unparseable());
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "range-checked strictly inside i64 nanoseconds above"
-            )]
-            Ok(nanos as i64)
-        }
-        _ => Err(JoinError::IncomparableTimeBase {
-            domain: String::new(),
-            base: base.to_owned(),
-        }),
-    }
+    })
 }
 
 /// What [`observations`] produced, and what it passed over.
@@ -257,15 +428,6 @@ fn observations(extraction: &Extraction) -> Result<Reduced, JoinError> {
     for relation in &extraction.relations {
         let Some(at_val) = relation.attrs.get(AT) else {
             continue;
-        };
-        let at_owned: String;
-        let at: &str = match at_val {
-            serde_json::Value::String(s) => s.as_str(),
-            serde_json::Value::Number(n) => {
-                at_owned = n.to_string();
-                at_owned.as_str()
-            }
-            _ => continue,
         };
         sources.push(relation.src.clone());
         let Some(qualified) = parse(&relation.dst) else {
@@ -296,6 +458,20 @@ fn observations(extraction: &Extraction) -> Result<Reduced, JoinError> {
                 })
             }
         }
+        let at_owned: String;
+        let at: &str = match at_val {
+            serde_json::Value::String(s) => s.as_str(),
+            serde_json::Value::Number(n) => {
+                at_owned = n.to_string();
+                at_owned.as_str()
+            }
+            _ => {
+                return Err(JoinError::Unparseable {
+                    at: at_val.to_string(),
+                    base: base.to_owned(),
+                });
+            }
+        };
         out.push(Observed {
             at_nanos: instant(at, base)?,
             domain: qualified.domain.to_owned(),
@@ -323,40 +499,17 @@ fn observations(extraction: &Extraction) -> Result<Reduced, JoinError> {
     })
 }
 
-/// Count the cross-domain pairs a sliding window would produce, allocating nothing.
-///
-/// Two pointers over the sorted observations. Per window the count is
-/// `(total² − Σ per-domain²) / 2`, which is the number of pairs that are not same-domain — kept
-/// as a running tally rather than by enumerating, because enumerating is the thing being
-/// budgeted for.
-fn project(sorted: &[Observed], window_nanos: i64) -> usize {
-    let mut projected = 0usize;
-    let mut left = 0usize;
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut total = 0usize;
-
-    for right in 0..sorted.len() {
-        // **Evict first, then count.** The first form did the reverse and over-counted by
-        // whatever was still in the window from beyond its own boundary — a projection larger
-        // than the allocation, which is a budget guarding a number nobody produces.
-        // `the_projection_is_exactly_what_gets_allocated` is what said so.
-        while sorted[right].at_nanos.saturating_sub(sorted[left].at_nanos) > window_nanos {
-            if let Some(count) = counts.get_mut(sorted[left].domain.as_str()) {
-                *count = count.saturating_sub(1);
-            }
-            total = total.saturating_sub(1);
-            left += 1;
-        }
-
-        let same_domain = counts
-            .get(sorted[right].domain.as_str())
-            .copied()
-            .unwrap_or(0);
-        projected = projected.saturating_add(total.saturating_sub(same_domain));
-        *counts.entry(sorted[right].domain.as_str()).or_insert(0) += 1;
-        total += 1;
+/// Assign dense domain ids (`0..D`) so both projection and windowed emission work
+/// on integer indices without repeated string map lookups.
+fn compact_domain_rows(sorted: &[Observed]) -> (usize, Vec<(i64, usize)>) {
+    let mut dom_ids: HashMap<&str, usize> = HashMap::new();
+    let mut rows: Vec<(i64, usize)> = Vec::with_capacity(sorted.len());
+    for obs in sorted {
+        let next_id = dom_ids.len();
+        let dom = *dom_ids.entry(obs.domain.as_str()).or_insert(next_id);
+        rows.push((obs.at_nanos, dom));
     }
-    projected
+    (dom_ids.len(), rows)
 }
 
 /// Emit a `co_occurs_with` edge for every cross-domain pair inside `window_s`, plus a
@@ -368,6 +521,7 @@ fn project(sorted: &[Observed], window_nanos: i64) -> usize {
 ///
 /// # Errors
 ///
+/// [`JoinError::InvalidWindow`] for negative/non-finite/overflowing `window_s`,
 /// [`JoinError::IncomparableTimeBase`] for a run-relative base, [`JoinError::UnqualifiedId`] for
 /// an id with no domain, [`JoinError::Unparseable`] when a timestamp does not match its declared
 /// base, and [`JoinError::EdgeBudget`] when the projection exceeds `budget` — in which case
@@ -377,17 +531,15 @@ pub fn co_occurrence(
     window_s: f64,
     budget: usize,
 ) -> Result<(Vec<Relation>, JoinReport), JoinError> {
+    let window_nanos = window_to_nanos(window_s)?;
     let reduced = observations(extraction)?;
     let unreachable = reduced.sources_never_observed;
     let sorted = reduced.rows;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a join window is seconds, far inside i64 nanoseconds"
-    )]
-    let window_nanos = (window_s.max(0.0) * 1e9) as i64;
+    let (n_domains, compact) = compact_domain_rows(&sorted);
+    let mut per_domain = vec![0usize; n_domains];
 
     // PROJECT FIRST. Nothing below this line allocates per edge.
-    let projected = project(&sorted, window_nanos);
+    let projected = project_compact(&compact, window_nanos, &mut per_domain);
     if projected > budget {
         return Err(JoinError::EdgeBudget {
             projected,
@@ -405,35 +557,39 @@ pub fn co_occurrence(
         return Ok((Vec::new(), report));
     }
 
-    // Assign compact domain ids and keep one active sliding-window queue per domain
-    // so same-domain bursts never trigger O(N^2) skipped comparisons.
-    let mut dom_ids: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut row_dom: Vec<usize> = Vec::with_capacity(sorted.len());
-    for obs in &sorted {
-        let next_id = dom_ids.len();
-        let dom = *dom_ids.entry(obs.domain.as_str()).or_insert(next_id);
-        row_dom.push(dom);
-    }
-    let mut active_by_dom: Vec<std::collections::VecDeque<usize>> =
-        vec![std::collections::VecDeque::new(); dom_ids.len()];
+    let mut active_by_dom: Vec<VecDeque<usize>> = vec![VecDeque::new(); n_domains];
+    // Track currently non-empty domains so each observation scans only active
+    // queues rather than all `D` domains seen across the full dataset.
+    let mut active_doms: Vec<usize> = Vec::new();
+    let mut dom_pos: Vec<Option<usize>> = vec![None; n_domains];
 
     // Then allocate once.
     let mut edges = Vec::with_capacity(projected);
-    // Borrowed from `sorted`, so a pair costs a set node and no string. The set is bounded by the
-    // edge count, which the budget above has already refused if it is too large.
-    let mut pairs: std::collections::BTreeSet<(&str, &str)> = std::collections::BTreeSet::new();
+    // Only `.len()` is read from `pairs`, so `HashSet` avoids `O(E log E)` tree comparisons
+    // without affecting determinism.
+    let mut pairs: HashSet<(&str, &str)> = HashSet::new();
     let mut left = 0usize;
     for right in 0..sorted.len() {
         while sorted[right].at_nanos.saturating_sub(sorted[left].at_nanos) > window_nanos {
-            active_by_dom[row_dom[left]].pop_front();
+            let left_dom = compact[left].1;
+            active_by_dom[left_dom].pop_front();
+            if active_by_dom[left_dom].is_empty() {
+                if let Some(pos) = dom_pos[left_dom].take() {
+                    let last = active_doms.swap_remove(pos);
+                    if pos < active_doms.len() {
+                        dom_pos[active_doms[pos]] = Some(pos);
+                    }
+                    let _ = last;
+                }
+            }
             left += 1;
         }
-        let right_dom = row_dom[right];
-        for (dom, queue) in active_by_dom.iter().enumerate() {
+        let right_dom = compact[right].1;
+        for &dom in &active_doms {
             if dom == right_dom {
                 continue;
             }
-            for &other_idx in queue {
+            for &other_idx in &active_by_dom[dom] {
                 let other = &sorted[other_idx];
                 let kind = if other.value == sorted[right].value {
                     "same_identifier"
@@ -458,6 +614,10 @@ pub fn co_occurrence(
                     .insert("gap_s".to_owned(), serde_json::json!(gap_seconds));
                 edges.push(edge);
             }
+        }
+        if active_by_dom[right_dom].is_empty() {
+            dom_pos[right_dom] = Some(active_doms.len());
+            active_doms.push(right_dom);
         }
         active_by_dom[right_dom].push_back(right);
     }
@@ -513,15 +673,23 @@ impl Calibration {
     }
 }
 
+/// Deterministic 64-bit mixer for independent multi-domain circular calibration shifts.
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 /// Count co-occurrences again with the relationship between domains destroyed.
 ///
 /// **Circular shift, and deterministic.** Every domain but the first has its timestamps rotated
-/// forward by an offset and wrapped back into the observed span, `rounds` times at evenly spaced
-/// offsets. Rotating preserves each domain's own rate and burstiness — which is the point, since
-/// a null model that also flattened the rate would be answering a different question — and
-/// destroys only the alignment between domains.
+/// forward by an offset and wrapped back into the observed span, `rounds` times. Rotating
+/// preserves each domain's own rate and burstiness — which is the point, since a null model that
+/// also flattened the rate would be answering a different question — and destroys only the
+/// alignment between domains.
 ///
-/// Evenly spaced rather than random so two runs over one input agree. A null model whose number
+/// Deterministic rather than random so two runs over one input agree. A null model whose number
 /// moves between runs is a number nobody can quote.
 ///
 /// # Errors
@@ -534,13 +702,11 @@ pub fn calibrate(
     budget: usize,
     rounds: usize,
 ) -> Result<Calibration, JoinError> {
+    let window_nanos = window_to_nanos(window_s)?;
     let sorted = observations(extraction)?.rows;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a join window is seconds, far inside i64 nanoseconds"
-    )]
-    let window_nanos = (window_s.max(0.0) * 1e9) as i64;
-    let observed = project(&sorted, window_nanos);
+    let (n_domains, compact_rows) = compact_domain_rows(&sorted);
+    let mut per_domain = vec![0usize; n_domains];
+    let observed = project_compact(&compact_rows, window_nanos, &mut per_domain);
     if observed > budget {
         return Err(JoinError::EdgeBudget {
             projected: observed,
@@ -567,39 +733,34 @@ pub fn calibrate(
         });
     }
 
-    // Assign dense domain ids once so each calibration round works on `(at_nanos, domain_id)`
-    // instead of cloning every `Observed`'s three heap Strings per round.
-    let anchor_domain = first.domain.as_str();
-    let mut domain_ids: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    domain_ids.insert(anchor_domain, 0);
-    for o in &sorted {
-        let next = domain_ids.len();
-        domain_ids.entry(o.domain.as_str()).or_insert(next);
-    }
-    let n_domains = domain_ids.len();
-    let compact_rows: Vec<(i64, usize)> = sorted
-        .iter()
-        .map(|o| (o.at_nanos, domain_ids[o.domain.as_str()]))
-        .collect();
-
     let mut shifted: Vec<(i64, usize)> = Vec::with_capacity(compact_rows.len());
-    let mut per_domain = vec![0usize; n_domains];
     let modulus = span_wide + 1;
     let mut total = 0usize;
     let mut max = 0usize;
+    let mut round_offsets = vec![0_i128; n_domains];
     for round in 1..=rounds {
         let round_wide = i128::try_from(round).unwrap_or(1);
+        for (dom_id, slot_offset) in round_offsets.iter_mut().enumerate().skip(1) {
+            *slot_offset = if n_domains == 2 {
+                let denom = i128::try_from(rounds.saturating_add(1)).unwrap_or(2);
+                ((span_wide * round_wide) / denom).max(1)
+            } else {
+                // Independent deterministic shift per (round, domain) so >=3 domains
+                // never rotate in lockstep.
+                let key = (round as u64)
+                    .wrapping_mul(0xD1B5_4A32_D192_ED03)
+                    .wrapping_add((dom_id as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                let mixed = i128::from(splitmix64(key));
+                (mixed % span_wide) + 1
+            };
+        }
         shifted.clear();
         for &(at_nanos, dom_id) in &compact_rows {
             let new_ns = if dom_id == 0 {
                 at_nanos
             } else {
-                let slot = dom_id - 1;
-                let denom =
-                    i128::try_from(rounds.saturating_add(1).saturating_add(slot)).unwrap_or(2);
-                let offset = ((span_wide * round_wide) / denom).max(1);
                 let from_start = i128::from(at_nanos) - i128::from(first.at_nanos);
-                let rotated = (from_start + offset) % modulus;
+                let rotated = (from_start + round_offsets[dom_id]) % modulus;
                 i64::try_from(i128::from(first.at_nanos) + rotated).unwrap_or(at_nanos)
             };
             shifted.push((new_ns, dom_id));
@@ -1139,5 +1300,71 @@ mod calibration_tests {
         };
         assert_eq!(edges.len(), 10_000);
         assert_eq!(report.edges, 10_000);
+    }
+
+    #[test]
+    fn multi_domain_calibration_shifts_domains_independently_and_rejects_bad_windows_and_at() {
+        // 4 domains all firing at the exact same seconds every 60s -> strong alignment lift.
+        let mut aligned = Vec::new();
+        for second in (0..600).step_by(60) {
+            for dom in ["d1", "d2", "d3", "d4"] {
+                aligned.push(observed(dom, &second.to_string(), second));
+            }
+        }
+        let input = Extraction {
+            relations: aligned,
+            ..Extraction::default()
+        };
+        let Ok(cal) = calibrate(&input, 2.0, MAX_EDGES, 16) else {
+            panic!("4-domain calibration must run");
+        };
+        assert!(
+            cal.lift().is_some_and(|l| l > 3.0),
+            "4 aligned domains must show strong lift (> 3.0), got {:?}",
+            cal.lift()
+        );
+
+        // Exact microsecond unix_seconds vs rfc3339 join with window_s = 0.0.
+        let mut r_rfc = observed("ip", "a", 0);
+        r_rfc
+            .attrs
+            .insert("at".to_owned(), "2026-08-22T10:00:00.123456Z".into());
+        let mut r_unix = observed("can", "b", 0);
+        r_unix
+            .attrs
+            .insert("at".to_owned(), "1787392800.123456".into());
+        r_unix
+            .attrs
+            .insert("time_base".to_owned(), "unix_seconds".into());
+        let exact_in = Extraction {
+            relations: vec![r_rfc, r_unix],
+            ..Extraction::default()
+        };
+        let Ok((exact_edges, _)) = co_occurrence(&exact_in, 0.0, MAX_EDGES) else {
+            panic!("exact sub-second timestamp match must succeed");
+        };
+        assert_eq!(exact_edges.len(), 1);
+
+        // Invalid window_s (NaN, negative, Inf) must fail with InvalidWindow.
+        for bad_w in [f64::NAN, -1.0, f64::INFINITY] {
+            assert!(matches!(
+                co_occurrence(&exact_in, bad_w, MAX_EDGES),
+                Err(super::JoinError::InvalidWindow { .. })
+            ));
+        }
+
+        // Non-string/non-number `"at"` value must be rejected rather than dropped.
+        let mut bad_at = observed("ip", "x", 0);
+        bad_at
+            .attrs
+            .insert("at".to_owned(), serde_json::Value::Bool(true));
+        let bad_in = Extraction {
+            relations: vec![bad_at],
+            ..Extraction::default()
+        };
+        assert!(matches!(
+            co_occurrence(&bad_in, 10.0, MAX_EDGES),
+            Err(super::JoinError::Unparseable { .. })
+        ));
     }
 }

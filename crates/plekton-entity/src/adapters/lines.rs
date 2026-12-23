@@ -13,6 +13,10 @@ use crate::model::{AdapterError, Extraction, Limits};
 /// Prevents an input lacking newlines from forcing an unbounded allocation.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Upper bound on cumulative input bytes read in one adapter pass (256 MiB).
+/// Prevents many multi-megabyte lines from exhausting RAM before `build_bounded`.
+pub const MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
+
 /// Feed each non-empty line to `map`, counting records and stopping at the limit.
 ///
 /// Lines are decoded lossily rather than strictly: a single invalid byte sequence in the
@@ -33,6 +37,7 @@ where
     let mut out = Extraction::default();
     let mut seen = 0usize;
     let mut raw_lines = 0usize;
+    let mut total_bytes = 0usize;
     let mut first_line = true;
     let mut raw: Vec<u8> = Vec::new();
     // Cap total raw lines (including blank ones) so an infinite stream of empty lines cannot spin.
@@ -59,6 +64,15 @@ where
                 limit: MAX_LINE_BYTES,
                 unit: "bytes in one line",
                 knob: "MAX_LINE_BYTES",
+            });
+        }
+        total_bytes = total_bytes.saturating_add(raw.len());
+        if total_bytes > MAX_INPUT_BYTES {
+            return Err(AdapterError::TooLarge {
+                seen: total_bytes,
+                limit: MAX_INPUT_BYTES,
+                unit: "input bytes",
+                knob: "MAX_INPUT_BYTES",
             });
         }
         raw_lines += 1;

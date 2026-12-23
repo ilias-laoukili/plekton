@@ -19,7 +19,7 @@ use std::io::BufRead;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::adapters::lines::MAX_LINE_BYTES;
+use crate::adapters::lines::{MAX_INPUT_BYTES, MAX_LINE_BYTES};
 use crate::model::{Adapter, AdapterError, Entity, Extraction, Limits, Relation};
 
 /// One column that becomes an entity.
@@ -98,6 +98,11 @@ impl TabularConfig {
             }
         }
         for spec in &self.relations {
+            if spec.kind.trim().is_empty() {
+                return Err(AdapterError::Unusable(
+                    "every relation mapping requires a non-empty `kind`".to_owned(),
+                ));
+            }
             if self.kind_of(&spec.from).is_none() || self.kind_of(&spec.to).is_none() {
                 return Err(AdapterError::Unusable(format!(
                     "the relation `{}` joins `{}` to `{}`, and at least one of those is not \
@@ -183,11 +188,14 @@ struct BoundedCsvReader<'a> {
     prefix_len: usize,
     record_bytes: usize,
     record_limit: usize,
+    total_bytes: usize,
+    total_limit: usize,
     limit_hit: bool,
+    total_limit_hit: bool,
 }
 
 impl<'a> BoundedCsvReader<'a> {
-    fn new(inner: &'a mut dyn BufRead, record_limit: usize) -> Self {
+    fn new(inner: &'a mut dyn BufRead, record_limit: usize, total_limit: usize) -> Self {
         Self {
             inner,
             bom_checked: false,
@@ -196,12 +204,35 @@ impl<'a> BoundedCsvReader<'a> {
             prefix_len: 0,
             record_bytes: 0,
             record_limit,
+            total_bytes: 0,
+            total_limit,
             limit_hit: false,
+            total_limit_hit: false,
         }
     }
 
     const fn reset_record_budget(&mut self) {
         self.record_bytes = 0;
+    }
+
+    const fn limit_error(&self) -> Option<AdapterError> {
+        if self.total_limit_hit {
+            Some(AdapterError::TooLarge {
+                seen: self.total_bytes,
+                limit: MAX_INPUT_BYTES,
+                unit: "input bytes",
+                knob: "MAX_INPUT_BYTES",
+            })
+        } else if self.limit_hit {
+            Some(AdapterError::TooLarge {
+                seen: MAX_LINE_BYTES + 1,
+                limit: MAX_LINE_BYTES,
+                unit: "bytes in one CSV row",
+                knob: "MAX_LINE_BYTES",
+            })
+        } else {
+            None
+        }
     }
 
     fn check_bom(&mut self) -> std::io::Result<()> {
@@ -229,9 +260,13 @@ impl std::io::Read for BoundedCsvReader<'_> {
             self.limit_hit = true;
             return Err(std::io::Error::other("CSV record exceeded byte limit"));
         }
-        let max_chunk = (self.record_limit + 1)
-            .saturating_sub(self.record_bytes)
-            .min(buf.len());
+        if self.total_bytes > self.total_limit {
+            self.total_limit_hit = true;
+            return Err(std::io::Error::other("CSV input exceeded total byte limit"));
+        }
+        let max_record = (self.record_limit + 1).saturating_sub(self.record_bytes);
+        let max_total = (self.total_limit + 1).saturating_sub(self.total_bytes);
+        let max_chunk = max_record.min(max_total).min(buf.len());
         let n = if self.prefix_pos < self.prefix_len {
             let avail = (self.prefix_len - self.prefix_pos).min(max_chunk);
             buf[..avail].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + avail]);
@@ -241,9 +276,14 @@ impl std::io::Read for BoundedCsvReader<'_> {
             self.inner.read(&mut buf[..max_chunk])?
         };
         self.record_bytes = self.record_bytes.saturating_add(n);
+        self.total_bytes = self.total_bytes.saturating_add(n);
         if self.record_bytes > self.record_limit {
             self.limit_hit = true;
             return Err(std::io::Error::other("CSV record exceeded byte limit"));
+        }
+        if self.total_bytes > self.total_limit {
+            self.total_limit_hit = true;
+            return Err(std::io::Error::other("CSV input exceeded total byte limit"));
         }
         Ok(n)
     }
@@ -297,11 +337,21 @@ impl TabularConfig {
             if col_index(&entity.column).is_none() {
                 missing.push(&entity.column);
             }
+            for attr in &entity.attrs {
+                if col_index(attr).is_none() {
+                    missing.push(attr);
+                }
+            }
         }
         for relation in &self.relations {
             for column in [&relation.from, &relation.to] {
                 if col_index(column).is_none() {
                     missing.push(column);
+                }
+            }
+            for attr in &relation.attrs {
+                if col_index(attr).is_none() {
+                    missing.push(attr);
                 }
             }
         }
@@ -374,18 +424,17 @@ impl Adapter for TabularAdapter {
             .delimiter(self.delimiter())
             .flexible(true)
             .trim(csv::Trim::Headers)
-            .from_reader(BoundedCsvReader::new(input, MAX_LINE_BYTES));
+            .from_reader(BoundedCsvReader::new(
+                input,
+                MAX_LINE_BYTES,
+                MAX_INPUT_BYTES,
+            ));
 
         let headers = match reader.headers() {
             Ok(h) => h.clone(),
             Err(e) => {
-                if reader.get_ref().limit_hit {
-                    return Err(AdapterError::TooLarge {
-                        seen: MAX_LINE_BYTES + 1,
-                        limit: MAX_LINE_BYTES,
-                        unit: "bytes in one CSV row",
-                        knob: "MAX_LINE_BYTES",
-                    });
+                if let Some(limit_err) = reader.get_ref().limit_error() {
+                    return Err(limit_err);
                 }
                 return Err(AdapterError::Unusable(format!(
                     "could not read the header row: {e}"
@@ -404,13 +453,8 @@ impl Adapter for TabularAdapter {
                 Ok(false) => break,
                 Ok(true) => {}
                 Err(err) => {
-                    if reader.get_ref().limit_hit {
-                        return Err(AdapterError::TooLarge {
-                            seen: MAX_LINE_BYTES + 1,
-                            limit: MAX_LINE_BYTES,
-                            unit: "bytes in one CSV row",
-                            knob: "MAX_LINE_BYTES",
-                        });
+                    if let Some(limit_err) = reader.get_ref().limit_error() {
+                        return Err(limit_err);
                     }
                     if matches!(err.kind(), csv::ErrorKind::Io(_)) {
                         return Err(AdapterError::Unusable(format!(
@@ -726,5 +770,23 @@ mod tests {
             panic!("serialisable");
         };
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn empty_relation_kind_and_missing_attr_columns_are_refused() {
+        let mut bad_kind = config();
+        bad_kind.relations[0].kind = "   ".to_owned();
+        assert!(TabularAdapter::new(bad_kind).is_err());
+
+        let mut bad_attr = config();
+        bad_attr.entities[0]
+            .attrs
+            .push("nonexistent_col".to_owned());
+        let Ok(adapter) = TabularAdapter::new(bad_attr) else {
+            panic!("header check happens at extract time");
+        };
+        assert!(adapter
+            .extract(b"user,server,dept,result\nalice,db01,fin,ok\n")
+            .is_err());
     }
 }

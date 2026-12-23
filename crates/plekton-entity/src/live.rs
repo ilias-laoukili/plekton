@@ -190,16 +190,13 @@ impl LiveWindow {
         *self.dropped.entry(reason.to_owned()).or_insert(0) += 1;
     }
 
-    fn max_pending_entities(&self) -> usize {
-        self.limits
-            .max_entities
-            .max(MAX_WINDOW_RELATIONS)
-            .saturating_mul(2)
+    const fn max_pending_entities(&self) -> usize {
+        self.limits.max_entities.saturating_mul(2)
     }
 
     /// Reject an observation that could never fit even in an empty window,
     /// before mutating `self.start` or draining `self.pending`.
-    fn validate_incoming(&self, timed: &Timed) -> Result<(), LiveError> {
+    const fn validate_incoming(&self, timed: &Timed) -> Result<(), LiveError> {
         if timed.relations.len() > MAX_WINDOW_RELATIONS {
             return Err(LiveError::WindowBudget {
                 projected: timed.relations.len(),
@@ -615,5 +612,29 @@ mod tests {
             panic!("incoming observation must be preserved in the new window");
         };
         assert_eq!(closed_next.graph.entities.len(), 2);
+    }
+
+    #[test]
+    fn live_window_enforces_tight_max_entities_bound_immediately() {
+        let tight = Limits {
+            max_entities: 5,
+            ..Limits::default()
+        };
+        let mut w = LiveWindow::new(60.0, 5, tight);
+        // 11 entity mentions exceeds 2 * max_entities = 10 -> rejected immediately without buffering 50k.
+        let flood = Timed {
+            at_nanos: 0,
+            entities: (0..11)
+                .map(|i| Entity::new(format!("h{i}"), "host"))
+                .collect(),
+            relations: Vec::new(),
+        };
+        assert!(matches!(
+            w.observe(flood),
+            Err(LiveError::Build(crate::AdapterError::TooLarge {
+                knob: "max_entities",
+                ..
+            }))
+        ));
     }
 }
