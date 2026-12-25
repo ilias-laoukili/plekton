@@ -15,11 +15,12 @@
 //!
 //! A drawing is the most persuasive form a result takes and the easiest one to over-read, so
 //! the DOT carries its own caveats as comments at the top of the file: how many entities and
-//! relations there are, how many records went unread, and — the one that matters most —
-//! whether relations were **dropped** because they named an entity nothing declared. A picture
-//! of a graph that silently lost a tenth of its edges is a picture of a different graph.
+//! relations there are, how many records went unread, whether some mapped parts were not found
+//! or not used, and — the one that matters most — whether relations were **dropped** because
+//! they named an entity nothing declared. A picture of a graph that silently lost a tenth of
+//! its edges is a picture of a different graph.
 
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 use crate::graph::StructuredGraph;
 
@@ -83,23 +84,26 @@ fn short_label(id: &str) -> &str {
 /// The threshold is half. Not tuned: at half the edges, removing that one node disconnects more
 /// of the drawing than it leaves, which is the point at which "graph" stops describing what a
 /// reader will see. Below it, saying nothing is right.
+///
+/// Counted from the relations, because `top_hubs` is empty when the caller asked for none.
 fn dominating_hub(graph: &StructuredGraph) -> Option<(&str, usize)> {
-    let hub = graph.metrics.top_hubs.first()?;
-    (graph.metrics.n_relations >= 2 && hub.degree.saturating_mul(2) > graph.metrics.n_relations)
-        .then_some((hub.id.as_str(), hub.degree))
+    let mut degree: HashMap<&str, usize> = HashMap::new();
+    for relation in &graph.relations {
+        *degree.entry(&relation.src).or_insert(0) += 1;
+        if relation.src != relation.dst {
+            *degree.entry(&relation.dst).or_insert(0) += 1;
+        }
+    }
+    let (id, most) = degree
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))?;
+    (graph.metrics.n_relations >= 2 && most.saturating_mul(2) > graph.metrics.n_relations)
+        .then_some((id, most))
 }
 
-/// Render `graph` as an undirected DOT document.
-///
-/// Undirected because the core stores no direction it could honour: [`crate::Relation`] has a
-/// `src` and a `dst`, but whether that ordering means anything is the *adapter's* business and
-/// is not recorded. Drawing arrowheads would assert a direction the data does not carry.
-#[must_use]
-pub fn to_dot(graph: &StructuredGraph) -> String {
-    let mut out = String::new();
+/// The comments at the top of the file: how to lay it out, and what it does not show.
+fn write_caveats(out: &mut String, graph: &StructuredGraph) {
     let diagnostics = &graph.diagnostics;
-
-    // ── The caveats, before the picture ──────────────────────────────────────
     out.push_str("// Rendered by plekton. Lay this out with a FORCE-DIRECTED engine:\n");
     out.push_str("//     sfdp -Tsvg this.dot -o graph.svg     (or: neato, fdp)\n");
     out.push_str("// `dot` itself draws hierarchies and will render this as an unreadable bar.\n");
@@ -114,6 +118,11 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
             out,
             "// INCOMPLETE: {} record(s) went unread. This draws what was parsed, not the log.",
             diagnostics.records_skipped_total
+        );
+    }
+    if !diagnostics.parts_skipped.is_empty() {
+        out.push_str(
+            "// PARTS SKIPPED: some mapped parts were not found or not used, see `parts_skipped`.\n",
         );
     }
     if diagnostics.unresolved_references > 0 {
@@ -137,6 +146,19 @@ pub fn to_dot(graph: &StructuredGraph) -> String {
             safe_hub, hub.1, graph.metrics.n_relations
         );
     }
+}
+
+/// Render `graph` as an undirected DOT document.
+///
+/// Undirected because the core stores no direction it could honour: [`crate::Relation`] has a
+/// `src` and a `dst`, but whether that ordering means anything is the *adapter's* business and
+/// is not recorded. Drawing arrowheads would assert a direction the data does not carry.
+#[must_use]
+pub fn to_dot(graph: &StructuredGraph) -> String {
+    let mut out = String::new();
+
+    // ── The caveats, before the picture ──────────────────────────────────────
+    write_caveats(&mut out, graph);
 
     out.push_str("graph plekton {\n");
     out.push_str("  graph [overlap=false, splines=true, bgcolor=\"transparent\"];\n");
@@ -306,6 +328,49 @@ mod tests {
         );
     }
 
+    /// The warning is about the drawing, whatever the number of hubs the caller listed.
+    #[test]
+    fn a_dominating_hub_is_named_even_when_no_hub_was_asked_for() {
+        let graph = star(12);
+        let mut no_hub_listed = graph.clone();
+        no_hub_listed.metrics.top_hubs.clear();
+        let dot = to_dot(&no_hub_listed);
+        assert!(
+            dot.contains("ONE HUB: `radio:probe:radio` touches 12 of the 12"),
+            "{dot}"
+        );
+        assert_eq!(dot, to_dot(&graph));
+    }
+
+    #[test]
+    fn a_hub_touches_more_than_half_of_the_relations() {
+        for (pairs, hub) in [
+            (vec![("a", "b"), ("a", "c"), ("d", "e"), ("f", "g")], None),
+            // A loop is one relation of its node, not two.
+            (vec![("a", "a"), ("b", "c"), ("d", "e")], None),
+            // Of two such nodes, the first id is named.
+            (vec![("b", "a"), ("a", "b")], Some(("a", 2))),
+        ] {
+            let graph = build(
+                Extraction {
+                    entities: pairs
+                        .iter()
+                        .flat_map(|&(src, dst)| {
+                            [Entity::new(src, "host"), Entity::new(dst, "host")]
+                        })
+                        .collect(),
+                    relations: pairs
+                        .iter()
+                        .map(|&(src, dst)| Relation::new(src, dst, "saw"))
+                        .collect(),
+                    ..Extraction::default()
+                },
+                DEFAULT_TOP_HUBS,
+            );
+            assert_eq!(dominating_hub(&graph), hub, "{pairs:?}");
+        }
+    }
+
     /// And not on a graph where no node dominates — a standing warning is one nobody reads.
     #[test]
     fn a_graph_with_no_dominating_hub_says_nothing_about_one() {
@@ -349,6 +414,17 @@ mod tests {
             dot.contains("EDGES DROPPED"),
             "a rendering that silently lost an edge draws a different graph:\n{dot}"
         );
+    }
+
+    #[test]
+    fn mapped_parts_that_were_not_used_are_declared_in_the_file() {
+        let mut extraction = Extraction::default();
+        let clean = to_dot(&build(extraction.clone(), DEFAULT_TOP_HUBS));
+        assert!(!clean.contains("parts_skipped"), "{clean}");
+
+        extraction.skip_part("no record has the field `dept`");
+        let dot = to_dot(&build(extraction, DEFAULT_TOP_HUBS));
+        assert!(dot.contains("parts_skipped"), "{dot}");
     }
 
     /// The layout trap is documented where somebody will actually meet it.

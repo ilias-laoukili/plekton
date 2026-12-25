@@ -31,13 +31,14 @@ fn sampling_rng(seed: u64) -> ChaCha8Rng {
 ///
 /// Uses the Efraimidis-Spirakis one-pass scheme: each edge `i` draws
 /// `u_i ~ Uniform(0, 1)` and is assigned the key `ln(u_i) / w_i` (with
-/// `w_i = max(score_i, 1e-8)`); the `num_keep` edges with the largest keys are
+/// `w_i = max(score_i / max_score, 1e-8)`, or `1` for all when no finite score is
+/// positive); the `num_keep` edges with the largest keys are
 /// kept. The result is distributed like `num_keep` successive draws without
 /// replacement, each picking one of the remaining edges with probability
 /// proportional to its weight. The probability that an edge ends up kept
 /// therefore grows with its weight but is **not** proportional to it: it
 /// saturates towards 1 for heavy edges, so an edge twice as heavy as another is
-/// not kept twice as often.
+/// not kept twice as often. An edge with score `+∞` comes before every other one.
 ///
 /// The `u_i` are drawn in edge order from [`sampling_rng`], so the same `seed`
 /// reproduces the same selection. That is not promised across minor versions of
@@ -62,19 +63,19 @@ pub fn select(scores: &[f64], num_keep: usize, seed: u64) -> Vec<bool> {
 
     // Draw one uniform per edge, in order, so the stream is deterministic.
     // Dividing by `max_score` rescales all keys by a positive constant (strictly
-    // order-preserving) and keeps weights in `[WEIGHT_FLOOR_FACTOR, 1.0]` so tiny
+    // order-preserving) and keeps finite scores in `[WEIGHT_FLOOR_FACTOR, 1.0]` so tiny
     // positive scores (e.g. 1e-307) never overflow `ln(u) / weight` to `-inf`.
     let mut keyed: Vec<(f64, usize)> = (0..n_edges)
         .map(|edge_index| {
             let s = scores[edge_index];
-            let weight = if max_score > 0.0 {
-                if s.is_finite() {
-                    (s / max_score).max(WEIGHT_FLOOR_FACTOR)
-                } else {
-                    WEIGHT_FLOOR_FACTOR
-                }
-            } else {
+            let weight = if s == f64::INFINITY {
+                f64::MAX
+            } else if max_score <= 0.0 {
                 1.0
+            } else if s.is_finite() {
+                (s / max_score).max(WEIGHT_FLOOR_FACTOR)
+            } else {
+                WEIGHT_FLOOR_FACTOR
             };
             // Clamp away from exactly 0.0 so ln() stays finite.
             let uniform: f64 = rng.gen::<f64>().max(f64::MIN_POSITIVE);
@@ -120,6 +121,19 @@ mod tests {
             .filter_map(|(edge_index, &keep)| keep.then_some(edge_index))
             .collect();
         assert_eq!(kept, [2, 3, 4, 8, 10, 11]);
+    }
+
+    #[test]
+    fn an_infinite_score_is_always_kept() {
+        // It used to get the floor weight, like NaN: the best edge was the least likely.
+        let mut above_finite: Vec<f64> = (1..=9).map(f64::from).collect();
+        above_finite.push(f64::INFINITY);
+        let mut above_zero = vec![0.0; 9];
+        above_zero.push(f64::INFINITY);
+        for seed in 0..50 {
+            assert!(select(&above_finite, 5, seed)[9], "seed {seed}");
+            assert!(select(&above_zero, 1, seed)[9], "seed {seed}");
+        }
     }
 
     #[test]

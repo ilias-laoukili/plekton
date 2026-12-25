@@ -50,6 +50,32 @@ def test_bter_fit_and_generate_reproduce_clustering_and_are_deterministic() -> N
         plekton.generate_bter({True: 5}, seed=1)
 
 
+@pytest.mark.parametrize(("temperature", "floor"), [(0.3, 0.85), (0.9, 0.95)])
+def test_bter_from_fit_keeps_hub_degrees(temperature: float, floor: float) -> None:
+    """Dropped duplicate edges used to cost hubs up to 60 % of their degree."""
+    source = plekton.generate_hyperbolic(1500, 10.0, temperature=temperature, seed=3)
+    fitted = fit.fit_bter(source)
+    hubs = np.sort(np.bincount(source.edges.ravel()))[-15:].mean()
+    for seed in range(5):
+        graph = plekton.generate_bter_from_fit(fitted, seed=seed)
+        ratio = np.sort(np.bincount(graph.edges.ravel()))[-15:].mean() / hubs
+        assert floor < ratio < 1.1
+        assert graph.n_edges == pytest.approx(source.n_edges, rel=0.05)
+
+
+def test_bter_refuses_degrees_no_simple_graph_can_have() -> None:
+    """Twenty hubs of degree 500 among leaves pushed their missing edges onto the leaves."""
+    with pytest.raises(ValueError, match="no simple graph has these degrees"):
+        plekton.generate_bter({1: 980, 500: 20}, seed=1)
+
+
+def test_hyperbolic_large_graphs_reach_their_mean_degree() -> None:
+    """Above 4096 nodes a sampled calibration gave 9.4 to 10.5 for a requested 10."""
+    for seed in range(8):
+        graph = plekton.generate_hyperbolic(20_000, 10.0, seed=seed)
+        assert 2 * graph.n_edges / 20_000 == pytest.approx(10.0, rel=0.015)
+
+
 def test_hyperbolic_clustering_temperature_coords_and_validation() -> None:
     """Hyperbolic S^1/H^2 preserves mean degree, drops clustering with T, and exports coords."""
     cold = plekton.generate_hyperbolic(

@@ -13,9 +13,10 @@ import numpy as np
 from plekton import fit as _fit
 from plekton._plekton import temporal as _ext
 from plekton._seed import resolve_seed
-from plekton.temporal._events import EventGraph, generate_temporal_events
+from plekton._validate import check_int
+from plekton.temporal._events import EventGraph, _generate_events
 from plekton.temporal._signals import SignalGraph, generate_coupled_signals
-from plekton.temporal._snapshots import SnapshotGraph, generate_temporal_snapshots
+from plekton.temporal._snapshots import SnapshotGraph, _generate_snapshots
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from plekton._graph import Graph
@@ -189,6 +190,33 @@ def generate_coupled_signals_from_fit(
     )
 
 
+def _mean_group_sizes(labels: np.ndarray) -> list[int]:
+    """Mean nodes per community over the steps, in label order, summing to the node count.
+
+    Rounding may leave out a community that averages less than one node.
+    """
+    n_steps = labels.size // labels.shape[-1]
+    _, totals = np.unique(labels, return_counts=True)
+    ends = np.rint(np.cumsum(totals) / n_steps).astype(np.int64)
+    sizes: list[int] = np.diff(ends, prepend=0).tolist()
+    return [size for size in sizes if size > 0]
+
+
+def _fitted_block_sizes(fitted: Mapping[str, Any]) -> list[int] | None:
+    """Check the group sizes of a fitted dict; ``None`` (equal groups) when it holds none."""
+    if fitted.get("block_sizes") is None:
+        return None
+    sizes = [check_int("block_sizes", size, minimum=1) for size in fitted["block_sizes"]]
+    if sum(sizes) != fitted["n_nodes"] or len(sizes) != fitted["n_communities"]:
+        msg = (
+            f"block_sizes holds {len(sizes)} groups and {sum(sizes)} nodes, but n_communities is "
+            f"{fitted['n_communities']} and n_nodes is {fitted['n_nodes']}; change them together, "
+            "or drop block_sizes for equal groups"
+        )
+        raise ValueError(msg)
+    return sizes
+
+
 def _estimate_adn_exponent(counts: np.ndarray, *, burstiness: float) -> float | None:
     """Estimate Perra ADN Pareto exponent ``gamma > 2`` when node rates are overdispersed."""
     result: float | None = None
@@ -236,9 +264,25 @@ def fit_temporal_events(
 
     Estimates ``duration``, global ``rate``, community ``homophily`` (using
     ``node_labels`` if present, else seeded label propagation on the aggregated
-    graph), Hawkes ``(burstiness, hawkes_decay)`` via exact ``O(M)`` Ogata
-    maximum likelihood with BIC selection against Poisson, and Perra ADN
+    graph), Hawkes ``(burstiness, hawkes_decay)`` via ``O(M)`` Ogata likelihood
+    for a stationary stream, adjusted for the node rates estimated from the same
+    events, with BIC selection against Poisson, and Perra ADN
     ``activity_exponent`` when per-node activity is overdispersed.
+    ``block_sizes`` holds the number of nodes of each community.
+
+    Burstiness stays underestimated when the stream covers only a few relaxation
+    times ``1 / (hawkes_decay * (1 - burstiness))``: 0.8 is estimated at 0.65 to
+    0.77 over five of them, 0.4 to 0.7 over two, and 0 over a third of one, lower
+    with fewer events per node. The estimates do not depend on the time unit:
+    ``rate`` and ``hawkes_decay`` are per unit of ``timestamps``.
+
+    In an undirected stream, bursts started by quiet nodes towards a few busy ones are
+    underestimated, down to 0: pass a directed graph when the sources are known.
+
+    Several events at one instant mean rounded times. They are then spread at
+    random, always the same way, over the step between two instants:
+    ``burstiness`` holds, but bursts shorter than the step seem to last about as
+    long as it.
     """
     if not isinstance(event_graph, EventGraph):
         msg = f"fit_temporal_events expects an EventGraph, got {type(event_graph).__name__}"
@@ -249,12 +293,13 @@ def fit_temporal_events(
 
     resolved_seed = resolve_seed(seed)
     labels, provenance, used_seed = _resolve_event_labels(event_graph, resolved_seed)
-    n_comms = max(1, min(event_graph.n_nodes, int(np.unique(labels).size)))
+    block_sizes = _mean_group_sizes(labels)
 
     if event_graph.n_events == 0:
         return {
             "n_nodes": event_graph.n_nodes,
-            "n_communities": n_comms,
+            "n_communities": len(block_sizes),
+            "block_sizes": block_sizes,
             "duration": 1.0,
             "rate": 0.0,
             "homophily": 0.5,
@@ -269,7 +314,13 @@ def fit_temporal_events(
     ts = np.asarray(event_graph.timestamps, dtype=np.float64)
     span = float(ts[-1] - ts[0])
     duration = span if span > 0.0 else 1.0
-    rate = float(event_graph.n_events) / (float(event_graph.n_nodes) * duration)
+    rate = float(event_graph.n_events) / float(event_graph.n_nodes) / duration
+    if not math.isfinite(rate):
+        msg = (
+            f"timestamps span {duration}, too short for a finite event rate; "
+            "use a smaller time unit"
+        )
+        raise ValueError(msg)
 
     u = event_graph.edges[:, 0]
     v = event_graph.edges[:, 1]
@@ -305,7 +356,8 @@ def fit_temporal_events(
 
     return {
         "n_nodes": event_graph.n_nodes,
-        "n_communities": n_comms,
+        "n_communities": len(block_sizes),
+        "block_sizes": block_sizes,
         "duration": duration,
         "rate": rate,
         "homophily": homophily,
@@ -324,7 +376,12 @@ def generate_temporal_events_from_fit(
     duration: float | None = None,
     seed: int | None = None,
 ) -> EventGraph:
-    """Generate a synthetic :class:`EventGraph` from :func:`fit_temporal_events` output."""
+    """Generate a synthetic :class:`EventGraph` from :func:`fit_temporal_events` output.
+
+    Groups have the fitted ``block_sizes``; a dict without that key gets equal
+    groups. A node alone in its community only starts events towards other
+    communities, so many one-node communities lower the homophily.
+    """
     if not isinstance(fitted, Mapping):
         msg = (
             "generate_temporal_events_from_fit expects a mapping from fit_temporal_events, "
@@ -336,7 +393,7 @@ def generate_temporal_events_from_fit(
             msg = f"fitted temporal-events dict missing required key {key!r}"
             raise ValueError(msg)
     dur = fitted["duration"] if duration is None else duration
-    return generate_temporal_events(
+    return _generate_events(
         fitted["n_nodes"],
         fitted["n_communities"],
         dur,
@@ -347,6 +404,7 @@ def generate_temporal_events_from_fit(
         hawkes_decay=fitted.get("hawkes_decay"),
         directed=bool(fitted.get("directed", False)),
         seed=seed,
+        block_sizes=_fitted_block_sizes(fitted),
     )
 
 
@@ -426,7 +484,8 @@ def fit_temporal_snapshots(
     persistence ``p_stay = |E_t ∩ E_{t+1}| / |E_t|``, and community drift
     ``label_switch_prob``. Persistence counts only edges whose two ends keep
     their community from ``t`` to ``t + 1``: a switch re-couples the other edges
-    to their new block density. When ``node_labels`` is absent, detects a
+    to their new block density. ``block_sizes`` holds the mean number of nodes of
+    each community over the steps. When ``node_labels`` is absent, detects a
     partition on the aggregated union graph via seeded label propagation.
     """
     if not isinstance(snapshot_graph, SnapshotGraph):
@@ -446,7 +505,7 @@ def fit_temporal_snapshots(
     t_steps = snapshot_graph.n_steps
     labels, provenance, used_seed = _resolve_snapshot_labels(snapshot_graph, seed)
     is_dynamic = labels.ndim == _MIN_STEPS_FOR_DYNAMICS
-    n_comms = max(1, min(n, int(np.unique(labels).size)))
+    block_sizes = _mean_group_sizes(labels)
     p_in, p_out = _snapshot_block_densities(snapshot_graph, labels)
 
     kept_total = 0
@@ -482,7 +541,8 @@ def fit_temporal_snapshots(
 
     return {
         "n_nodes": n,
-        "n_communities": n_comms,
+        "n_communities": len(block_sizes),
+        "block_sizes": block_sizes,
         "n_steps": t_steps,
         "p_in": p_in,
         "p_out": p_out,
@@ -499,7 +559,13 @@ def generate_temporal_snapshots_from_fit(
     n_steps: int | None = None,
     seed: int | None = None,
 ) -> SnapshotGraph:
-    """Generate a synthetic :class:`SnapshotGraph` from :func:`fit_temporal_snapshots` output."""
+    """Generate a synthetic :class:`SnapshotGraph` from :func:`fit_temporal_snapshots` output.
+
+    Groups have the fitted ``block_sizes``, which stay the same on average when
+    labels drift; a dict without that key gets equal groups. A
+    ``label_switch_prob`` too high for this drift model and these sizes raises
+    :class:`ValueError`.
+    """
     if not isinstance(fitted, Mapping):
         msg = (
             "generate_temporal_snapshots_from_fit expects a mapping from fit_temporal_snapshots, "
@@ -511,7 +577,7 @@ def generate_temporal_snapshots_from_fit(
             msg = f"fitted temporal-snapshots dict missing required key {key!r}"
             raise ValueError(msg)
     steps = fitted["n_steps"] if n_steps is None else n_steps
-    return generate_temporal_snapshots(
+    return _generate_snapshots(
         fitted["n_nodes"],
         fitted["n_communities"],
         steps,
@@ -520,4 +586,5 @@ def generate_temporal_snapshots_from_fit(
         p_stay=fitted["p_stay"],
         label_switch_prob=float(fitted.get("label_switch_prob", 0.0)),
         seed=seed,
+        block_sizes=_fitted_block_sizes(fitted),
     )

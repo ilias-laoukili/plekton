@@ -99,6 +99,71 @@ fn the_mixing_matrix_is_symmetric() -> TestResult {
     Ok(())
 }
 
+/// Edges a DC-SBM generator draws on average from `fitted`.
+fn expected_edges(fitted: &Fit) -> f64 {
+    let n_blocks = fitted.n_blocks();
+    let blocks: Vec<usize> = fitted
+        .block_sizes
+        .iter()
+        .enumerate()
+        .flat_map(|(block, &size)| std::iter::repeat_n(block, size))
+        .collect();
+    let mut total = 0.0;
+    for u in 0..blocks.len() {
+        for v in u + 1..blocks.len() {
+            let rate = fitted.b_matrix[blocks[u] * n_blocks + blocks[v]];
+            total += (rate * fitted.theta[u] * fitted.theta[v]).min(1.0);
+        }
+    }
+    total
+}
+
+#[test]
+fn a_star_keeps_its_edge_count() -> TestResult {
+    // Dividing by all pairs counted the hub as its own neighbour: 75 edges came back.
+    let edges: Vec<(usize, usize)> = (1..100).map(|leaf| (0, leaf)).collect();
+    let fitted = fit(&edges, 100, declared(&[0; 100]))?;
+    let expected = expected_edges(&fitted);
+    assert!((expected - 99.0).abs() < 1e-6, "{expected}");
+    assert!((fitted.b_matrix[0] - 0.026_489_19).abs() < 1e-7);
+    Ok(())
+}
+
+#[test]
+fn saturated_pairs_do_not_lose_edges() -> TestResult {
+    // Four hubs joined to each other and to all of 40 leaves: hub pairs reach
+    // probability 1, and what is clipped there has to come back elsewhere.
+    let edges: Vec<(usize, usize)> = (0..4)
+        .flat_map(|hub| (hub + 1..44).map(move |other| (hub, other)))
+        .collect();
+    let fitted = fit(&edges, 44, declared(&[0; 44]))?;
+    let expected = expected_edges(&fitted);
+    assert!((expected - 166.0).abs() < 1e-6, "{expected}");
+    Ok(())
+}
+
+#[test]
+fn saturated_pairs_across_two_blocks_keep_their_edges() -> TestResult {
+    let mut edges: Vec<(usize, usize)> = (20..40).flat_map(|v| [(0, v), (1, v)]).collect();
+    edges.extend((0..20).map(|u| (u, 20)));
+    let labels: Vec<usize> = (0..40).map(|node| node / 20).collect();
+    let fitted = fit(&edges, 40, declared(&labels))?;
+    let expected = expected_edges(&fitted);
+    assert!((expected - 58.0).abs() < 1e-6, "{expected}");
+    assert!(close(fitted.b_matrix[1], fitted.b_matrix[2]));
+    Ok(())
+}
+
+#[test]
+fn equal_degrees_give_the_observed_density() -> TestResult {
+    let edges: Vec<(usize, usize)> = (0..8)
+        .flat_map(|u| (u + 1..8).map(move |v| (u, v)))
+        .collect();
+    let fitted = fit(&edges, 8, declared(&[0; 8]))?;
+    assert!(close(fitted.b_matrix[0], 1.0), "{}", fitted.b_matrix[0]);
+    Ok(())
+}
+
 #[test]
 fn a_duplicated_edge_is_counted_once() -> TestResult {
     let (mut edges, labels) = two_triangles();

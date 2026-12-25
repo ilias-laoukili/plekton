@@ -13,15 +13,19 @@
 //!
 //! # What it is not
 //!
-//! * **Not a likelihood.** The mixing matrix is the method-of-moments estimate:
-//!   observed edges over possible pairs, per block pair. There is no EM, no
-//!   variational bound, and no model-selection over K.
+//! * **Not a likelihood.** The mixing matrix is a method-of-moments estimate: for
+//!   each block pair, the rate that gives back the observed number of edges in
+//!   expectation. There is no EM, no variational bound, and no model-selection
+//!   over K.
 //! * **Not a community-detection benchmark.** [`partition::detect_label_propagation`]
 //!   is here so that the detected arm exists at all; it is not claimed to be the
 //!   best partition of anything.
-//! * **Not a fidelity claim.** What a fit reproduces is exactly the statistics it
-//!   consumed. Everything else is unmatched, and it is the caller's passport that
-//!   has to say so.
+//! * **Not a fidelity claim.** What a fit reproduces is the statistics it consumed.
+//!   The edge count of every block pair is matched in expectation, unless its rate
+//!   reaches 1, the largest a generator accepts (see [`Fit::b_matrix`]). The degree of
+//!   a very large hub is not: its probabilities are clipped at 1, so it comes back
+//!   smaller, and the other nodes a little larger. Everything else is unmatched, and
+//!   it is the caller's passport that has to say so.
 //!
 //! # Determinism
 //!
@@ -35,6 +39,8 @@
 pub mod bter;
 pub mod overlap;
 pub mod partition;
+#[doc(hidden)]
+pub mod stop;
 
 use std::fmt;
 
@@ -135,18 +141,24 @@ pub enum FitNote {
 
 /// What an estimator measured, in the form a generator consumes.
 ///
-/// `theta` and `block_sizes` are in **generator node order**: nodes sorted by
-/// block, and by original node id within a block. That is the order
-/// `BlockAssignment::Sizes` realises, so a fit can be handed straight back
-/// without the caller having to know the permutation.
+/// `theta` is in **generator node order**: nodes sorted by block, and by original
+/// node id within a block. That is the order `BlockAssignment::Sizes` realises, so
+/// a fit can be handed straight back without the caller having to know the
+/// permutation. `block_sizes` is in block order. A partition whose labels are
+/// already `0..K` keeps its numbers; other labels are numbered by first appearance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fit {
     /// The partition the fit is conditional on.
     pub partition: Partition,
     /// Nodes per block, in block order. Sums to `n_nodes`.
     pub block_sizes: Vec<usize>,
-    /// K×K mixing matrix, row-major, symmetric: observed edges over possible
-    /// pairs for each block pair.
+    /// K×K mixing matrix, row-major, symmetric. `B[a,b]` is the rate for which
+    /// `min(1, B·θ_u·θ_v)`, summed over the distinct pairs of the two blocks,
+    /// equals the observed edge count: the observed density when θ is uniform, and more
+    /// when it cuts probabilities at 1, so `B` without its θ can give too many edges.
+    /// It is capped at 1, so a pair can come back with fewer edges when it is dense, or
+    /// when its edges are held by nodes with a small θ (a hub of the block has its own
+    /// edges elsewhere).
     pub b_matrix: Vec<f64>,
     /// Per-node degree correction in generator node order, unit mean per block.
     pub theta: Vec<f64>,
@@ -221,35 +233,104 @@ pub(crate) fn canonicalise(
     Ok(canonical)
 }
 
-/// The method-of-moments mixing matrix: observed edges over possible pairs, for
-/// every block pair.
+/// One block's θ in descending order; `prefix[c]` is the sum of the `c` largest.
+struct SortedBlock {
+    theta: Vec<f64>,
+    prefix: Vec<f64>,
+    sum: f64,
+    sum_of_squares: f64,
+}
+
+impl SortedBlock {
+    fn new(block_theta: &[f64]) -> Self {
+        let mut theta = block_theta.to_vec();
+        theta.sort_unstable_by(|left, right| right.total_cmp(left));
+        let mut prefix = Vec::with_capacity(theta.len() + 1);
+        let (mut sum, mut sum_of_squares) = (0.0f64, 0.0f64);
+        prefix.push(sum);
+        for &weight in &theta {
+            sum += weight;
+            sum_of_squares = weight.mul_add(weight, sum_of_squares);
+            prefix.push(sum);
+        }
+        Self {
+            theta,
+            prefix,
+            sum,
+            sum_of_squares,
+        }
+    }
+}
+
+/// The rate `B` for which `min(1, B·θ_u·θ_v)`, summed over the distinct pairs of two
+/// blocks, gives `edges`. Capped at 1, the largest entry a generator accepts.
 ///
-/// `possible` is zero for a block of one node, whose within-block entry is then
-/// 0 by construction rather than by observation — which is what the returned
-/// [`FitNote::BlockOfOne`] says.
-fn estimate_mixing(
-    pair_counts: &[f64],
-    block_sizes: &[usize],
-    notes: &mut Vec<FitNote>,
-) -> Vec<f64> {
+/// The sum is increasing and concave in `B`, and linear between two saturations, so
+/// each step solves the current linear piece. The rate only grows and so does the set
+/// of saturated pairs: the loop ends when a step saturates no new pair.
+fn solve_rate(edges: f64, left: &SortedBlock, right: &SortedBlock, same_block: bool) -> f64 {
+    // Inside a block every pair is met twice, and a node is not its own neighbour.
+    let (target, all_weight) = if same_block {
+        (
+            2.0 * edges,
+            left.sum.mul_add(left.sum, -left.sum_of_squares),
+        )
+    } else {
+        (edges, left.sum * right.sum)
+    };
+    let mut rate = 0.0f64;
+    loop {
+        let mut saturated = 0.0f64;
+        let mut free_weight = all_weight;
+        for &weight in &left.theta {
+            let scaled = rate * weight;
+            let count = right.theta.partition_point(|&other| scaled * other >= 1.0);
+            if count == 0 {
+                break;
+            }
+            saturated += count_to_f64(count);
+            free_weight = weight.mul_add(-right.prefix[count], free_weight);
+            if same_block && scaled * weight >= 1.0 {
+                saturated -= 1.0;
+                free_weight = weight.mul_add(weight, free_weight);
+            }
+        }
+        let next = (target - saturated) / free_weight;
+        // Not a number when no free pair is left.
+        if next.is_nan() || next <= rate {
+            return rate;
+        }
+        if next >= 1.0 {
+            return 1.0;
+        }
+        rate = next;
+    }
+}
+
+/// The mixing matrix that gives back the observed edge count of every block pair, in
+/// expectation, once the generator applies `theta` (in generator node order).
+fn estimate_mixing(pair_counts: &[f64], block_sizes: &[usize], theta: &[f64]) -> Vec<f64> {
     let n_blocks = block_sizes.len();
+    let mut rest = theta;
+    let blocks: Vec<SortedBlock> = block_sizes
+        .iter()
+        .map(|&size| {
+            let (block, tail) = rest.split_at(size);
+            rest = tail;
+            SortedBlock::new(block)
+        })
+        .collect();
     let mut b_matrix = vec![0f64; n_blocks * n_blocks];
     for block_a in 0..n_blocks {
-        let size_a = count_to_f64(block_sizes[block_a]);
-        for block_b in 0..n_blocks {
-            let possible = if block_a == block_b {
-                size_a * (size_a - 1.0) / 2.0
-            } else {
-                size_a * count_to_f64(block_sizes[block_b])
-            };
-            b_matrix[block_a * n_blocks + block_b] = if possible > 0.0 {
-                (pair_counts[block_a * n_blocks + block_b] / possible).min(1.0)
-            } else {
-                0.0
-            };
-        }
-        if block_sizes[block_a] == 1 {
-            notes.push(FitNote::BlockOfOne { block: block_a });
+        for block_b in block_a..n_blocks {
+            let rate = solve_rate(
+                pair_counts[block_a * n_blocks + block_b],
+                &blocks[block_a],
+                &blocks[block_b],
+                block_a == block_b,
+            );
+            b_matrix[block_a * n_blocks + block_b] = rate;
+            b_matrix[block_b * n_blocks + block_a] = rate;
         }
     }
     b_matrix
@@ -400,9 +481,14 @@ pub fn fit(
         degree[target] += 1;
     }
 
-    let mut notes = Vec::new();
-    let b_matrix = estimate_mixing(&pair_counts, &block_sizes, &mut notes);
+    let mut notes: Vec<FitNote> = block_sizes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &size)| size == 1)
+        .map(|(block, _)| FitNote::BlockOfOne { block })
+        .collect();
     let theta = estimate_theta(&degree, labels, &block_sizes, &mut notes);
+    let b_matrix = estimate_mixing(&pair_counts, &block_sizes, &theta);
 
     Ok(Fit {
         partition,

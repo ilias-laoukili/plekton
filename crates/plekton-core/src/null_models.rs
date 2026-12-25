@@ -15,13 +15,14 @@
 //!   `set_stream(r as u64)`) guarantees bit-identical results regardless of
 //!   thread count.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::atomic::AtomicBool};
 
 use plekton_metrics::{
     assortativity::degree_assortativity,
     clustering::compute_clustering_coefficient,
     count_to_f64,
     homophily::{adjusted_homophily, compute_homophily, label_informativeness, node_homophily},
+    stop,
     transitivity::transitivity,
 };
 use rand::{Rng, SeedableRng};
@@ -29,12 +30,18 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 
 use crate::{
-    sampling::{check_size, seeded_rng},
+    sampling::{check_size, check_stop, seeded_rng},
     SynthGraphError,
 };
 
 /// Default Maslov–Sneppen mixing multiplier (`10 * n_edges` swap attempts).
 pub const DEFAULT_SWAP_MULTIPLIER: usize = 10;
+
+/// Most swap attempts a null model accepts on a graph of up to 100,000 edges.
+const MAX_SWAPS: usize = 100_000_000;
+
+/// Swap attempts per edge accepted on larger graphs: ten times the usual 100.
+const MAX_SWAPS_PER_EDGE: usize = 1_000;
 
 /// Upper bound on the edges [`configuration_model_simple`] realises, checked
 /// on `sum(degrees) / 2` before anything is allocated.
@@ -194,22 +201,42 @@ fn havel_hakimi(degrees: &[usize]) -> Result<Vec<(usize, usize)>, SynthGraphErro
     Ok(edges)
 }
 
+/// `n_swaps`, or `10 * E` when it is `None`; refused above both [`MAX_SWAPS`] and
+/// [`MAX_SWAPS_PER_EDGE`] times the number of edges.
+fn swap_attempts(n_swaps: Option<usize>, n_edges: usize) -> Result<usize, SynthGraphError> {
+    let Some(n_swaps) = n_swaps else {
+        return Ok(DEFAULT_SWAP_MULTIPLIER.saturating_mul(n_edges));
+    };
+    let max = MAX_SWAPS.max(MAX_SWAPS_PER_EDGE.saturating_mul(n_edges));
+    if n_swaps > max {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "n_swaps must be <= {max} (the larger of 10^8 and 1000 per edge), got {n_swaps}"
+        )));
+    }
+    Ok(n_swaps)
+}
+
 /// Run `n_swaps` Maslov–Sneppen double-edge swap attempts in place on a
 /// canonical simple undirected edge list using `rng`.
+///
+/// Fails once `stop` is raised.
 fn maslov_sneppen_mix(
     canonical_edges: &[(usize, usize)],
     n_swaps: usize,
     rng: &mut ChaCha8Rng,
-) -> Vec<(usize, usize)> {
+    stop: &AtomicBool,
+) -> Result<Vec<(usize, usize)>, SynthGraphError> {
+    check_stop(stop)?; // also between replicas that ask for no swap
     let n_edges = canonical_edges.len();
     let mut edge_list = canonical_edges.to_vec();
     if n_edges < 2 || n_swaps == 0 {
-        return edge_list;
+        return Ok(edge_list);
     }
 
     let mut edge_set: HashSet<(usize, usize)> = edge_list.iter().copied().collect();
 
     for _ in 0..n_swaps {
+        check_stop(stop)?;
         let idx1 = rng.gen_range(0..n_edges);
         let raw_idx2 = rng.gen_range(0..(n_edges - 1));
         let idx2 = if raw_idx2 >= idx1 {
@@ -241,7 +268,7 @@ fn maslov_sneppen_mix(
     }
 
     edge_list.sort_unstable();
-    edge_list
+    Ok(edge_list)
 }
 
 /// Generate a simple undirected graph realising `degrees` exactly, mixed via
@@ -253,7 +280,8 @@ fn maslov_sneppen_mix(
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] if `degrees` is not graphical,
 /// holds more than [`MAX_NODES`](crate::MAX_NODES) nodes, or asks for more than
-/// [`MAX_CONFIGURATION_EDGES`] edges.
+/// [`MAX_CONFIGURATION_EDGES`] edges, or if `n_swaps` is above the larger of
+/// 10^8 and 1000 per edge.
 pub fn configuration_model_simple(
     degrees: &[usize],
     n_swaps: Option<usize>,
@@ -273,9 +301,9 @@ pub fn configuration_model_simple(
         ));
     }
     let initial = havel_hakimi(degrees)?;
-    let swaps = n_swaps.unwrap_or_else(|| DEFAULT_SWAP_MULTIPLIER.saturating_mul(initial.len()));
+    let swaps = swap_attempts(n_swaps, initial.len())?;
     let mut rng = seeded_rng(seed);
-    Ok(maslov_sneppen_mix(&initial, swaps, &mut rng))
+    maslov_sneppen_mix(&initial, swaps, &mut rng, &stop::flag())
 }
 
 /// Rewire a simple undirected graph while preserving every node's exact degree
@@ -284,7 +312,8 @@ pub fn configuration_model_simple(
 ///
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] if any edge endpoint is out of
-/// range, or if `edges` contains self-loops or duplicate edges.
+/// range, if `edges` contains self-loops or duplicate edges, or if `n_swaps` is
+/// above the larger of 10^8 and 1000 per edge.
 pub fn rewire_degree_preserving(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -292,9 +321,9 @@ pub fn rewire_degree_preserving(
     seed: Option<u64>,
 ) -> Result<Vec<(usize, usize)>, SynthGraphError> {
     let canonical = validate_simple_undirected(n_nodes, edges)?;
-    let swaps = n_swaps.unwrap_or_else(|| DEFAULT_SWAP_MULTIPLIER.saturating_mul(canonical.len()));
+    let swaps = swap_attempts(n_swaps, canonical.len())?;
     let mut rng = seeded_rng(seed);
-    Ok(maslov_sneppen_mix(&canonical, swaps, &mut rng))
+    maslov_sneppen_mix(&canonical, swaps, &mut rng, &stop::flag())
 }
 
 /// Maximum total edges materialised in a single [`rewire_degree_preserving_batch`] call.
@@ -308,7 +337,8 @@ pub const MAX_NULL_BATCH_EDGES: usize = 50_000_000;
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] if `n_samples == 0`, if `n_nodes`
 /// exceeds [`MAX_NODES`](crate::MAX_NODES), if `n_samples * edges.len()` exceeds
-/// [`MAX_NULL_BATCH_EDGES`], or if `edges` is not a valid simple undirected graph on `0..n_nodes`.
+/// [`MAX_NULL_BATCH_EDGES`], if `n_swaps` is above the larger of 10^8 and 1000 per edge, or if
+/// `edges` is not a valid simple undirected graph on `0..n_nodes`.
 pub fn rewire_degree_preserving_batch(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -351,17 +381,17 @@ pub fn rewire_degree_preserving_batch_with_offset(
         )));
     }
     let canonical = validate_simple_undirected(n_nodes, edges)?;
-    let swaps = n_swaps.unwrap_or_else(|| DEFAULT_SWAP_MULTIPLIER.saturating_mul(canonical.len()));
+    let swaps = swap_attempts(n_swaps, canonical.len())?;
 
-    let batch: Vec<Vec<(usize, usize)>> = (0..n_samples)
+    let stop = stop::flag();
+    (0..n_samples)
         .into_par_iter()
         .map(|replica| {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             rng.set_stream(stream_offset.wrapping_add(replica as u64));
-            maslov_sneppen_mix(&canonical, swaps, &mut rng)
+            maslov_sneppen_mix(&canonical, swaps, &mut rng, &stop)
         })
-        .collect();
-    Ok(batch)
+        .collect()
 }
 
 /// Summarise an observed metric value against Monte Carlo null samples.
@@ -458,8 +488,9 @@ pub fn summarise_null_samples(
 ///
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] if `n_samples == 0`, if
-/// `edges` is invalid, or if `metric` requires `labels` and they are missing or
-/// have length `!= n_nodes`.
+/// `edges` is invalid, if `n_swaps` is above the larger of 10^8 and 1000 per
+/// edge, or if `metric` requires `labels` and they are missing or have length
+/// `!= n_nodes`.
 pub fn null_distribution(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -498,15 +529,16 @@ pub fn null_distribution(
     }
 
     let canonical = validate_simple_undirected(n_nodes, edges)?;
-    let swaps = n_swaps.unwrap_or_else(|| DEFAULT_SWAP_MULTIPLIER.saturating_mul(canonical.len()));
+    let swaps = swap_attempts(n_swaps, canonical.len())?;
     let observed = metric.evaluate(n_nodes, &canonical, labels)?;
 
+    let stop = stop::flag();
     let samples: Vec<Option<f64>> = (0..n_samples)
         .into_par_iter()
         .map(|replica| {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             rng.set_stream(replica as u64);
-            let rewired = maslov_sneppen_mix(&canonical, swaps, &mut rng);
+            let rewired = maslov_sneppen_mix(&canonical, swaps, &mut rng, &stop)?;
             metric.evaluate(n_nodes, &rewired, labels)
         })
         .collect::<Result<_, _>>()?;
@@ -636,5 +668,35 @@ mod tests {
             vec![Some(0.0), Some(1e-308), Some(0.0), Some(1e-308)],
         );
         assert_eq!(summary.z_score, None);
+    }
+
+    #[test]
+    fn n_swaps_has_a_ceiling_that_grows_with_the_graph() {
+        assert_eq!(swap_attempts(None, 7).unwrap(), 70);
+        assert_eq!(swap_attempts(Some(MAX_SWAPS), 1).unwrap(), MAX_SWAPS);
+        assert!(swap_attempts(Some(MAX_SWAPS + 1), 100_000).is_err());
+        assert!(swap_attempts(Some(MAX_SWAPS + 1), 100_001).is_ok());
+        assert!(swap_attempts(Some(usize::MAX), 100_001).is_err());
+    }
+
+    #[test]
+    fn a_raised_stop_flag_ends_every_null_model() {
+        let edges = [(0, 1), (2, 3)];
+        stop::set(std::sync::Arc::new(AtomicBool::new(true)));
+        let model = configuration_model_simple(&[1; 4], None, Some(1));
+        let rewired = rewire_degree_preserving(4, &edges, None, Some(1));
+        let batch = rewire_degree_preserving_batch(4, &edges, 2, None, 1);
+        let null = null_distribution(4, &edges, None, NullMetric::Assortativity, 2, None, 1);
+        stop::set(std::sync::Arc::default());
+
+        for stopped in [
+            model.is_err(),
+            rewired.is_err(),
+            batch.is_err(),
+            null.is_err(),
+        ] {
+            assert!(stopped);
+        }
+        assert!(rewire_degree_preserving(4, &edges, None, Some(1)).is_ok());
     }
 }

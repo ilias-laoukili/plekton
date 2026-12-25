@@ -69,7 +69,8 @@ pub struct ConfigParameters {
     /// Target average degree across the whole graph.
     ///
     /// Optional for the same reason: BA's degree distribution is set by `m`, not
-    /// by a target average. Skipped by the validator for `ba`.
+    /// by a target average. Skipped by the validator for `ba`. Refused when the
+    /// communities are too small to reach it at the given homophily.
     #[serde(default = "default_avg_degree")]
     pub avg_degree: f64,
     /// cSBM feature dimension; falls back to 16 if omitted.
@@ -78,7 +79,8 @@ pub struct ConfigParameters {
     /// cSBM centroid scale `μ`; controls how easy class separation is.
     #[serde(default)]
     pub mu: Option<f64>,
-    /// DC-SBM Pareto exponent `γ` for degree heterogeneity; must be > 2.
+    /// DC-SBM Pareto exponent `γ` for degree heterogeneity; must be > 2. Near 2 the
+    /// average degree falls below `avg_degree`, because probabilities are clipped at 1.
     #[serde(default)]
     pub theta_exponent: Option<f64>,
     /// cSBM per-node label-noise probability; in `[0, 1]`.
@@ -217,39 +219,25 @@ fn warn_about_supplied_fit(params: &ConfigParameters, warnings: &mut Vec<String>
 
 fn warn_about_block_model(model: &str, params: &ConfigParameters, warnings: &mut Vec<String>) {
     if params.b_matrix.is_none() {
-        if !params.avg_degree.is_finite() || params.avg_degree < 0.0 {
-            warnings.push(format!(
-                "avg_degree ({}) must be finite and >= 0 — generation will refuse",
-                params.avg_degree
-            ));
-        } else if params.avg_degree < 1.0 {
-            warnings.push(format!(
-                "avg_degree ({}) too low — graph likely disconnected",
-                params.avg_degree
-            ));
-        }
-
-        if !params.homophily.is_finite() || !(0.0..=1.0).contains(&params.homophily) {
-            warnings.push(format!(
-                "homophily ({}) must be finite and in [0, 1] — generation will refuse",
-                params.homophily
-            ));
-        } else if (params.homophily - 0.5).abs() < 0.05 {
-            warnings.push(format!(
-                "homophily ({:.2}) near 0.5 — community structure very weak",
-                params.homophily
-            ));
-        }
-
-        let block_size = plekton_metrics::count_to_f64(params.n_nodes)
-            / plekton_metrics::count_to_f64(params.n_communities.max(1));
-        let p_in = if block_size > 1.0 {
-            (params.homophily * params.avg_degree / (block_size - 1.0)).min(1.0)
-        } else {
-            0.0
-        };
-        if p_in > 0.5 {
-            warnings.push(format!("dense intra-block connections (p_in ≈ {p_in:.2})"));
+        match sbm_edge_probs(params) {
+            Err(refusal) => warnings.push(format!("{refusal} — generation will refuse")),
+            Ok((p_in, _)) => {
+                if params.avg_degree < 1.0 {
+                    warnings.push(format!(
+                        "avg_degree ({}) too low — graph likely disconnected",
+                        params.avg_degree
+                    ));
+                }
+                if (params.homophily - 0.5).abs() < 0.05 {
+                    warnings.push(format!(
+                        "homophily ({:.2}) near 0.5 — community structure very weak",
+                        params.homophily
+                    ));
+                }
+                if p_in > 0.5 {
+                    warnings.push(format!("dense intra-block connections (p_in ≈ {p_in:.2})"));
+                }
+            }
         }
     }
 
@@ -301,6 +289,39 @@ fn warn_about_block_model(model: &str, params: &ConfigParameters, warnings: &mut
     }
 }
 
+/// Refuses a parameter that is set but that the chosen model never reads.
+///
+/// `homophily` and `avg_degree` are not covered for `ba`: they have defaults, so an
+/// explicit value cannot be told from a missing one.
+fn refuse_unused_parameters(model: &str, params: &ConfigParameters) -> Result<(), SynthGraphError> {
+    let features = [
+        ("features_dim", params.features_dim.is_some()),
+        ("mu", params.mu.is_some()),
+        ("feature_dist", params.feature_dist.is_some()),
+        ("feat_noise_ratio", params.feat_noise_ratio.is_some()),
+        ("ensure_connected", params.ensure_connected),
+    ];
+    let growth = [("m", params.m.is_some()), ("m0", params.m0.is_some())];
+    let blocks = [
+        ("theta_exponent", params.theta_exponent.is_some()),
+        ("b_matrix", params.b_matrix.is_some()),
+        ("block_sizes", params.block_sizes.is_some()),
+        ("theta", params.theta.is_some()),
+    ];
+    let unused = match model {
+        "sbm" => [&features[..], &growth[..]].concat(),
+        "csbm" => growth.to_vec(),
+        "ba" => [&features[..], &blocks[..]].concat(),
+        _ => Vec::new(),
+    };
+    if let Some((name, _)) = unused.iter().find(|(_, is_set)| *is_set) {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "model_type '{model}' does not use {name}; remove it or choose another model_type"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates a generation config JSON and returns a list of human-readable warnings.
 ///
 /// Never fails or panics. If the JSON cannot be parsed, returns a single warning.
@@ -321,6 +342,10 @@ pub fn validate_config_warn(config_json: &str) -> Vec<String> {
             "unknown model_type '{model}' (expected 'sbm', 'csbm', or 'ba')"
         ));
         return warnings;
+    }
+
+    if let Err(refusal) = refuse_unused_parameters(model, params) {
+        warnings.push(format!("{refusal} — generation will refuse"));
     }
 
     if params.n_nodes < 10 {
@@ -380,12 +405,22 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
         )));
     }
     if let Some(sizes) = params.block_sizes.as_ref() {
-        return Ok(crate::sampling::block_edge_probs(
+        // Else sizes that do not add up would be reported as an unreachable degree.
+        let total = sizes
+            .iter()
+            .fold(0usize, |acc, &size| acc.saturating_add(size));
+        if total != params.n_nodes {
+            return Err(SynthGraphError::InvalidParameter(format!(
+                "block sizes sum to {total}, not n_nodes ({})",
+                params.n_nodes
+            )));
+        }
+        return crate::sampling::block_edge_probs(
             sizes,
             params.n_nodes,
             params.homophily,
             params.avg_degree,
-        ));
+        );
     }
     if params.n_communities == 0 || params.n_communities > params.n_nodes {
         return Err(SynthGraphError::InvalidParameter(format!(
@@ -401,19 +436,13 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
     let rest_f = plekton_metrics::count_to_f64(params.n_communities - rem);
     let sum_sk_sk1 = rem_f * (big_f * (big_f - 1.0)) + rest_f * (small_f * (small_f - 1.0));
     let sum_sk2 = rem_f * (big_f * big_f) + rest_f * (small_f * small_f);
-    let n_float = plekton_metrics::count_to_f64(params.n_nodes);
-    let cross_pairs = n_float * n_float - sum_sk2;
-    let p_in = if sum_sk_sk1 > 0.0 {
-        (params.homophily * params.avg_degree * n_float / sum_sk_sk1).min(1.0)
-    } else {
-        0.0
-    };
-    let p_out = if cross_pairs > 0.0 {
-        ((1.0 - params.homophily) * params.avg_degree * n_float / cross_pairs).min(1.0)
-    } else {
-        0.0
-    };
-    Ok((p_in, p_out))
+    crate::sampling::edge_probs_from_sums(
+        params.n_nodes,
+        sum_sk_sk1,
+        sum_sk2,
+        params.homophily,
+        params.avg_degree,
+    )
 }
 
 /// Parses the canonical config JSON contract,
@@ -426,7 +455,7 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
 /// # JSON input format
 /// ```json
 /// {
-///   "model_type": "sbm" | "csbm" | "ba",
+///   "model_type": "csbm",
 ///   "seed": 42,
 ///   "parameters": {
 ///     "n_nodes": 500, "n_communities": 5,
@@ -437,15 +466,20 @@ fn sbm_edge_probs(params: &ConfigParameters) -> Result<(f64, f64), SynthGraphErr
 /// }
 /// ```
 ///
+/// `model_type` is `"sbm"`, `"csbm"` or `"ba"`. A parameter set for a model that does
+/// not use it is refused, except `homophily` and `avg_degree`, which `ba` ignores.
+///
 /// # Errors
-/// Propagates [`SynthGraphError::InvalidParameter`] for malformed JSON or an
-/// unknown `model_type`, and any error raised by the underlying generator.
+/// Propagates [`SynthGraphError::InvalidParameter`] for malformed JSON, an unknown
+/// `model_type` or a parameter the model does not use, and any error raised by the
+/// underlying generator.
 pub fn generate_from_config_native(config_json: &str) -> Result<String, SynthGraphError> {
     let config: GenerationConfig = serde_json::from_str(config_json).map_err(|parse_err| {
         SynthGraphError::InvalidParameter(format!("Config parse error: {parse_err}"))
     })?;
 
     let params = &config.parameters;
+    refuse_unused_parameters(&config.model_type, params)?;
     match config.model_type.as_str() {
         "sbm" => {
             // A supplied theta and a drawn one are different requests, so a config

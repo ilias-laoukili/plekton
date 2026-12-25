@@ -132,6 +132,23 @@ def test_derive_p_in_p_out_rejects_non_finite_parameters() -> None:
         _derive_p_in_p_out(100, 2, 0.7, float("nan"))
 
 
+def test_derive_p_in_p_out_keeps_the_average_degree_or_refuses_it() -> None:
+    """One community got 70 % of the edges; an unreachable degree was cut to what fits."""
+    assert _derive_p_in_p_out(2000, 1, 0.7, 10.0) == (pytest.approx(10 / 1999), 0.0)
+    # Communities of one node: every edge crosses.
+    assert _derive_p_in_p_out(50, 50, 0.9, 10.0) == (0.0, pytest.approx(10 / 49))
+    # Ten nodes per community hold at most 9 / 0.9 = 10 links per node, and exactly 10 is fine.
+    assert _derive_p_in_p_out(1000, 100, 0.9, 10.0)[0] == pytest.approx(1.0)
+    with pytest.raises(ValueError, match=r"avg_degree \(20.0\).*largest reachable avg_degree is"):
+        _derive_p_in_p_out(1000, 100, 0.9, 20.0)
+    # 150 nodes in 100 communities: 50 pairs, the other 50 nodes alone.
+    p_in, p_out = _derive_p_in_p_out(150, 100, 0.7, 0.9)
+    assert p_in * 50 + p_out * (150 * 149 / 2 - 50) == pytest.approx(150 * 0.9 / 2)
+    assert _derive_p_in_p_out(1, 1, 0.5, 0.0) == (0.0, 0.0)
+    with pytest.raises(ValueError, match="avg_degree"):
+        _derive_p_in_p_out(1, 1, 0.5, 1.0)
+
+
 # ─── fit_from_dataset ────────────────────────────────────────────────────────
 
 

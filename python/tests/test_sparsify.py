@@ -11,10 +11,12 @@ environment.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 import plekton
 import pytest
-from plekton import sparsify
+from plekton import metrics, sparsify
 
 # The pendant node the isolates guard must keep attached.
 _PENDANT_NODE = 3
@@ -29,6 +31,18 @@ _PATH_PAIRS = _PATH_NODES // 2
 EDGES = np.array([[0, 1], [0, 2], [1, 2], [0, 3]], dtype=np.int64)
 N_NODES = 4
 GRAPH = plekton.Graph(EDGES, n_nodes=N_NODES)
+
+
+def _clique(n: int) -> plekton.Graph:
+    return plekton.Graph([(u, v) for u in range(n) for v in range(u + 1, n)], n_nodes=n)
+
+
+def _linked(first: plekton.Graph, second: plekton.Graph, weight: float) -> plekton.Graph:
+    """Join two graphs of unit weights by one edge of the given weight."""
+    n = first.n_nodes
+    edges = np.vstack([first.edges, second.edges + n, [[n - 1, n]]])
+    weights = np.append(np.ones(len(edges) - 1), weight)
+    return plekton.Graph(edges, n_nodes=n + second.n_nodes, weights=weights)
 
 
 def test_similarity_scores_returns_one_float_per_edge() -> None:
@@ -79,6 +93,13 @@ def test_select_mask_is_boolean_and_edge_aligned() -> None:
     sparse = GRAPH.edge_subgraph(keep)
     assert sparse.n_nodes == GRAPH.n_nodes
     assert sparse.n_edges == int(keep.sum())
+
+
+def test_select_mask_keeps_29_edges_out_of_100_for_a_ratio_of_029() -> None:
+    """The floating-point product is just below 29, and its floor gave 28."""
+    path = plekton.Graph([(i, i + 1) for i in range(100)], n_nodes=101)
+    keep = sparsify.select_mask(path, np.ones(100), "threshold", 0.29, guard="none")
+    assert keep.sum() == 29
 
 
 def test_the_isolates_guard_leaves_no_node_stranded() -> None:
@@ -190,6 +211,47 @@ def test_metric_backbone_mask_is_boolean_and_edge_aligned() -> None:
     keep = sparsify.metric_backbone_mask(GRAPH, scores, distances_are_similarity=True)
     assert keep.dtype == np.bool_
     assert keep.shape == (GRAPH.n_edges,)
+
+
+@pytest.mark.parametrize("unit", [1e-300, 1e-10, 1.0, 1e10])
+def test_the_metric_backbone_does_not_depend_on_the_unit(unit: float) -> None:
+    """The tolerance is relative: an absolute 1e-9 kept every edge at distances near 1e-10."""
+    triangle = plekton.Graph([[0, 1], [0, 2], [1, 2]], n_nodes=3)
+    keep = sparsify.metric_backbone_mask(triangle, np.array([1.0, 3.0, 1.0]) * unit)
+    assert keep.tolist() == [True, False, True]
+
+
+@pytest.mark.parametrize("transform", ["linear", "inverse"])
+def test_similarities_equal_up_to_rounding_stay_in_the_backbone(
+    transform: Literal["linear", "inverse"],
+) -> None:
+    """Parallel feature vectors all have cosine 1; the last digit must not decide."""
+    features = np.outer(np.arange(1, 41), [1, 2, 3, 5, 7])
+    g = plekton.Graph(_clique(40).edges, n_nodes=40, x=features)
+    keep = sparsify.metric_backbone_mask(
+        g,
+        sparsify.similarity_scores(g, "feature_cosine"),
+        distances_are_similarity=True,
+        similarity_transform=transform,
+    )
+    assert keep.all()
+
+
+def test_a_loose_tolerance_is_enough_with_equal_weights() -> None:
+    """Without a weak link the solver stops at the tolerance it was given."""
+    g = plekton.generate_sbm(400, 2, 0.2, 0.05, seed=1)
+    iterations = [
+        sparsify.approx_effective_resistance(
+            g,
+            weights=np.ones(g.n_edges),
+            max_dim=8,
+            cg_tol=tol,
+            seed=1,
+            return_diagnostics=True,
+        )[1]["max_iters_reached"]
+        for tol in (1e-2, 1e-4)
+    ]
+    assert iterations[0] < iterations[1]
 
 
 def test_list_input_is_coerced_like_an_array() -> None:
@@ -349,6 +411,54 @@ def test_weighted_approx_er_diagnostics_and_warning() -> None:
         sparsify.approx_effective_resistance(g, max_cg_iters=0, seed=1)
     with pytest.raises(ValueError, match="max_dim"):
         sparsify.approx_effective_resistance(g, max_dim=0, seed=1)
+
+
+def test_a_weak_link_between_two_sbms_has_its_resistance() -> None:
+    """An edge of weight 1e-5 between two SBMs of 1500 nodes has resistance 100,000, not 0.028."""
+    first, second = (plekton.generate_sbm(1500, 2, 0.1, 0.01, seed=seed) for seed in (1, 2))
+    g = _linked(first, second, 1e-5)
+    assert g.weights is not None
+    scores, diag = sparsify.approx_effective_resistance(
+        g,
+        max_dim=256,
+        seed=1,
+        return_diagnostics=True,
+    )
+    assert diag["converged"] is True
+    # Four standard deviations of the projection noise, sqrt(2 / 256).
+    assert scores[np.argmin(g.weights)] == pytest.approx(1e5, rel=0.35)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_spectral_sparsify_keeps_a_weak_link_between_two_cliques(seed: int) -> None:
+    """Two K_100 joined by an edge of weight 1e-8 stay connected; they came apart every time."""
+    g = _linked(_clique(100), _clique(100), 1e-8)
+    sparse = sparsify.spectral_sparsify(g, 0.3, max_dim=64, seed=seed)
+    assert metrics.components(sparse) == 1
+
+
+def test_weights_beyond_double_precision_are_reported() -> None:
+    """A link of weight 1e-14 cannot be resolved: all three functions warn, naming the weights."""
+    g = _linked(_clique(30), _clique(30), 1e-14)
+    match = "narrow the range of the weights"
+    with pytest.warns(RuntimeWarning, match=match):
+        sparsify.approx_effective_resistance(g, max_dim=64, seed=1)
+    with pytest.warns(RuntimeWarning, match=match):
+        sparsify.spectral_sparsify(g, 0.3, max_dim=64, seed=1)
+    with pytest.warns(RuntimeWarning, match=match):
+        metrics.total_effective_resistance(g, max_dim=64, seed=1)
+
+
+@pytest.mark.parametrize("mode", ["independent", "with_replacement"])
+def test_weights_that_overflow_once_reweighted_are_refused(
+    mode: Literal["independent", "with_replacement"],
+) -> None:
+    """The error names the reweighting, and no infinite weight is returned."""
+    g = _clique(12)
+    weights = np.full(g.n_edges, 1e308)
+    for function in (sparsify.spectral_sparsify, sparsify.spectral_sparsify_weights):
+        with pytest.raises(ValueError, match="small enough to be reweighted, got 1e308"):
+            function(g, 0.3, weights=weights, mode=mode, seed=1)
 
 
 def test_spectral_sparsify_returns_weighted_graph_and_matches_weights_helper() -> None:

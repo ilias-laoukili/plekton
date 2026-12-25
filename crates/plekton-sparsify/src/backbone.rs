@@ -4,9 +4,9 @@
 //!
 //! Unlike [`Strategy::Threshold`](crate::Strategy), which keeps a raw top-k of
 //! similarity scores, the metric backbone keeps an edge `(u, v)` **iff its
-//! direct distance is (within `ε` of) the shortest-path distance** between `u`
-//! and `v`. Redundant edges — those short-circuited by a strictly shorter
-//! multi-hop path — are dropped. The retained set exactly preserves all
+//! direct distance is (within a relative `ε` of) the shortest-path distance**
+//! between `u` and `v`. Redundant edges — those short-circuited by a strictly
+//! shorter multi-hop path — are dropped. The retained set exactly preserves all
 //! geodesic distances, and its size is determined by the graph structure, not a
 //! target ratio.
 //!
@@ -20,14 +20,14 @@
 //!
 //! 1. **Proximity → distance.** Similarity scores must be inverted into a proper
 //!    distance so the triangle inequality can prune edges
-//!    ([`proximity_to_distance`]).
-//! 2. **APSP filter.** Keep `(u, v)` iff `w(u,v) ≤ d_G(u, v) + ε`, where
-//!    `d_G` is the shortest-path distance (Dijkstra from each source).
+//!    ([`proximity_backbone`] does both steps).
+//! 2. **APSP filter.** Keep `(u, v)` iff `w(u,v) ≤ d_G(u, v) + ε · w(u,v)`,
+//!    where `d_G` is the shortest-path distance (Dijkstra from each source).
 //!
 //! Complexity is `O(n · (m log n))` time — fast on moderate-sized graphs and
 //! subgraphs, heavy on very large ones.
 
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{cmp::Ordering, collections::BinaryHeap, sync::atomic::Ordering::Relaxed};
 
 use rayon::prelude::*;
 
@@ -40,7 +40,7 @@ pub enum ProximityTransform {
     #[default]
     Linear,
     /// Simas & Rocha (2015) inverse isomorphism on normalised similarities:
-    /// `d = (s_max / s) − 1` in `[0, ∞)` for `s > 0`, and `+∞` for `s == 0`
+    /// `d = (s_max / s) − 1`, at most `f64::MAX`, for `s > 0`, and `+∞` for `s == 0`
     /// (zero proximity carries infinite distance and is excluded from the
     /// finite metric backbone). Rejects negative or non-finite scores.
     Inverse,
@@ -83,7 +83,7 @@ pub fn proximity_to_distance_with(
                 if s == 0.0 {
                     f64::INFINITY
                 } else {
-                    ((s_max / s) - 1.0).max(0.0)
+                    ((s_max / s) - 1.0).clamp(0.0, f64::MAX)
                 }
             })
             .collect(),
@@ -123,10 +123,10 @@ pub fn proximity_to_distance(scores: &[f64], is_distance_metric: bool) -> Vec<f6
 
 /// Compute the metric backbone of a weighted graph.
 ///
-/// `distances` are per-edge weights aligned with `edges` (use
-/// [`proximity_to_distance`] or [`proximity_to_distance_with`] to derive them
-/// from similarity scores). An edge is kept iff its finite weight is within
-/// `epsilon` of the shortest-path distance between its endpoints. Self-loops
+/// `distances` are per-edge weights aligned with `edges` (for similarity scores, see
+/// [`proximity_backbone`]). An edge is kept iff its finite weight `w` is at most
+/// `d + epsilon · w`, with `d` the shortest-path distance between its endpoints.
+/// `epsilon` is relative, so the unit of the distances does not matter. Self-loops
 /// and `+∞`-distance edges (zero proximity under [`ProximityTransform::Inverse`])
 /// are always dropped.
 ///
@@ -135,6 +135,36 @@ pub fn proximity_to_distance(scores: &[f64], is_distance_metric: bool) -> Vec<f6
 /// - [`SparsifyError::InvalidTolerance`] if `epsilon` is negative or non-finite.
 /// - [`SparsifyError::InvalidDistance`] if any entry in `distances` is `NaN` or negative.
 pub fn metric_backbone(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    distances: &[f64],
+    epsilon: f64,
+) -> Result<SparsifyResult, SparsifyError> {
+    backbone_above(0.0, n_nodes, edges, distances, epsilon)
+}
+
+/// [`metric_backbone`] of similarity scores, inverted by `transform`.
+///
+/// Such a distance carries the rounding of `s / s_max` however small it is itself, so an
+/// edge is kept iff `w ≤ d + epsilon · max(w, 1)`.
+///
+/// # Errors
+/// Those of [`proximity_to_distance_with`] and [`metric_backbone`].
+pub fn proximity_backbone(
+    n_nodes: usize,
+    edges: &[(usize, usize)],
+    scores: &[f64],
+    transform: ProximityTransform,
+    epsilon: f64,
+) -> Result<SparsifyResult, SparsifyError> {
+    let distances = proximity_to_distance_with(scores, transform)?;
+    backbone_above(1.0, n_nodes, edges, &distances, epsilon)
+}
+
+/// The backbone where `epsilon` is relative to the distance of the edge, or to `unit` when
+/// the distance is smaller.
+pub(crate) fn backbone_above(
+    unit: f64,
     n_nodes: usize,
     edges: &[(usize, usize)],
     distances: &[f64],
@@ -183,9 +213,10 @@ pub fn metric_backbone(
 
     // For each source with assigned edges, run bounded Dijkstra using a reusable
     // per-thread stamped distance buffer (O(visited) per source instead of O(N)).
+    let stop = plekton_metrics::stop::flag();
     let decisions: Vec<(usize, bool)> = (0..n_nodes)
         .into_par_iter()
-        .filter(|&source| !edges_of_source[source].is_empty())
+        .filter(|&source| !edges_of_source[source].is_empty() && !stop.load(Relaxed))
         .map_init(
             || DijkstraScratch::new(n_nodes),
             |scratch, source| {
@@ -198,7 +229,9 @@ pub fn metric_backbone(
                 assigned
                     .iter()
                     .map(|&(edge_index, target)| {
-                        let keep = distances[edge_index] <= scratch.dist(target) + epsilon;
+                        let weight = distances[edge_index];
+                        let keep =
+                            weight <= epsilon.mul_add(weight.max(unit), scratch.dist(target));
                         (edge_index, keep)
                     })
                     .collect::<Vec<_>>()
@@ -370,6 +403,42 @@ mod tests {
         let distances = [1.0, 1.0, 1.0];
         let result = metric_backbone(3, &edges, &distances, 1e-9).unwrap();
         assert_eq!(result.kept_edges, edges.to_vec());
+    }
+
+    #[test]
+    fn the_backbone_does_not_depend_on_the_unit_of_the_distances() {
+        // An absolute tolerance of 1e-9 kept the redundant edge once distances were near 1e-10.
+        let edges = [(0, 1), (0, 2), (1, 2)];
+        for unit in [1e-300, 1e-10, 1.0, 1e10] {
+            let distances = [1.0, 3.0, 1.0].map(|d| d * unit);
+            let result = metric_backbone(3, &edges, &distances, 1e-9).unwrap();
+            assert_eq!(result.kept_mask, [true, false, true], "unit {unit:e}");
+        }
+        // Two equal routes: rounding makes the sum 3e-8 too short, which used to drop the edge.
+        let tied = [100_000_000.1, 200_000_000.4, 100_000_000.3];
+        let result = metric_backbone(3, &edges, &tied, 1e-9).unwrap();
+        assert_eq!(result.kept_mask, [true, true, true]);
+    }
+
+    #[test]
+    fn similarities_equal_up_to_rounding_are_all_kept() {
+        let edges = [(0, 1), (1, 2), (0, 2)];
+        let below = 1.0_f64.next_down();
+        let scores = [1.0, below, below.next_down()];
+        for transform in [ProximityTransform::Linear, ProximityTransform::Inverse] {
+            let result = proximity_backbone(3, &edges, &scores, transform, 1e-9).unwrap();
+            assert_eq!(result.kept_mask, [true; 3], "{transform:?}");
+        }
+    }
+
+    #[test]
+    fn the_inverse_transform_keeps_a_positive_similarity_finite() {
+        // `s_max / s` overflows here, and `+∞` would drop a bridge.
+        let distances =
+            proximity_to_distance_with(&[1e200, 1e-200], ProximityTransform::Inverse).unwrap();
+        assert_eq!(distances, [0.0, f64::MAX]);
+        let result = metric_backbone(3, &[(0, 1), (1, 2)], &distances, 1e-9).unwrap();
+        assert_eq!(result.kept_mask, [true, true]);
     }
 
     #[test]

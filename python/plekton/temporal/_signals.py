@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from plekton._generators import HOMOPHILY_WITHOUT_EDGES
 from plekton._graph import Graph, freeze_metadata, thaw_metadata, trusted_graph
 from plekton._npz import read_npz_schema, write_npz
 from plekton._plekton import temporal as _ext
@@ -140,14 +141,25 @@ class SignalGraph:
         return int(self._signals.shape[2])
 
     def without_edges(self) -> SignalGraph:
-        """Return the zero-edge ('broken links') control view sharing ``signals`` without copy."""
+        """Return the zero-edge ('broken links') control view sharing ``signals`` without copy.
+
+        Its graph metadata leaves out what was measured on the removed edges.
+        """
+        measured = ("mean_degree", "unmet_degrees", "mixing", "clustering")
+        metadata = {k: v for k, v in self._graph.metadata.items() if k not in measured}
+        if metadata.get("homophily") is not None:
+            metadata["homophily"] = None
+            metadata["metrics_skipped"] = [
+                *metadata.get("metrics_skipped", ()),
+                {"metric": "homophily", "reason": HOMOPHILY_WITHOUT_EDGES},
+            ]
         empty_graph = trusted_graph(
             np.empty((0, 2), dtype=np.int64),
             self._graph.n_nodes,
             labels=self._graph.labels,
             x=self._graph.x,
             directed=self._graph.directed,
-            metadata=self._graph.metadata,
+            metadata=metadata,
         )
         return _trusted_signal_graph(empty_graph, self._signals, self._times, self._metadata)
 

@@ -65,12 +65,23 @@ def mixing_graph(  # noqa: PLR0913 - one keyword argument per field of MixingReq
 
     Returns a :class:`plekton.Graph`: undirected (each edge once, ``u < v``) or,
     with ``directed=True``, one row per arc. ``metadata`` holds the
-    ``wanted_degree``, the realised ``mean_degree``, one ``mixing`` report per
-    attribute (``target``, ``within``, ``random``, ``r``), the ``clustering``
-    report and the ``seed`` that ran. When no node can take a tie (no node at all,
-    or every wanted degree ``0``), ``wanted_degree`` and ``mean_degree`` are
-    ``None``, with the reason in ``metadata["metrics_skipped"]``. When
-    ``strength`` is supplied, pass a dict
+    ``wanted_degree`` (the ``mean_degree`` asked for, or the mean of the ``degrees``
+    above 0 once cut to ``max_degree`` and to the group),
+    the realised ``mean_degree``, ``unmet_degrees`` (how many nodes in a group stay
+    below the degree asked for), one ``mixing`` report per attribute (``target``,
+    ``within``, ``random``, ``r``), the ``clustering`` report (its ``transitivity``
+    is not measured above 20 000 nodes; ``metadata["metrics_skipped"]`` then says
+    so) and the ``seed`` that ran. When no node can take a tie (no node at all,
+    nobody to tie with, or every entry of ``degrees`` is ``0``), ``wanted_degree``
+    and ``mean_degree`` are ``None``, with the reason in
+    ``metadata["metrics_skipped"]``.
+
+    ``mean_degree`` is the mean over the nodes that have someone to tie with; above
+    what the groups and ``max_degree`` allow, it raises ``ValueError``. In a
+    ``matrix``, a pair left out has share 0, so a category it never names takes no
+    tie. A positive share for a category that no node has raises ``ValueError``.
+
+    When ``strength`` is supplied, pass a dict
     ``{"mean": float, "spread": float, "same": {attr: float}}`` with ``mean`` in
     ``(0, 1)`` (``spread`` and ``same`` are optional); the per-edge tie strengths
     are stored in ``edge_attrs["strength"]``.
@@ -97,6 +108,7 @@ def mixing_graph(  # noqa: PLR0913 - one keyword argument per field of MixingReq
     metadata: dict[str, Any] = {
         "wanted_degree": result["wanted_degree"],
         "mean_degree": result["mean_degree"],
+        "unmet_degrees": result["unmet_degrees"],
         "mixing": result["mixing"],
         "clustering": result["clustering"],
         "seed": used,

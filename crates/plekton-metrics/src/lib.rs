@@ -34,6 +34,8 @@ pub mod homophily;
 pub mod mixing;
 pub mod similarity;
 pub mod skipped;
+#[doc(hidden)]
+pub mod stop;
 pub mod transitivity;
 
 use std::fmt;

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -59,6 +60,99 @@ def test_bad_request_raises() -> None:
     """A target on an attribute that is not given is refused."""
     with pytest.raises(ValueError, match="not among the attributes"):
         plekton.mixing_graph(3, mean_degree=1, mixing={"sex": {"within": 0.5}})
+
+
+def test_unknown_matrix_category_raises() -> None:
+    """``B`` for ``b`` is refused; it used to drop half the edges and report the target as met."""
+    spec: dict[str, Any] = {
+        "nodes": 2000,
+        "attributes": {"c": ["a", "b"] * 1000},
+        "mean_degree": 6.0,
+        "mixing": {"c": {"matrix": {"a": {"a": 0.5}, "B": {"B": 0.5}}}},
+        "seed": 1,
+    }
+    with pytest.raises(ValueError, match="category 'B', which no node has"):
+        plekton.mixing_graph(**spec)
+    with pytest.raises(ValueError, match="category 'B', which no node has"):
+        plekton.generate_mixing_graph_json(json.dumps(spec))
+    spec["mixing"]["c"]["matrix"] = {"a": {"a": 0.5}, "b": {"b": 0.5}}
+    assert plekton.mixing_graph(**spec).n_edges == 6000
+
+
+def test_wanted_degrees_are_met() -> None:
+    """300 graphs of 200 nodes with degrees 1 to 7: more than half of them missed some."""
+    rng = np.random.default_rng(0)
+    for seed in range(300):
+        degrees = rng.integers(1, 8, 200)
+        while degrees.sum() % 2:
+            degrees = rng.integers(1, 8, 200)
+        graph = plekton.mixing_graph(200, degrees=degrees.tolist(), seed=seed)
+        np.testing.assert_array_equal(np.bincount(graph.edges.ravel(), minlength=200), degrees)
+        assert graph.metadata["unmet_degrees"] == 0
+
+
+def test_unmet_degrees_are_counted() -> None:
+    """Three ties for each of five nodes is an odd sum: one node stays short."""
+    graph = plekton.mixing_graph(5, degrees=[3] * 5, seed=1)
+    assert graph.n_edges == 7
+    assert graph.metadata["unmet_degrees"] == 1
+
+
+@pytest.mark.parametrize(
+    ("mean", "options"),
+    [
+        (0.3, {}),
+        (1.5, {}),
+        (2.4, {}),
+        (2.5, {}),
+        (10.0, {"degree_spread": 1.5, "max_degree": 20}),
+    ],
+)
+def test_mean_degree_is_the_one_asked_for(mean: float, options: dict[str, Any]) -> None:
+    """These gave 1, 2, 2, 3 and 6.2, and ``wanted_degree`` showed the same rounded values."""
+    graph = plekton.mixing_graph(2000, mean_degree=mean, seed=1, **options)
+    assert graph.metadata["wanted_degree"] == mean
+    assert graph.metadata["mean_degree"] == pytest.approx(mean)
+    assert 2 * graph.n_edges / 2000 == pytest.approx(mean)
+
+
+def test_mean_degree_above_the_limits_raises() -> None:
+    """Five nodes have four others each; a mean of 10 used to become 4 in silence."""
+    with pytest.raises(ValueError, match="mean_degree 10 is above 4"):
+        plekton.mixing_graph(5, mean_degree=10.0)
+
+
+@pytest.mark.parametrize(
+    ("category", "target", "degree"),
+    [
+        (lambda i: f"c{i // 10}", {"within": 0.5}, 4),
+        (
+            lambda i: "few" if i < 5 else "many",
+            {"matrix": {"many": {"few": 0.9, "many": 0.1}, "few": {"many": 0.1}}},
+            8,
+        ),
+    ],
+    ids=["many small categories", "five popular nodes"],
+)
+def test_directed_time_does_not_follow_the_square_of_the_nodes(
+    category: Callable[[int], str],
+    target: dict[str, Any],
+    degree: int,
+) -> None:
+    """These graphs took 6 s or more, four times as long for twice the nodes; now about 0.2 s."""
+    n = 40_000
+    categories = [category(i) for i in range(n)]
+    start = time.perf_counter()
+    graph = plekton.mixing_graph(
+        n,
+        attributes={"c": categories},
+        mean_degree=degree,
+        directed=True,
+        mixing={"c": target},
+        seed=1,
+    )
+    assert time.perf_counter() - start < 3.0
+    assert np.all(np.bincount(graph.edges[:, 0], minlength=n) == degree)
 
 
 def test_overlapping_communities_share_a_bridge() -> None:
@@ -165,6 +259,18 @@ def test_no_node_to_average_over_gives_no_mean_degree(build: Callable[[], Any]) 
     reasons = graph.metadata["metrics_skipped"]
     assert [entry["metric"] for entry in reasons] == ["wanted_degree", "mean_degree"]
     assert all(entry["reason"].startswith("undefined here: ") for entry in reasons)
+
+
+def test_transitivity_skipped_on_large_graphs_says_why() -> None:
+    """Above 20 000 nodes the transitivity is not measured: ``None`` with a reason."""
+    graph = plekton.mixing_graph(20_001, mean_degree=2.0, seed=1)
+    assert graph.metadata["clustering"]["transitivity"] is None
+    (entry,) = graph.metadata["metrics_skipped"]
+    assert entry["metric"] == "transitivity"
+    assert "20000" in entry["reason"]
+    # A directed graph never has one, whatever its size: nothing was skipped.
+    directed = plekton.mixing_graph(20_001, mean_degree=2.0, directed=True, seed=1)
+    assert "metrics_skipped" not in directed.metadata
 
 
 def test_generate_mixing_graph_json_and_matrix_target() -> None:

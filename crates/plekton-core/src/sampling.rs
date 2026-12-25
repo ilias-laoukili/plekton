@@ -5,7 +5,10 @@
 //! loop, and effective homophily — kept in one place so SBM / cSBM / BA stay
 //! focused on their distinct algorithm.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -225,6 +228,16 @@ pub fn check_size(what: &str, size: usize) -> Result<(), SynthGraphError> {
         return Err(SynthGraphError::InvalidParameter(format!(
             "{what} ({size}) exceeds MAX_NODES ({MAX_NODES})"
         )));
+    }
+    Ok(())
+}
+
+/// Fails once `stop` is raised, which only plekton's Python bindings do, on Ctrl+C.
+pub fn check_stop(stop: &AtomicBool) -> Result<(), SynthGraphError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(SynthGraphError::GenerationFailed(
+            "stopped by the caller".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -491,20 +504,13 @@ pub fn compute_dc_theta(
 }
 
 /// Derives `(p_in, p_out)` matching target `homophily` and `avg_degree` over
-/// arbitrary block sizes.
-///
-/// Uses two separate floating-point operations for `n_float * n_float - sum_sk2`
-/// (no fused `mul_add`) so determinism goldens stay bit-identical.
-#[allow(
-    clippy::suboptimal_flops,
-    reason = "preserves exact two-op IEEE rounding for determinism goldens"
-)]
+/// arbitrary block sizes. See [`edge_probs_from_sums`].
 pub fn block_edge_probs(
     block_sizes: &[usize],
     n_nodes: usize,
     homophily: f64,
     avg_degree: f64,
-) -> (f64, f64) {
+) -> Result<(f64, f64), SynthGraphError> {
     let sum_sk_sk1: f64 = block_sizes
         .iter()
         .map(|&block_size| {
@@ -519,20 +525,60 @@ pub fn block_edge_probs(
             sf * sf
         })
         .sum();
+    edge_probs_from_sums(n_nodes, sum_sk_sk1, sum_sk2, homophily, avg_degree)
+}
+
+/// `(p_in, p_out)` from the sums of `s(s-1)` and `s²` over the block sizes `s`.
+///
+/// With one community, or only communities of one node, pairs exist on one side only:
+/// every edge goes there and `avg_degree` is still met.
+///
+/// Uses two separate floating-point operations for `n_float * n_float - sum_sk2`
+/// (no fused `mul_add`) so determinism goldens stay bit-identical.
+///
+/// # Errors
+/// [`SynthGraphError::InvalidParameter`] if a probability would exceed 1.
+#[allow(
+    clippy::suboptimal_flops,
+    reason = "preserves exact two-op IEEE rounding for determinism goldens"
+)]
+pub fn edge_probs_from_sums(
+    n_nodes: usize,
+    sum_sk_sk1: f64,
+    sum_sk2: f64,
+    homophily: f64,
+    avg_degree: f64,
+) -> Result<(f64, f64), SynthGraphError> {
     let n_float = plekton_metrics::count_to_f64(n_nodes);
     let n_squared = n_float * n_float;
     let cross_pairs = n_squared - sum_sk2;
-    let p_in = if sum_sk_sk1 > 0.0 {
-        (homophily * avg_degree * n_float / sum_sk_sk1).min(1.0)
-    } else {
+    let share_in = if cross_pairs <= 0.0 {
+        1.0
+    } else if sum_sk_sk1 <= 0.0 {
         0.0
-    };
-    let p_out = if cross_pairs > 0.0 {
-        ((1.0 - homophily) * avg_degree * n_float / cross_pairs).min(1.0)
     } else {
-        0.0
+        homophily
     };
-    (p_in, p_out)
+    let probability = |share: f64, pairs: f64| {
+        if share * avg_degree > 0.0 {
+            share * avg_degree * n_float / pairs
+        } else {
+            0.0
+        }
+    };
+    let p_in = probability(share_in, sum_sk_sk1);
+    let p_out = probability(1.0 - share_in, cross_pairs);
+    let largest = p_in.max(p_out);
+    // The margin accepts a request exactly at the limit despite rounding.
+    if largest > 1.0 + 1e-9 {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "avg_degree ({avg_degree}) cannot be reached with homophily {homophily} and these \
+             communities: an edge probability would be {largest:.3}; the largest reachable \
+             avg_degree is {}",
+            avg_degree / largest
+        )));
+    }
+    Ok((p_in.min(1.0), p_out.min(1.0)))
 }
 
 /// Exact IEEE-754 binary exponent `⌊log2(weight)⌋` for a positive finite weight.

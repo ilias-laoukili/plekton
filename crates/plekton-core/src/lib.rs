@@ -71,7 +71,8 @@ pub use sampling::{DegreeCorrection, MAX_NODES};
 pub use sbm::{generate_sbm_core, generate_sbm_from_fit, BlockAssignment, BlockConnection, SbmFit};
 pub use temporal::{
     fit_hawkes_params_core, fit_hawkes_params_undirected_core, generate_coupled_signals_core,
-    generate_temporal_events_core, generate_temporal_snapshots_core, CoupledSignalsResult,
+    generate_temporal_events_core, generate_temporal_events_with_sizes,
+    generate_temporal_snapshots_core, generate_temporal_snapshots_with_sizes, CoupledSignalsResult,
     TemporalEventsResult, TemporalSnapshotsResult, MAX_SNAPSHOTS, MAX_TEMPORAL_EVENTS,
 };
 pub use types::{

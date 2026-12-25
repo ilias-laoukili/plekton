@@ -620,19 +620,18 @@ const COUPLED_SIGNALS_PREFIX: &[f64] = &[
     0.914_826_125_624_781_2,
 ];
 
-// Re-frozen deliberately for v0.2.0 when `generate_temporal_events_core` moved
-// from geometric bursts to Perra (2012) ADN + exact Ogata-thinned exponential
-// Hawkes (1971/1981).
+// Re-frozen deliberately: a Hawkes stream now starts from a Gamma draw of its stationary
+// excitation instead of an empty history, which adds draws per node and shifts every later one.
 const TEMPORAL_EVENTS_PREFIX_EDGES: &[(usize, usize)] =
-    &[(0, 1), (1, 2), (2, 3), (3, 5), (0, 1), (0, 1)];
+    &[(0, 2), (1, 2), (0, 1), (4, 5), (4, 5), (0, 1)];
 
 const TEMPORAL_EVENTS_PREFIX_TIMES: &[f64] = &[
-    0.085_981_625_818_978_82,
-    0.303_832_566_606_615_95,
-    0.654_125_885_690_885_9,
-    0.856_912_561_798_863_7,
-    0.972_964_959_739_111_2,
-    1.047_981_953_443_597_5,
+    0.097_635_012_714_518_51,
+    0.392_510_770_484_689_74,
+    0.893_100_896_083_578_3,
+    1.102_172_573_772_692_4,
+    1.179_917_166_496_630_8,
+    1.338_883_940_538_062_6,
 ];
 
 const TEMPORAL_SNAPSHOT_EDGES: &[(usize, usize)] = &[
@@ -741,14 +740,17 @@ fn temporal_generators_golden() -> Result<(), Box<dyn std::error::Error>> {
 
 // ── Realistic large-graph generators (BTER, Hyperbolic S^1/H^2, AGM/BIGCLAM) ─
 
+// Re-frozen on purpose: Phase 2 now joins each pair with a solved probability, so that hubs
+// reach their target degree. It used to draw pairs and discard the duplicates. Phase 1 did
+// not change.
 const BTER_PREFIX_EDGES: &[(usize, usize)] = &[
-    (0, 3),
-    (0, 8),
-    (1, 14),
-    (2, 3),
+    (0, 1),
+    (0, 14),
+    (2, 14),
     (4, 5),
     (4, 7),
     (4, 8),
+    (4, 12),
     (5, 6),
     (5, 7),
     (5, 8),

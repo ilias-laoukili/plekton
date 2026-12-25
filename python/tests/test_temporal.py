@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    import numpy.typing as npt
+
 
 def test_signal_graph_without_edges_and_npz_roundtrip(tmp_path: Path) -> None:
     """SignalGraph supports zero-copy without_edges(), time slicing, and signed .npz round-trip."""
@@ -38,6 +40,13 @@ def test_signal_graph_without_edges_and_npz_roundtrip(tmp_path: Path) -> None:
     assert broken.n_nodes == sg.n_nodes
     assert np.shares_memory(sg.signals, broken.signals)
     np.testing.assert_array_equal(sg.signals, broken.signals)
+    # The homophily of the removed edges (0.9375) used to stay in the metadata.
+    assert sg.graph.metadata["homophily"] is not None
+    assert broken.graph.metadata["homophily"] is None
+    assert [skip["metric"] for skip in broken.graph.metadata["metrics_skipped"]] == ["homophily"]
+    mixed = plekton.mixing_graph(20, attributes={"c": ["a", "b"] * 10}, mean_degree=4, seed=1)
+    kept = temporal.generate_coupled_signals(mixed, 3, seed=1).without_edges().graph.metadata
+    assert dict(kept) == {"wanted_degree": 4.0, "seed": 1}
 
     sliced = sg.slice_time(3.0, 10.0)
     assert sliced.n_steps == 8
@@ -298,6 +307,25 @@ _OVERSIZED: dict[str, tuple[Callable[[], object], str]] = {
         lambda: temporal.EventGraph(_TWO_EVENTS, [0.0, 1e7], n_nodes=2).to_snapshot_graph(1.0),
         "MAX_SNAPSHOTS",
     ),
+    "EventGraph.to_snapshot_graph window of the last event": (
+        lambda: temporal.EventGraph(_TWO_EVENTS, [0.0, 1e6], n_nodes=2).to_snapshot_graph(1.0),
+        "MAX_SNAPSHOTS",
+    ),
+    "EventGraph.to_snapshot_graph window with gaps at t_end": (
+        lambda: temporal.EventGraph(_TWO_EVENTS, [0.0, 1e6], n_nodes=2).to_snapshot_graph(
+            0.5,
+            step=1.0,
+            t_end=1e6,
+        ),
+        "MAX_SNAPSHOTS",
+    ),
+    "EventGraph.to_snapshot_graph overflowing span": (
+        lambda: temporal.EventGraph(_TWO_EVENTS, [0.0, 1e308], n_nodes=2).to_snapshot_graph(
+            1e301,
+            t_start=-1e308,
+        ),
+        "MAX_SNAPSHOTS",
+    ),
 }
 
 
@@ -323,6 +351,145 @@ def test_undirected_event_fit_recovers_burstiness(burstiness: float) -> None:
     )
     fitted = temporal.fit_temporal_events(events)["burstiness"]
     assert fitted == pytest.approx(burstiness, abs=0.05)
+
+
+@pytest.mark.parametrize(("burstiness", "hawkes_decay"), [(0.8, 0.5), (0.9, 0.2)])
+@pytest.mark.parametrize("duration", [5.0, 20.0, 100.0])
+def test_hawkes_streams_hold_the_requested_rate(
+    burstiness: float,
+    hawkes_decay: float,
+    duration: float,
+) -> None:
+    """Streams started empty: 0.37 / 0.66 / 0.92 and 0.15 / 0.26 / 0.61 of the requested rate."""
+    events = temporal.generate_temporal_events(
+        4000,
+        4,
+        duration,
+        rate=1.5,
+        burstiness=burstiness,
+        hawkes_decay=hawkes_decay,
+        seed=1,
+    )
+    assert events.n_events / (4000 * 1.5 * duration) == pytest.approx(1.0, abs=0.05)
+
+
+def test_event_fit_does_not_depend_on_the_time_unit() -> None:
+    """The same events had burstiness 0.61 in seconds and 0.95 in nanoseconds."""
+    events = temporal.generate_temporal_events(100, 2, 50.0, burstiness=0.6, seed=0)
+    seconds, nanoseconds = (
+        temporal.fit_temporal_events(
+            temporal.EventGraph(
+                events.edges,
+                events.timestamps * unit,
+                n_nodes=100,
+                node_labels=events.node_labels,
+            ),
+        )
+        for unit in (1.0, 1e9)
+    )
+    assert seconds["burstiness"] == pytest.approx(0.6, abs=0.05)
+    assert nanoseconds["burstiness"] == pytest.approx(seconds["burstiness"], rel=1e-9)
+    assert nanoseconds["hawkes_decay"] * 1e9 == pytest.approx(seconds["hawkes_decay"], rel=1e-6)
+    assert nanoseconds["rate"] * 1e9 == pytest.approx(seconds["rate"], rel=1e-12)
+
+
+def test_event_fit_on_extreme_spans() -> None:
+    """The rate was 0 over a span near the largest float and infinite over a tiny one."""
+    huge = temporal.EventGraph(_TWO_EVENTS, [0.0, 1e308], n_nodes=200)
+    assert temporal.fit_temporal_events(huge)["rate"] > 0.0
+    tiny = temporal.EventGraph(_TWO_EVENTS, [0.0, 1e-320], n_nodes=2)
+    with pytest.raises(ValueError, match="smaller time unit"):
+        temporal.fit_temporal_events(tiny)
+
+
+_UNEVEN_SNAPSHOTS = {
+    "n_nodes": 600,
+    "n_communities": 2,
+    "block_sizes": [540, 60],
+    "n_steps": 5,
+    "p_in": 0.05,
+    "p_out": 0.005,
+    "p_stay": 0.8,
+}
+
+
+def test_snapshot_fit_keeps_unequal_group_sizes() -> None:
+    """Groups of 540 and 60 nodes came back as 300 and 300, with a third of the edges gone."""
+    observed = temporal.generate_temporal_snapshots_from_fit(_UNEVEN_SNAPSHOTS, seed=1)
+    fitted = temporal.fit_temporal_snapshots(observed)
+    assert fitted["block_sizes"] == [540, 60]
+    replay = temporal.generate_temporal_snapshots_from_fit(fitted, seed=2)
+    assert replay.metadata["block_sizes"] == (540, 60)
+    # 5 steps of 0.05 * 147300 pairs inside the groups + 0.005 * 32400 between them.
+    assert observed.total_edges == pytest.approx(37635, rel=0.04)
+    assert replay.total_edges == pytest.approx(37635, rel=0.04)
+
+
+def test_snapshot_drift_keeps_unequal_group_sizes() -> None:
+    """Joining a group whatever its size would lose a fifth of these edges in 20 steps."""
+    model = _UNEVEN_SNAPSHOTS | {"n_steps": 20, "label_switch_prob": 0.02}
+    observed = temporal.generate_temporal_snapshots_from_fit(model, seed=1)
+    fitted = temporal.fit_temporal_snapshots(observed)
+    assert fitted["label_switch_prob"] == pytest.approx(0.02, abs=0.005)
+    replay = temporal.generate_temporal_snapshots_from_fit(fitted, seed=2)
+    assert observed.total_edges == pytest.approx(4 * 37635, rel=0.08)
+    assert replay.total_edges == pytest.approx(4 * 37635, rel=0.08)
+    # At most 2 * 60 of the 600 nodes can switch at one step without changing the sizes.
+    with pytest.raises(ValueError, match="label_switch_prob"):
+        temporal.generate_temporal_snapshots_from_fit(model | {"label_switch_prob": 0.5})
+
+
+def test_event_fit_keeps_unequal_group_sizes() -> None:
+    """Groups of 540 and 60 nodes came back as 300 and 300."""
+    model = {
+        "n_nodes": 600,
+        "n_communities": 2,
+        "block_sizes": [540, 60],
+        "duration": 20.0,
+        "rate": 1.0,
+        "homophily": 0.8,
+        "burstiness": 0.0,
+    }
+    observed = temporal.generate_temporal_events_from_fit(model, seed=1)
+    fitted = temporal.fit_temporal_events(observed)
+    assert fitted["block_sizes"] == [540, 60]
+    replay = temporal.generate_temporal_events_from_fit(fitted, seed=2)
+    assert replay.metadata["block_sizes"] == (540, 60)
+    assert replay.node_labels is not None
+    assert np.bincount(replay.node_labels).tolist() == [540, 60]
+    assert replay.n_events == pytest.approx(12000, rel=0.05)
+    assert temporal.fit_temporal_events(replay)["homophily"] == pytest.approx(0.8, abs=0.02)
+
+
+def test_fitted_dict_without_group_sizes_gets_equal_groups() -> None:
+    """A dict saved by 0.2.0 still works; one edited halfway is refused."""
+    old = {key: value for key, value in _UNEVEN_SNAPSHOTS.items() if key != "block_sizes"}
+    from_old = temporal.generate_temporal_snapshots_from_fit(old, seed=1)
+    equal = temporal.generate_temporal_snapshots(
+        600,
+        2,
+        5,
+        p_in=0.05,
+        p_out=0.005,
+        p_stay=0.8,
+        seed=1,
+    )
+    np.testing.assert_array_equal(from_old.edges, equal.edges)
+    np.testing.assert_array_equal(from_old.offsets, equal.offsets)
+    for edited in ({"n_nodes": 700}, {"n_communities": 3}):
+        with pytest.raises(ValueError, match="block_sizes"):
+            temporal.generate_temporal_snapshots_from_fit(_UNEVEN_SNAPSHOTS | edited)
+
+
+def test_snapshot_fit_leaves_out_a_group_that_is_nearly_always_empty() -> None:
+    """One node for one step in five averages to no node: a group of size 0 cannot be drawn."""
+    labels = np.repeat([[0, 0, 0, 1, 1, 1]], 5, axis=0)
+    labels[2, 5] = 2
+    edges = np.array([[0, 1], [3, 4]] * 5)
+    observed = temporal.SnapshotGraph(edges, np.arange(0, 12, 2), n_nodes=6, node_labels=labels)
+    fitted = temporal.fit_temporal_snapshots(observed)
+    assert (fitted["block_sizes"], fitted["n_communities"]) == ([3, 3], 2)
+    assert temporal.generate_temporal_snapshots_from_fit(fitted, seed=1).n_nodes == 6
 
 
 def _block_densities(snapshots: temporal.SnapshotGraph, n_communities: int) -> tuple[float, float]:
@@ -392,3 +559,42 @@ def test_to_event_graph_warns_about_what_it_drops() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert steady.to_event_graph().node_labels is not None
+
+
+def _window_counts(timestamps: npt.ArrayLike, window_size: float, **options: float) -> list[float]:
+    """Events per window, for a stream that repeats one edge."""
+    times = np.asarray(timestamps, dtype=np.float64)
+    events = temporal.EventGraph([[0, 1]] * times.size, times, n_nodes=2)
+    windows = events.to_snapshot_graph(window_size, **options)
+    counts = np.diff(windows.offsets).astype(np.float64)
+    counts[counts > 0] = np.asarray(windows.weights)
+    return counts.tolist()
+
+
+def test_the_last_event_starts_its_own_window() -> None:
+    """Seven daily events cut by day gave six windows, the last one holding two events."""
+    days = np.arange(7.0)
+    assert _window_counts(days, 1.0) == [1] * 7
+    assert _window_counts(days, 2.0, step=1.0) == [2] * 6 + [1]
+    assert _window_counts([5.0], 1.0) == [1]
+    # A given t_end closes the last window instead of opening one more.
+    assert _window_counts(days, 1.0, t_start=0.0, t_end=6.0) == [1] * 5 + [2]
+    # Between windows with gaps, an event at the end of a window is in none, the last included.
+    assert _window_counts([0.0, 1.0, 1.5, 2.0, 2.5], 0.5, step=1.0) == [1, 1, 1]
+    # Snapshots turned into events and back keep their last step.
+    snapshots = temporal.generate_temporal_snapshots(30, 2, 5, p_in=0.3, p_out=0.05, seed=1)
+    back = snapshots.to_event_graph().to_snapshot_graph(1.0)
+    np.testing.assert_array_equal(back.offsets, snapshots.offsets)
+    np.testing.assert_array_equal(back.edges, snapshots.edges)
+
+
+def test_window_edges_absorb_rounding_but_no_real_time() -> None:
+    """A tenth falls in its own window, an event 1 ms before midnight stays in its day."""
+    assert _window_counts(np.arange(11) / 10, 0.1) == [1] * 11
+    day = 86_400.0
+    midnight = 20_000 * day
+    assert _window_counts([midnight, midnight + day - 1e-3, midnight + 1.5 * day], day) == [2, 1]
+    # Equal parts of a span around 0, whose length rounds more than its ends do.
+    first, last = -425.55307641662574, 447.63143428138653
+    parts = _window_counts([first, last], (last - first) / 313, t_end=last)
+    assert (len(parts), sum(parts)) == (313, 2)

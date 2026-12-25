@@ -722,6 +722,170 @@ fn ba_config_without_block_params_pre_validates() {
     );
 }
 
+/// Mean degree of a cSBM without features to speak of.
+fn csbm_mean_degree(
+    n_nodes: usize,
+    n_communities: usize,
+    homophily: f64,
+    seed: u64,
+) -> Result<f64, SynthGraphError> {
+    let graph = generate_csbm(&CsbmConfig {
+        n_nodes,
+        n_communities,
+        homophily,
+        avg_degree: 10.0,
+        feat_dim: 1,
+        seed: Some(seed),
+        ..CsbmConfig::default()
+    })?;
+    let edges = plekton_metrics::count_to_f64(graph.canonical_edges.len());
+    Ok(2.0 * edges / plekton_metrics::count_to_f64(n_nodes))
+}
+
+#[test]
+fn one_community_still_reaches_the_average_degree() -> Result<(), Box<dyn std::error::Error>> {
+    // The share `1 - homophily` of the edges had no pair to go to and was dropped: 7.1 for 10.
+    let degree = csbm_mean_degree(2000, 1, 0.7, 1)?;
+    assert!((degree - 10.0).abs() < 0.5, "{degree}");
+
+    // Communities of one node: the other side is the empty one.
+    let mut total = 0.0;
+    for seed in 0..40 {
+        total += csbm_mean_degree(50, 50, 0.7, seed)?;
+    }
+    assert!((total / 40.0 - 10.0).abs() < 0.5, "{}", total / 40.0);
+
+    let sbm = r#"{"model_type":"sbm","seed":1,"parameters":{"n_nodes":2000,"n_communities":1,"homophily":0.7,"avg_degree":10.0}}"#;
+    let graph: serde_json::Value = serde_json::from_str(&generate_from_config_native(sbm)?)?;
+    let edges = graph["edges"].as_array().ok_or("no edges")?.len();
+    assert!((9_500..10_500).contains(&edges), "{edges}");
+    Ok(())
+}
+
+#[test]
+fn an_unreachable_average_degree_is_refused_with_its_limit() {
+    // 100 communities of 10 nodes: 20 asked for gave 10.9 without a word.
+    let config = |avg_degree| CsbmConfig {
+        n_nodes: 1000,
+        n_communities: 100,
+        homophily: 0.9,
+        avg_degree,
+        feat_dim: 1,
+        seed: Some(1),
+        ..CsbmConfig::default()
+    };
+    let sbm = r#"{"model_type":"sbm","seed":1,"parameters":{"n_nodes":1000,"n_communities":100,"homophily":0.9,"avg_degree":20.0}}"#;
+    for refusal in [
+        generate_csbm(&config(20.0)).err(),
+        generate_from_config_native(sbm).err(),
+    ] {
+        let Some(refusal) = refusal else {
+            panic!("a degree of 20 needs a probability of 2");
+        };
+        let text = refusal.to_string();
+        assert!(text.contains("avg_degree (20)"), "{text}");
+        assert!(text.ends_with("avg_degree is 10"), "{text}");
+    }
+    let warnings = validate_config_warn(sbm);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("avg_degree (20)") && w.contains("generation will refuse")),
+        "{warnings:?}"
+    );
+    // At the limit every pair inside a community is an edge.
+    assert!(generate_csbm(&config(10.0)).is_ok());
+}
+
+#[test]
+fn the_degree_limit_holds_on_the_other_side_and_despite_rounding() {
+    let config = |n_nodes, homophily, avg_degree| CsbmConfig {
+        n_nodes,
+        n_communities: 2,
+        homophily,
+        avg_degree,
+        feat_dim: 1,
+        seed: Some(1),
+        ..CsbmConfig::default()
+    };
+    // Every edge crosses, and the other community has 10 nodes.
+    let refusal = generate_csbm(&config(20, 0.0, 12.0)).err();
+    let text = refusal.map(|e| e.to_string()).unwrap_or_default();
+    assert!(text.ends_with("avg_degree is 10"), "{text}");
+    // Exactly at the limit, where the probability rounds to a little more than 1.
+    assert!(generate_csbm(&config(11, 0.6, 7.575_757_575_757_577)).is_ok());
+    // A matrix replaces homophily and avg_degree, reachable or not.
+    let matrix = [0.5, 0.1, 0.1, 0.5];
+    let with_matrix = CsbmConfig {
+        b_matrix: Some(&matrix),
+        ..config(20, 0.9, 50.0)
+    };
+    assert!(generate_csbm(&with_matrix).is_ok());
+}
+
+#[test]
+fn complete_blocks_at_the_limit_are_accepted() -> Result<(), Box<dyn std::error::Error>> {
+    let graph = generate_csbm(&CsbmConfig {
+        n_nodes: 10,
+        n_communities: 2,
+        homophily: 1.0,
+        avg_degree: 4.0,
+        feat_dim: 1,
+        seed: Some(1),
+        ..CsbmConfig::default()
+    })?;
+    assert_eq!(graph.canonical_edges.len(), 20);
+    Ok(())
+}
+
+#[test]
+fn block_sizes_that_do_not_add_up_are_named() {
+    let json = r#"{"model_type":"sbm","parameters":{"n_nodes":20,"n_communities":2,"homophily":0.7,"avg_degree":3.0,"block_sizes":[5,5]}}"#;
+    let Err(refusal) = generate_from_config_native(json) else {
+        panic!("10 nodes in blocks out of 20");
+    };
+    assert!(refusal.to_string().contains("sum to 10"), "{refusal}");
+}
+
+#[test]
+fn a_parameter_the_model_ignores_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let with = |model: &str, key: &str, value: &str| {
+        format!(
+            r#"{{"model_type":"{model}","seed":1,"parameters":{{"n_nodes":40,"n_communities":2,"homophily":0.8,"avg_degree":3.0,"{key}":{value}}}}}"#
+        )
+    };
+    for (model, key, value) in [
+        ("sbm", "ensure_connected", "true"),
+        ("sbm", "features_dim", "8"),
+        ("sbm", "mu", "3.0"),
+        ("sbm", "feature_dist", "\"nonsense\""),
+        ("sbm", "feat_noise_ratio", "0.5"),
+        ("sbm", "m", "3"),
+        ("sbm", "m0", "3"),
+        ("csbm", "m", "3"),
+        ("ba", "mu", "3.0"),
+        ("ba", "ensure_connected", "true"),
+        ("ba", "theta_exponent", "2.5"),
+        ("ba", "b_matrix", "[0.1,0.1,0.1,0.1]"),
+        ("ba", "block_sizes", "[20,20]"),
+        ("ba", "theta", "[1.0]"),
+    ] {
+        let json = with(model, key, value);
+        let Err(refusal) = generate_from_config_native(&json) else {
+            panic!("{model} accepted {key}, which it never reads");
+        };
+        let named = format!("model_type '{model}' does not use {key};");
+        assert!(refusal.to_string().contains(&named), "{refusal}");
+        let warnings = validate_config_warn(&json);
+        assert!(warnings.iter().any(|w| w.contains(&named)), "{warnings:?}");
+    }
+    // `null` and `false` ask for nothing.
+    for (key, value) in [("mu", "null"), ("m", "null"), ("ensure_connected", "false")] {
+        generate_from_config_native(&with("sbm", key, value))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn block_models_still_require_their_own_parameters() {
     // The relaxation must not weaken the block models: n_communities is genuinely
@@ -854,6 +1018,7 @@ fn csbm_cholesky_valid_non_pd_and_overflow_guards() -> Result<(), Box<dyn std::e
     assert!(generate_csbm(&CsbmConfig {
         n_nodes: 4,
         n_communities: 2,
+        avg_degree: 1.0,
         feat_dim: 3,
         covariance: Some(&bad_cov),
         seed: Some(1),
@@ -866,6 +1031,7 @@ fn csbm_cholesky_valid_non_pd_and_overflow_guards() -> Result<(), Box<dyn std::e
     assert!(generate_csbm(&CsbmConfig {
         n_nodes: 4,
         n_communities: 2,
+        avg_degree: 1.0,
         feat_dim: 1,
         mu: 1e38,
         centroids_override: Some(&centroids),
@@ -975,6 +1141,25 @@ fn config_with_an_unknown_key_is_refused() -> Result<(), Box<dyn std::error::Err
     let top = r#"{"model_type":"sbm","sed":1,"parameters":{"n_nodes":50,"n_communities":2}}"#;
     assert!(plekton::generate_from_config_native(top).is_err());
     Ok(())
+}
+
+#[test]
+fn oversized_features_are_refused_before_their_centroids() {
+    // The centroids were allocated first: 80 GB here.
+    let Err(refusal) = generate_csbm(&CsbmConfig {
+        n_nodes: 2,
+        n_communities: 1,
+        avg_degree: 0.0,
+        feat_dim: 10_000_000_000,
+        seed: Some(1),
+        ..CsbmConfig::default()
+    }) else {
+        panic!("2e10 feature values must be refused");
+    };
+    assert!(
+        refusal.to_string().contains("MAX_FEATURE_FLOATS"),
+        "{refusal}"
+    );
 }
 
 /// Every generator refuses a node count, a step count or an edge budget far too

@@ -13,8 +13,17 @@
 //!
 //! Uses the `csv` crate rather than a naive line splitter so quoted fields with
 //! embedded commas and newlines never corrupt data silently.
+//!
+//! A quoted field that runs over lines must be followed by the delimiter or the end of the
+//! line. If it is not, or if the table ends inside quotes, a quote was left open and the
+//! record has swallowed lines that are not its own. Nothing is taken from such a record, and
+//! every line it covers is counted in `records_skipped` as `unclosed quote`. One case cannot
+//! be told from a real multi-line field: a stray quote closed by another one that ends a field.
 
-use std::io::BufRead;
+use std::{
+    collections::{HashMap, VecDeque},
+    io::BufRead,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,8 +33,9 @@ use crate::model::{Adapter, AdapterError, Entity, Extraction, Limits, Relation};
 
 /// One column that becomes an entity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityColumn {
-    /// Column holding the entity's id.
+    /// Column holding the entity's id. Spaces around an id are dropped.
     pub column: String,
     /// Kind to give it. Opaque here as everywhere else.
     pub kind: String,
@@ -36,6 +46,7 @@ pub struct EntityColumn {
 
 /// A relation between two columns of the same row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationColumn {
     /// Column holding the source entity's id.
     pub from: String,
@@ -49,7 +60,10 @@ pub struct RelationColumn {
 }
 
 /// How to read a table: which columns are entities, and which pairs are relations.
+///
+/// An unknown key is refused, so a misspelt one cannot be ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TabularConfig {
     /// Which domain this table's ids belong to.
     ///
@@ -90,11 +104,21 @@ impl TabularConfig {
                     .to_owned(),
             ));
         }
+        let mut kind_of_prefix: HashMap<String, &str> = HashMap::new();
         for spec in &self.entities {
             if spec.column.trim().is_empty() || spec.kind.trim().is_empty() {
                 return Err(AdapterError::Unusable(
                     "every entity mapping requires a non-empty `column` and `kind`".to_owned(),
                 ));
+            }
+            let prefix = self.qualify_prefix(&spec.kind);
+            let kind = *kind_of_prefix.entry(prefix).or_insert(&spec.kind);
+            if kind != spec.kind {
+                return Err(AdapterError::Unusable(format!(
+                    "the kinds `{kind}` and `{}` give the same id prefix, because `:` becomes \
+                     `_` in an id. Their entities would merge: rename one of the two.",
+                    spec.kind
+                )));
             }
         }
         for spec in &self.relations {
@@ -121,6 +145,19 @@ impl TabularConfig {
             }
         }
         Ok(())
+    }
+
+    /// Every column the mapping names, in declaration order. A name can come more than once.
+    pub(crate) fn columns(&self) -> impl Iterator<Item = &str> {
+        let entities = self
+            .entities
+            .iter()
+            .flat_map(|spec| std::iter::once(&spec.column).chain(&spec.attrs));
+        let relations = self
+            .relations
+            .iter()
+            .flat_map(|spec| [&spec.from, &spec.to].into_iter().chain(&spec.attrs));
+        entities.chain(relations).map(String::as_str)
     }
 
     /// The kind declared for a column, when one is.
@@ -161,8 +198,8 @@ impl TabularAdapter {
     ///
     /// # Errors
     /// [`AdapterError::Unusable`] if the mapping is incomplete or invalid (missing domain,
-    /// no entity columns, empty column/kind, undeclared relation endpoint, or multi-byte
-    /// delimiter).
+    /// no entity columns, empty column/kind, two kinds with the same id prefix, undeclared
+    /// relation endpoint, or multi-byte delimiter).
     pub fn new(config: TabularConfig) -> Result<Self, AdapterError> {
         config.validate()?;
         Ok(Self { config })
@@ -178,10 +215,104 @@ impl TabularAdapter {
     }
 }
 
+/// Where a table stands between two bytes. The flag of the last two says that the quoted
+/// field has run over a line end.
+#[derive(Clone, Copy)]
+enum Quoting {
+    FieldStart,
+    Unquoted,
+    Quoted(bool),
+    QuoteInQuoted(bool),
+}
+
+/// Follows the quotes with the rules of the `csv` crate, to find the records that a quote left
+/// open has broken. The crate itself reads them without an error.
+struct QuoteFollower {
+    delimiter: u8,
+    quoting: Quoting,
+    last_byte: u8,
+    offset: u64,
+    /// Lines the current record covers so far.
+    lines: usize,
+    /// Whether a multi-line quoted field of the current record ended in the middle of text.
+    broken: bool,
+    /// Where each broken record ends, and the lines it covers. The reader reads ahead, so they
+    /// wait here until their record is read.
+    broken_records: VecDeque<(u64, usize)>,
+}
+
+impl QuoteFollower {
+    const fn new(delimiter: u8) -> Self {
+        Self {
+            delimiter,
+            quoting: Quoting::FieldStart,
+            last_byte: 0,
+            offset: 0,
+            lines: 1,
+            broken: false,
+            broken_records: VecDeque::new(),
+        }
+    }
+
+    fn follow(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if let Quoting::Quoted(ran_over) = &mut self.quoting {
+                // A lone `\r` ends a line too, as it ends a record.
+                if self.last_byte == b'\n' || (self.last_byte == b'\r' && byte != b'\n') {
+                    *ran_over = true;
+                    self.lines += 1;
+                }
+            }
+            self.quoting = match (self.quoting, byte) {
+                (Quoting::Quoted(ran_over), b'"') => Quoting::QuoteInQuoted(ran_over),
+                (Quoting::Quoted(ran_over), _) | (Quoting::QuoteInQuoted(ran_over), b'"') => {
+                    Quoting::Quoted(ran_over)
+                }
+                (Quoting::FieldStart, b'"') => Quoting::Quoted(false),
+                (_, b'\n' | b'\r') => {
+                    self.end_record();
+                    Quoting::FieldStart
+                }
+                (_, other) if other == self.delimiter => Quoting::FieldStart,
+                (state, _) => {
+                    self.broken |= matches!(state, Quoting::QuoteInQuoted(true));
+                    Quoting::Unquoted
+                }
+            };
+            self.last_byte = byte;
+            self.offset += 1;
+        }
+    }
+
+    fn end_record(&mut self) {
+        if self.broken {
+            self.broken_records.push_back((self.offset, self.lines));
+        }
+        self.broken = false;
+        self.lines = 1;
+    }
+
+    fn end_input(&mut self) {
+        self.broken |= matches!(self.quoting, Quoting::Quoted(_));
+        self.end_record();
+        self.quoting = Quoting::FieldStart;
+    }
+
+    /// The lines covered by the record that ends at byte `position`, if it is a broken one.
+    fn take_broken(&mut self, position: u64) -> Option<usize> {
+        let &(end, lines) = self.broken_records.front()?;
+        (end <= position).then(|| {
+            self.broken_records.pop_front();
+            lines
+        })
+    }
+}
+
 /// Drops a leading UTF-8 BOM (even across 1–2 byte buffered reads) and caps total
 /// unread bytes per CSV record so a single giant line or unclosed quote cannot OOM.
 struct BoundedCsvReader<'a> {
     inner: &'a mut dyn BufRead,
+    quotes: QuoteFollower,
     bom_checked: bool,
     prefix: [u8; 3],
     prefix_pos: usize,
@@ -195,9 +326,15 @@ struct BoundedCsvReader<'a> {
 }
 
 impl<'a> BoundedCsvReader<'a> {
-    fn new(inner: &'a mut dyn BufRead, record_limit: usize, total_limit: usize) -> Self {
+    fn new(
+        inner: &'a mut dyn BufRead,
+        delimiter: u8,
+        record_limit: usize,
+        total_limit: usize,
+    ) -> Self {
         Self {
             inner,
+            quotes: QuoteFollower::new(delimiter),
             bom_checked: false,
             prefix: [0; 3],
             prefix_pos: 0,
@@ -285,6 +422,11 @@ impl std::io::Read for BoundedCsvReader<'_> {
             self.total_limit_hit = true;
             return Err(std::io::Error::other("CSV input exceeded total byte limit"));
         }
+        if n == 0 {
+            self.quotes.end_input();
+        } else {
+            self.quotes.follow(&buf[..n]);
+        }
         Ok(n)
     }
 }
@@ -292,6 +434,12 @@ impl std::io::Read for BoundedCsvReader<'_> {
 /// Value at pre-resolved `index`, or `None` when absent or empty.
 fn cell_at(row: &csv::StringRecord, index: usize) -> Option<&str> {
     row.get(index).filter(|value| !value.is_empty())
+}
+
+/// The id at pre-resolved `index`, trimmed as [`super::jsonl::JsonlAdapter`] trims its ids, or
+/// `None` when absent or blank.
+fn id_at(row: &csv::StringRecord, index: usize) -> Option<&str> {
+    row.get(index).map(str::trim).filter(|id| !id.is_empty())
 }
 
 /// Copy pre-resolved `(name, column_index)` attributes from `row`.
@@ -332,34 +480,22 @@ impl TabularConfig {
         headers: &csv::StringRecord,
     ) -> Result<ResolvedMapping, AdapterError> {
         let col_index = |name: &str| headers.iter().position(|h| h == name);
-        let mut missing: Vec<&str> = Vec::new();
-        for entity in &self.entities {
-            if col_index(&entity.column).is_none() {
-                missing.push(&entity.column);
-            }
-            for attr in &entity.attrs {
-                if col_index(attr).is_none() {
-                    missing.push(attr);
-                }
-            }
-        }
-        for relation in &self.relations {
-            for column in [&relation.from, &relation.to] {
-                if col_index(column).is_none() {
-                    missing.push(column);
-                }
-            }
-            for attr in &relation.attrs {
-                if col_index(attr).is_none() {
-                    missing.push(attr);
-                }
-            }
-        }
+        let missing: Vec<&str> = self
+            .columns()
+            .filter(|name| col_index(name).is_none())
+            .collect();
         if !missing.is_empty() {
             let available: Vec<&str> = headers.iter().collect();
             return Err(AdapterError::Unusable(format!(
                 "the mapping names column(s) {missing:?} that the table does not have; \
                  available: {available:?}"
+            )));
+        }
+        let repeated = |name: &&str| headers.iter().filter(|h| h == name).count() > 1;
+        if let Some(name) = self.columns().find(repeated) {
+            return Err(AdapterError::Unusable(format!(
+                "the table has more than one column `{name}`, so the mapping does not say which \
+                 one to read; rename them"
             )));
         }
 
@@ -402,6 +538,46 @@ impl TabularConfig {
     }
 }
 
+/// Map one readable row, and count it as parsed or skipped.
+fn map_row(mapping: &ResolvedMapping, row: &csv::StringRecord, out: &mut Extraction) {
+    let mut used = false;
+    for spec in &mapping.entities {
+        let Some(id) = id_at(row, spec.col) else {
+            continue;
+        };
+        out.entities.push(Entity {
+            id: qualify_with_prefix(&spec.prefix, id),
+            kind: spec.kind.clone(),
+            attrs: gather_at(row, &spec.attrs),
+        });
+        used = true;
+    }
+
+    for spec in &mapping.relations {
+        let (from, to) = match (id_at(row, spec.from_col), id_at(row, spec.to_col)) {
+            (Some(from), Some(to)) => (from, to),
+            (None, None) => continue,
+            _ => {
+                out.skip_part(format!("relation `{}` with one end missing", spec.kind));
+                continue;
+            }
+        };
+        out.relations.push(Relation {
+            src: qualify_with_prefix(&spec.from_prefix, from),
+            dst: qualify_with_prefix(&spec.to_prefix, to),
+            kind: spec.kind.clone(),
+            attrs: gather_at(row, &spec.attrs),
+        });
+        used = true;
+    }
+
+    if used {
+        out.records_parsed += 1;
+    } else {
+        out.skip("row had no value in any mapped column");
+    }
+}
+
 fn qualify_with_prefix(prefix: &str, value: &str) -> String {
     let mut out = String::with_capacity(prefix.len() + value.len());
     out.push_str(prefix);
@@ -426,6 +602,7 @@ impl Adapter for TabularAdapter {
             .trim(csv::Trim::Headers)
             .from_reader(BoundedCsvReader::new(
                 input,
+                self.delimiter(),
                 MAX_LINE_BYTES,
                 MAX_INPUT_BYTES,
             ));
@@ -442,6 +619,13 @@ impl Adapter for TabularAdapter {
             }
         };
         reader.get_mut().reset_record_budget();
+        let header_end = reader.position().byte();
+        if reader.get_mut().quotes.take_broken(header_end).is_some() {
+            return Err(AdapterError::Unusable(
+                "a quote is left open in the header row, so its column names cannot be read"
+                    .to_owned(),
+            ));
+        }
 
         let mapping = self.config.resolve_headers(&headers)?;
         let mut out = Extraction::default();
@@ -449,9 +633,9 @@ impl Adapter for TabularAdapter {
         let mut row = csv::StringRecord::new();
         loop {
             reader.get_mut().reset_record_budget();
-            match reader.read_record(&mut row) {
+            let readable = match reader.read_record(&mut row) {
                 Ok(false) => break,
-                Ok(true) => {}
+                Ok(true) => true,
                 Err(err) => {
                     if let Some(limit_err) = reader.get_ref().limit_error() {
                         return Err(limit_err);
@@ -461,19 +645,9 @@ impl Adapter for TabularAdapter {
                             "could not read CSV input: {err}"
                         )));
                     }
-                    seen += 1;
-                    if seen > limits.max_records {
-                        return Err(AdapterError::TooLarge {
-                            seen,
-                            limit: limits.max_records,
-                            unit: "rows",
-                            knob: "max_records",
-                        });
-                    }
-                    out.skip("unreadable row");
-                    continue;
+                    false
                 }
-            }
+            };
             seen += 1;
             if seen > limits.max_records {
                 return Err(AdapterError::TooLarge {
@@ -483,39 +657,15 @@ impl Adapter for TabularAdapter {
                     knob: "max_records",
                 });
             }
-
-            let mut used = false;
-            for spec in &mapping.entities {
-                let Some(id) = cell_at(&row, spec.col) else {
-                    continue;
-                };
-                out.entities.push(Entity {
-                    id: qualify_with_prefix(&spec.prefix, id),
-                    kind: spec.kind.clone(),
-                    attrs: gather_at(&row, &spec.attrs),
-                });
-                used = true;
-            }
-
-            for spec in &mapping.relations {
-                let (Some(from), Some(to)) =
-                    (cell_at(&row, spec.from_col), cell_at(&row, spec.to_col))
-                else {
-                    continue;
-                };
-                out.relations.push(Relation {
-                    src: qualify_with_prefix(&spec.from_prefix, from),
-                    dst: qualify_with_prefix(&spec.to_prefix, to),
-                    kind: spec.kind.clone(),
-                    attrs: gather_at(&row, &spec.attrs),
-                });
-                used = true;
-            }
-
-            if used {
-                out.records_parsed += 1;
+            let row_end = reader.position().byte();
+            if let Some(lines) = reader.get_mut().quotes.take_broken(row_end) {
+                *out.records_skipped
+                    .entry("unclosed quote".to_owned())
+                    .or_insert(0) += lines;
+            } else if readable {
+                map_row(&mapping, &row, &mut out);
             } else {
-                out.skip("row had no value in any mapped column");
+                out.skip("unreadable row");
             }
         }
 
@@ -525,6 +675,8 @@ impl Adapter for TabularAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn config() -> TabularConfig {
@@ -684,7 +836,167 @@ mod tests {
         assert!(error.to_string().contains("one byte"));
     }
 
+    /// Without the refusal the graph has no relation, and nothing says why.
+    #[test]
+    fn a_misspelt_mapping_key_is_refused() {
+        let user = serde_json::json!({ "column": "user", "kind": "user" });
+        for (key, mapping) in [
+            (
+                "`relation`",
+                serde_json::json!({ "domain": "ip", "entities": [user], "relation": [] }),
+            ),
+            (
+                "`attr`",
+                serde_json::json!({ "domain": "ip", "entities": [
+                    { "column": "user", "kind": "user", "attr": ["dept"] }
+                ] }),
+            ),
+            (
+                "`attribute`",
+                serde_json::json!({ "domain": "ip", "entities": [user], "relations": [
+                    { "from": "user", "to": "user", "kind": "knows", "attribute": ["result"] }
+                ] }),
+            ),
+        ] {
+            let Err(error) = serde_json::from_value::<TabularConfig>(mapping) else {
+                panic!("{key} is not a key of the mapping");
+            };
+            assert!(error.to_string().contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn two_kinds_that_give_one_id_prefix_are_refused() {
+        let mut clash = config();
+        clash.entities[0].kind = "a:b".to_owned();
+        clash.entities[1].kind = "a_b".to_owned();
+        let Err(error) = TabularAdapter::new(clash) else {
+            panic!("`a:b` and `a_b` both become `a_b` in an id");
+        };
+        assert!(error.to_string().contains("`a:b` and `a_b`"), "{error}");
+
+        // One kind for two columns is fine: both name the same sort of thing.
+        let mut shared = config();
+        shared.entities[1].kind = "user".to_owned();
+        assert!(TabularAdapter::new(shared).is_ok());
+    }
+
+    #[test]
+    fn a_mapped_column_that_comes_twice_is_refused() {
+        let Ok(adapter) = TabularAdapter::new(config()) else {
+            panic!("the mapping is well-formed");
+        };
+        let Err(error) = adapter.extract(b"user,server,dept,result, user\nalice,db01,fin,ok,bob\n")
+        else {
+            panic!("nothing says which `user` column holds the id");
+        };
+        assert!(error.to_string().contains("`user`"), "{error}");
+
+        // A column that nobody reads may come twice.
+        let out = extract(
+            config(),
+            "user,server,dept,result,note,note\nalice,db01,fin,ok,x,y\n",
+        );
+        assert_eq!(out.records_parsed, 1);
+    }
+
+    // ── What it loses, and how it says so ─────────────────────────────────────
+
+    /// The rows after an open quote are inside the field. They are lost, but they are counted.
+    #[test]
+    fn a_quote_left_open_costs_the_rest_of_the_table_and_says_so() {
+        let mut table = "user,server,dept,result\n".to_owned();
+        for row in 1..=1_000 {
+            let quote = if row == 11 { "\"" } else { "" };
+            let _ = writeln!(table, "{quote}u{row},s{row},ops,ok");
+        }
+        let out = extract(config(), &table);
+        assert_eq!(out.records_parsed, 10);
+        assert_eq!(out.relations.len(), 10);
+        assert_eq!(out.records_skipped["unclosed quote"], 990);
+    }
+
+    #[test]
+    fn only_a_record_broken_by_a_quote_is_skipped_and_each_of_its_lines_is_counted() {
+        for (rows, parsed, lost) in [
+            // The quote of the next row closes the open one. The row after is read.
+            ("\"al,d1\n\"bo\",d2\nca,d3\n", 1, 2),
+            // The same with lines that end in a lone carriage return, then in both characters.
+            ("\"al,d1\r\"bo\",d2\rca,d3\r", 1, 2),
+            ("\"al,d1\r\n\"bo\",d2\r\nca,d3\r\n", 1, 2),
+            // A broken record whose other field runs over a line and is closed.
+            ("\"a\nb\"x,\"c\nd\"\nca,d3\n", 1, 3),
+            // A doubled quote inside a broken field, then a broken record after a good one.
+            ("\"a\n\"\"b\"c,x\n", 0, 2),
+            ("\"a\nb\",x\n\"c\nd\"e,y\n", 1, 2),
+            ("\"\n\",\"", 0, 2),
+            // The table ends inside quotes, on the line that opens them.
+            ("al,d1\nbo,\"d2", 1, 1),
+            // Nothing is broken: fields over two lines, a doubled quote, text after a quoted word.
+            ("\"a\nb\",\"c\nd\"\n\"e\n\"\"f\"\"\",d2\n\"g\"h,d3\n", 3, 0),
+        ] {
+            let out = extract(config(), &format!("user,server,dept,result\n{rows}"));
+            assert_eq!(
+                (out.records_parsed, out.skipped_total()),
+                (parsed, lost),
+                "{rows:?}"
+            );
+        }
+    }
+
+    /// The field of a tab-separated table ends at the tab, so nothing is broken here either.
+    #[test]
+    fn a_quoted_field_may_span_lines_whatever_the_delimiter() {
+        let mut config = config();
+        config.delimiter = Some("\t".to_owned());
+        let out = extract(
+            config,
+            "user\tserver\tdept\tresult\n\"multi\nline\"\tdb01\tfin\tok\n",
+        );
+        assert_eq!(out.records_parsed, 1);
+        assert_eq!(out.entities[0].id, "ip:user:multi\nline");
+    }
+
+    #[test]
+    fn a_quote_left_open_in_the_header_is_refused() {
+        let Ok(adapter) = TabularAdapter::new(config()) else {
+            panic!("the mapping is well-formed");
+        };
+        let Err(error) = adapter.extract(b"user,server,dept,result,\"note\nalice,db01,fin,ok,x\n")
+        else {
+            panic!("the header has swallowed every row");
+        };
+        assert!(error.to_string().contains("quote"), "{error}");
+    }
+
+    #[test]
+    fn a_relation_with_one_end_missing_is_counted() {
+        let out = extract(
+            config(),
+            "user,server,dept,result\nalice,db01,fin,ok\nbob,,ops,no\n,db02,,\n,,fin,ok\n",
+        );
+        assert_eq!(out.records_parsed, 3);
+        assert_eq!(out.relations.len(), 1);
+        assert_eq!(
+            out.parts_skipped["relation `logged_into` with one end missing"], 2,
+            "a row with neither end holds no relation to lose"
+        );
+    }
+
     // ── What real exported tables actually look like ──────────────────────────
+
+    #[test]
+    fn spaces_around_an_id_do_not_make_another_entity() {
+        let out = extract(
+            config(),
+            "user,server,dept,result\nalice, db01, fin,ok\nbob,db01 ,ops,ok\ncarol, ,ops,ok\n",
+        );
+        let servers: Vec<&str> = out.relations.iter().map(|r| r.dst.as_str()).collect();
+        assert_eq!(servers, ["ip:server:db01", "ip:server:db01"]);
+        assert_eq!(out.entities[1].id, "ip:server:db01");
+        // Two spellings of an attribute merge nothing, so it is kept as written.
+        assert_eq!(out.entities[0].attrs["dept"], " fin");
+    }
 
     /// Excel and `PowerShell` prefix CSV with a UTF-8 BOM. Without handling it the first
     /// column name carries an invisible character and every mapping naming it "does not
@@ -778,15 +1090,16 @@ mod tests {
         bad_kind.relations[0].kind = "   ".to_owned();
         assert!(TabularAdapter::new(bad_kind).is_err());
 
-        let mut bad_attr = config();
-        bad_attr.entities[0]
-            .attrs
-            .push("nonexistent_col".to_owned());
-        let Ok(adapter) = TabularAdapter::new(bad_attr) else {
-            panic!("header check happens at extract time");
-        };
-        assert!(adapter
-            .extract(b"user,server,dept,result\nalice,db01,fin,ok\n")
-            .is_err());
+        let mut bad_attr = [config(), config()];
+        bad_attr[0].entities[0].attrs.push("missing".to_owned());
+        bad_attr[1].relations[0].attrs.push("missing".to_owned());
+        for config in bad_attr {
+            let Ok(adapter) = TabularAdapter::new(config) else {
+                panic!("header check happens at extract time");
+            };
+            assert!(adapter
+                .extract(b"user,server,dept,result\nalice,db01,fin,ok\n")
+                .is_err());
+        }
     }
 }

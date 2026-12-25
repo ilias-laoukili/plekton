@@ -133,7 +133,8 @@ pub struct Closed {
     ///
     /// **Never silent.** If decoding outruns the graph, something gives; whatever gives, what is
     /// dropped is counted and emitted. Observations vanishing under load is a defect this
-    /// repository has now recorded three times.
+    /// repository has now recorded three times. If the window before could not be built, its
+    /// count is added here.
     pub dropped: BTreeMap<String, usize>,
 }
 
@@ -153,6 +154,10 @@ pub struct LiveWindow {
 impl LiveWindow {
     /// A window `seconds` wide.
     ///
+    /// An open window holds at most twice `limits.max_entities` entity **mentions**: an entity
+    /// counts each time an observation names it, because repeats are only removed at the close.
+    /// The close refuses more than `limits.max_entities` distinct entities.
+    ///
     /// # Panics
     /// Never. A non-finite or non-positive width is clamped to one second, because a live view
     /// that refuses to start is less useful than one that tells you its width.
@@ -167,7 +172,7 @@ impl LiveWindow {
             clippy::cast_possible_truncation,
             reason = "clamped_s is in [1e-9, 9.22e9], strictly inside i64 nanoseconds"
         )]
-        let window_nanos = ((clamped_s * 1e9) as i64).max(1);
+        let window_nanos = ((clamped_s * 1e9).round() as i64).max(1);
         #[expect(
             clippy::cast_precision_loss,
             reason = "window width in seconds is diagnostic metadata"
@@ -233,7 +238,8 @@ impl LiveWindow {
         self.validate_incoming(&timed)?;
 
         let at_nanos = timed.at_nanos;
-        let Some(start) = self.start else {
+        // Nothing is open before the first observation, nor after a `finish` that failed.
+        let Some(start) = self.start.filter(|_| self.pending.records_parsed > 0) else {
             self.absorb(timed)?;
             self.start = Some(at_nanos);
             return Ok(None);
@@ -306,9 +312,10 @@ impl LiveWindow {
     /// Close the open window and hand back its graph.
     fn close_current(&mut self, start: i64) -> Result<Closed, LiveError> {
         let extraction = std::mem::take(&mut self.pending);
-        let dropped = std::mem::take(&mut self.dropped);
         let mut graph =
             build_bounded(extraction, self.top_hubs, self.limits).map_err(LiveError::Build)?;
+        // Only now: a window that could not be built leaves its count to the next one.
+        let dropped = std::mem::take(&mut self.dropped);
         let entities = graph.metrics.n_entities;
         let relations = graph.metrics.n_relations;
 
@@ -355,6 +362,9 @@ impl LiveWindow {
 
     /// Close whatever is open, at the end of a stream.
     ///
+    /// If the last window cannot be built but has dropped observations to report, a second
+    /// call returns their count with an empty graph.
+    ///
     /// # Errors
     /// As [`Self::observe`].
     pub fn finish(&mut self) -> Result<Option<Closed>, LiveError> {
@@ -367,7 +377,11 @@ impl LiveWindow {
         {
             return Ok(None);
         }
-        self.close_current(start).map(Some)
+        let closed = self.close_current(start);
+        if closed.is_err() && !self.dropped.is_empty() {
+            self.start = Some(start);
+        }
+        closed.map(Some)
     }
 }
 
@@ -553,6 +567,63 @@ mod tests {
             .dropped
             .keys()
             .any(|reason| reason.contains("older than the open window")));
+    }
+
+    /// **A close that fails keeps the count of what was dropped before it.**
+    #[test]
+    fn a_window_that_cannot_be_built_does_not_lose_its_dropped_count() {
+        let overfull = || {
+            let two_entities = Limits {
+                max_entities: 2,
+                ..Limits::default()
+            };
+            let mut window = LiveWindow::new(5.0, 5, two_entities);
+            let _ = window.observe(timed(100.0, &[("a", "b")]));
+            // Too old for the open window, so it is dropped.
+            let _ = window.observe(timed(1.0, &[("x", "y")]));
+            let _ = window.observe(timed(101.0, &[("c", "d")]));
+            window
+        };
+        let dropped = |closed: Result<Option<Closed>, LiveError>| {
+            closed
+                .ok()
+                .flatten()
+                .map(|window| window.dropped.values().sum::<usize>())
+        };
+
+        let mut at_the_end = overfull();
+        assert!(at_the_end.finish().is_err());
+        assert_eq!(dropped(at_the_end.finish()), Some(1));
+        assert!(matches!(at_the_end.finish(), Ok(None)), "and only once");
+
+        // Used again for a recording that starts earlier, on its own clock.
+        let mut again = overfull();
+        assert!(again.finish().is_err());
+        assert!(matches!(
+            again.observe(timed(10.0, &[("e", "f")])),
+            Ok(None)
+        ));
+        assert_eq!(dropped(again.finish()), Some(1));
+
+        let mut on_the_way = overfull();
+        assert!(on_the_way.observe(timed(106.0, &[("e", "f")])).is_err());
+        assert_eq!(dropped(on_the_way.finish()), Some(1));
+    }
+
+    /// As a float, 1.001 s is a little under 1 001 000 000 ns.
+    #[test]
+    fn a_window_width_loses_no_nanosecond() {
+        let mut window = LiveWindow::new(1.001, 5, Limits::default());
+        for (at_nanos, closes) in [(0, false), (1_000_999_999, false), (1_001_000_000, true)] {
+            let observation = Timed {
+                at_nanos,
+                ..timed(0.0, &[("a", "b")])
+            };
+            let Ok(closed) = window.observe(observation) else {
+                panic!("one relation is within any limit");
+            };
+            assert_eq!(closed.is_some(), closes, "{at_nanos}");
+        }
     }
 
     // ── The budget refuses the run rather than trimming it ───────────────────

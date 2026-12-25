@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -280,6 +281,8 @@ class EventGraph:
         stride: float,
         t_start: float | None,
         t_end: float | None,
+        *,
+        closed: bool,
     ) -> tuple[float, float]:
         """Return the checked ``[t0, t1]`` range, refused above ``MAX_SNAPSHOTS`` windows."""
         t0 = float(self._timestamps[0]) if t_start is None else check_float("t_start", t_start)
@@ -293,10 +296,12 @@ class EventGraph:
                 f"[{t0}, {t1}]; shift timestamps to a smaller origin or use a larger step"
             )
             raise ValueError(msg)
+        # Unless the range is closed, one more window starts at or before its end.
         span = (t1 - t0) / stride
-        if span > MAX_SNAPSHOTS:
+        n_windows = span if closed else np.floor(span) + 1
+        if n_windows > MAX_SNAPSHOTS:
             msg = (
-                f"[{t0}, {t1}] holds about {span:.0f} windows of step {stride}, more than "
+                f"[{t0}, {t1}] holds about {n_windows:.0f} windows of step {stride}, more than "
                 f"MAX_SNAPSHOTS ({MAX_SNAPSHOTS}); use a larger step or a narrower t_start/t_end"
             )
             raise ValueError(msg)
@@ -313,6 +318,12 @@ class EventGraph:
         t_end: float | None = None,
     ) -> SnapshotGraph:
         """Aggregate events into sliding/tumbling windows as a :class:`SnapshotGraph`.
+
+        Windows are ``[start, start + window_size)``, with a start every ``step`` from
+        ``t_start`` (default: first event) up to the last event. A given ``t_end`` closes the
+        range: windows that reach it also hold an event exactly at ``t_end``, and no window
+        starts there unless ``step > window_size``. To cut the observed span into equal parts,
+        pass ``t_end=timestamps[-1]``.
 
         At most ``MAX_SNAPSHOTS`` (1 000 000) windows: a longer range raises
         :class:`ValueError` before any window is built.
@@ -343,7 +354,8 @@ class EventGraph:
                 directed=self._directed,
             )
 
-        t0, t1 = self._window_range(stride, t_start, t_end)
+        closed = t_end is not None and win >= stride
+        t0, t1 = self._window_range(stride, t_start, t_end, closed=closed)
 
         tumbling = stride == win
         starts_t: list[float] = []
@@ -351,11 +363,12 @@ class EventGraph:
         weight_chunks: list[NDArray[np.float64]] = []
         offsets: list[int] = [0]
 
-        tol = min(1e-6 * stride, 1e-12 * max(abs(t0), abs(t1), stride))
+        # Rounding error of an edge, and no more: events just before an edge must not move.
+        tol = min(1e-3 * stride, 2.0 * math.ulp(max(abs(t0), abs(t1), t1 - t0, stride)))
         k = 0
         while True:
             w_lo = t0 + k * stride
-            if k > 0 and (w_lo >= t1 - tol if win >= stride else w_lo > t1 + tol):
+            if k > 0 and (w_lo >= t1 - tol if closed else w_lo > t1 + tol):
                 break
             if starts_t and w_lo <= starts_t[-1]:
                 msg = (
@@ -365,16 +378,12 @@ class EventGraph:
                 raise ValueError(msg)
             next_lo = t0 + (k + 1) * stride
             w_hi = next_lo if tumbling else (w_lo + win)
-            is_last = next_lo >= t1 - tol if win >= stride else next_lo > t1 + tol
-            lo_idx = int(np.searchsorted(self._timestamps, w_lo, side="left"))
-            if is_last and w_hi >= t1 - tol:
+            # An event within rounding distance of an edge belongs to the window starting there.
+            lo_idx = int(np.searchsorted(self._timestamps, max(w_lo - tol, t0), side="left"))
+            if t_end is not None and w_hi >= t1 - tol:
                 hi_idx = int(np.searchsorted(self._timestamps, t1, side="right"))
             else:
-                hi_bound = min(w_hi, t1) if t_end is not None else w_hi
-                hi_side: Literal["left", "right"] = (
-                    "right" if (t_end is not None and w_hi >= t1 - tol) else "left"
-                )
-                hi_idx = int(np.searchsorted(self._timestamps, hi_bound, side=hi_side))
+                hi_idx = int(np.searchsorted(self._timestamps, w_hi - tol, side="left"))
             hi_idx = max(hi_idx, lo_idx)
             sub_e = self._edges[lo_idx:hi_idx]
             sub_w = None if w_ev is None else w_ev[lo_idx:hi_idx]
@@ -523,7 +532,7 @@ def generate_temporal_events(  # noqa: PLR0913 - ADN + Hawkes point-process para
     """Generate a continuous-time ADN + Hawkes blockmodel event stream.
 
     Combines a heterogeneous activity-driven network (Perra et al., *Sci. Rep.*
-    2012, https://doi.org/10.1038/srep00469) with an exact univariate
+    2012, https://doi.org/10.1038/srep00469) with a univariate
     exponential-kernel Hawkes process (Hawkes, *Biometrika* 1971,
     https://doi.org/10.1093/biomet/58.1.83) simulated via Ogata's modified
     thinning (Ogata, *IEEE Trans. Inf. Theory* 1981,
@@ -531,12 +540,45 @@ def generate_temporal_events(  # noqa: PLR0913 - ADN + Hawkes point-process para
 
     - ``activity_exponent`` (``None`` or ``> 2.0``): draws per-node stationary
       activities from ``Pareto(1, gamma - 1)`` normalised to exact mean ``rate``.
-    - ``burstiness`` (``eta in [0, 1)``): exact Hawkes branching ratio
+    - ``burstiness`` (``eta in [0, 1)``): Hawkes branching ratio
       ``eta = alpha / beta`` (``0.0`` reduces to homogeneous Poisson; for
-      ``eta > 0``, stationary Fano factor is ``1 / (1 - eta)^2``).
+      ``eta > 0`` the starting excitation is drawn from a Gamma approximation of
+      its stationary law: the mean rate is ``rate`` from time 0 and the count
+      Fano factor tends to ``1 / (1 - eta)^2``).
     - ``hawkes_decay`` (``beta > 0``): exponential kernel decay rate (defaults
       to ``10.0 * rate``).
+
+    Communities have equal sizes (to one node).
     """
+    return _generate_events(
+        n_nodes,
+        n_communities,
+        duration,
+        rate=rate,
+        homophily=homophily,
+        burstiness=burstiness,
+        activity_exponent=activity_exponent,
+        hawkes_decay=hawkes_decay,
+        directed=directed,
+        seed=seed,
+    )
+
+
+def _generate_events(  # noqa: PLR0913 - generate_temporal_events plus the group sizes
+    n_nodes: int,
+    n_communities: int,
+    duration: float,
+    *,
+    rate: float,
+    homophily: float,
+    burstiness: float,
+    activity_exponent: float | None,
+    hawkes_decay: float | None,
+    directed: bool,
+    seed: int | None,
+    block_sizes: list[int] | None = None,
+) -> EventGraph:
+    """Generate events on groups of ``block_sizes``, or on equal groups when ``None``."""
     n = check_int("n_nodes", n_nodes, minimum=2)
     k = check_int("n_communities", n_communities, minimum=1)
     dur = check_float("duration", duration)
@@ -562,7 +604,21 @@ def generate_temporal_events(  # noqa: PLR0913 - ADN + Hawkes point-process para
         decay,
         directed,
         resolved,
+        block_sizes,
     )
+    metadata: dict[str, Any] = {
+        "model": "temporal_events",
+        "n_communities": k,
+        "duration": dur,
+        "rate": r_val,
+        "homophily": h_val,
+        "burstiness": b_val,
+        "activity_exponent": act_exp,
+        "hawkes_decay": decay,
+        "seed": resolved,
+    }
+    if block_sizes is not None:
+        metadata["block_sizes"] = block_sizes
     return _trusted_event_graph(
         n_nodes=n,
         event_ids=eids,
@@ -571,15 +627,5 @@ def generate_temporal_events(  # noqa: PLR0913 - ADN + Hawkes point-process para
         event_attrs={},
         directed=directed,
         node_labels=node_labels,
-        metadata={
-            "model": "temporal_events",
-            "n_communities": k,
-            "duration": dur,
-            "rate": r_val,
-            "homophily": h_val,
-            "burstiness": b_val,
-            "activity_exponent": act_exp,
-            "hawkes_decay": decay,
-            "seed": resolved,
-        },
+        metadata=metadata,
     )

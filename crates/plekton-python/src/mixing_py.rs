@@ -17,7 +17,7 @@ use pyo3::{
     Bound,
 };
 
-use crate::edges_py::to_i64;
+use crate::{edges_py::to_i64, interrupt::interruptible};
 
 fn parse_mixing_targets(dict: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, MixingTarget>> {
     let mut out = BTreeMap::new();
@@ -135,19 +135,18 @@ fn mixing_graph_native<'py>(
     // Generation and conversion both run without the GIL. The edge pairs become
     // `[i64; 2]` rows in their own allocation (same size and alignment), so no
     // second edge buffer coexists with the first.
-    let (result, edges_arr, strengths_arr) = py
-        .allow_threads(|| {
-            let mut result = generate_mixing_graph(&request)?;
-            let pairs = std::mem::take(&mut result.edges)
-                .into_iter()
-                .map(|(u, v)| [to_i64(u), to_i64(v)])
-                .collect();
-            let edges_arr = crate::edges_py::pairs_to_array2(pairs)
-                .map_err(SynthGraphError::GenerationFailed)?;
-            let strengths_arr = result.strengths.take().map(Array1::from);
-            Ok::<_, SynthGraphError>((result, edges_arr, strengths_arr))
-        })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (result, edges_arr, strengths_arr) = interruptible(py, || {
+        let mut result = generate_mixing_graph(&request)?;
+        let pairs = std::mem::take(&mut result.edges)
+            .into_iter()
+            .map(|(u, v)| [to_i64(u), to_i64(v)])
+            .collect();
+        let edges_arr =
+            crate::edges_py::pairs_to_array2(pairs).map_err(SynthGraphError::GenerationFailed)?;
+        let strengths_arr = result.strengths.take().map(Array1::from);
+        Ok::<_, SynthGraphError>((result, edges_arr, strengths_arr))
+    })?
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let out = PyDict::new(py);
     out.set_item("edges", edges_arr.into_pyarray(py))?;
@@ -157,6 +156,7 @@ fn mixing_graph_native<'py>(
     }
     out.set_item("wanted_degree", result.wanted_degree)?;
     out.set_item("mean_degree", result.mean_degree)?;
+    out.set_item("unmet_degrees", result.unmet_degrees)?;
 
     let mixing_dict = PyDict::new(py);
     for (attr, report) in result.mixing {
@@ -192,7 +192,7 @@ fn mixing_graph_native<'py>(
 #[pyfunction]
 #[pyo3(signature = (request_json))]
 fn generate_mixing_graph_json_py(py: Python<'_>, request_json: &str) -> PyResult<String> {
-    py.allow_threads(|| generate_mixing_graph_json(request_json))
+    interruptible(py, || generate_mixing_graph_json(request_json))?
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 

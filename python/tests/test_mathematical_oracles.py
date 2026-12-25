@@ -302,7 +302,7 @@ def test_disparity_filter_matches_exact_serrano_formula_and_corrections() -> Non
 
 
 def test_metric_backbone_matches_exact_scipy_apsp() -> None:
-    """Verify metric_backbone_mask equals d(u, v) <= D_APSP(u, v) + eps bit-for-bit."""
+    """Verify metric_backbone_mask equals d(u, v) <= D_APSP(u, v) + eps * d(u, v) bit-for-bit."""
     csgraph = pytest.importorskip("scipy.sparse.csgraph")
     rng = np.random.default_rng(314)
 
@@ -321,7 +321,7 @@ def test_metric_backbone_matches_exact_scipy_apsp() -> None:
         apsp = csgraph.shortest_path(adj, directed=False)
         expected = np.array(
             [
-                float(d) <= float(apsp[int(u), int(v)]) + eps
+                float(d) <= float(apsp[int(u), int(v)]) + eps * float(d)
                 for (u, v), d in zip(g.edges, distances, strict=True)
             ],
             dtype=bool,

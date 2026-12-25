@@ -16,8 +16,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 csv              = "1"
-plekton-kernels = { path = "../plekton-kernels", version = "0.2.0" }
-plekton-metrics = { path = "../plekton-metrics", version = "0.2.0" }
+plekton-kernels = { path = "../plekton-kernels", version = "0.3.0" }
+plekton-metrics = { path = "../plekton-metrics", version = "0.3.0" }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
 thiserror        = { workspace = true }

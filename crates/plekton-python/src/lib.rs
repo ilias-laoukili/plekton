@@ -38,6 +38,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 mod edges_py;
 mod fit_py;
 mod graph_sparsify_py;
+mod interrupt;
 mod metrics_py;
 mod mixing_py;
 mod null_py;

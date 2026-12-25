@@ -20,7 +20,14 @@ use pyo3::{
     Bound,
 };
 
-use crate::edges_py::{read_edges, read_labels, to_i64};
+use crate::{
+    edges_py::{read_edges, read_labels, to_i64},
+    interrupt::interruptible,
+};
+
+/// Most rounds `overlapping_communities` accepts, ten thousand times the default: unlike label
+/// propagation, SLPA runs every round it is given.
+const MAX_ROUNDS: usize = 1_000_000;
 
 #[pyfunction]
 #[pyo3(signature = (edges, n_nodes, labels, attribute, seed, max_rounds))]
@@ -37,27 +44,26 @@ fn fit_blockmodel<'py>(
     let raw_labels = labels.as_ref().map(read_labels).transpose()?;
     let attr_owned = attribute.to_owned();
 
-    let (provenance, part_labels, converged, fitted) = py
-        .allow_threads(move || {
-            let partition = raw_labels.map_or_else(
-                || detect_label_propagation(&edge_pairs, n_nodes, seed, max_rounds),
-                |raw| Partition::Declared {
-                    attribute: attr_owned,
-                    labels: compact(&raw),
-                },
-            );
-            let provenance = partition.provenance();
-            let part_labels: Vec<i64> = partition.labels().iter().map(|&l| to_i64(l)).collect();
-            let converged: Option<bool> = match &partition {
-                Partition::Declared { .. } => None,
-                Partition::Detected { detection, .. } => match *detection {
-                    plekton_fit::Detection::LabelPropagation { converged, .. } => Some(converged),
-                },
-            };
-            let fitted = fit(&edge_pairs, n_nodes, partition)?;
-            Ok::<_, plekton_fit::FitError>((provenance, part_labels, converged, fitted))
-        })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (provenance, part_labels, converged, fitted) = interruptible(py, move || {
+        let partition = raw_labels.map_or_else(
+            || detect_label_propagation(&edge_pairs, n_nodes, seed, max_rounds),
+            |raw| Partition::Declared {
+                attribute: attr_owned,
+                labels: compact(&raw),
+            },
+        );
+        let provenance = partition.provenance();
+        let part_labels: Vec<i64> = partition.labels().iter().map(|&l| to_i64(l)).collect();
+        let converged: Option<bool> = match &partition {
+            Partition::Declared { .. } => None,
+            Partition::Detected { detection, .. } => match *detection {
+                plekton_fit::Detection::LabelPropagation { converged, .. } => Some(converged),
+            },
+        };
+        let fitted = fit(&edge_pairs, n_nodes, partition)?;
+        Ok::<_, plekton_fit::FitError>((provenance, part_labels, converged, fitted))
+    })?
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let n_blocks = fitted.n_blocks();
     let blocks_per_node = fitted.blocks_per_node();
@@ -108,8 +114,9 @@ fn label_propagation<'py>(
     max_rounds: usize,
 ) -> PyResult<(Bound<'py, PyArray1<i64>>, bool)> {
     let edge_pairs = read_edges(&edges, n_nodes)?;
-    let partition =
-        py.allow_threads(|| detect_label_propagation(&edge_pairs, n_nodes, seed, max_rounds));
+    let partition = interruptible(py, || {
+        detect_label_propagation(&edge_pairs, n_nodes, seed, max_rounds)
+    })?;
     let converged = match &partition {
         Partition::Detected {
             detection: plekton_fit::Detection::LabelPropagation { converged, .. },
@@ -142,12 +149,17 @@ fn overlapping_communities<'py>(
             "threshold must be finite, got {threshold}"
         )));
     }
+    if rounds > MAX_ROUNDS {
+        return Err(PyValueError::new_err(format!(
+            "rounds must be <= {MAX_ROUNDS}, got {rounds}"
+        )));
+    }
     // Same bounds check as every other binding: an id outside the graph is an
     // error here, not an edge the detector quietly skips.
     let edge_pairs = read_edges(&edges, n_nodes)?;
-    Ok(py.allow_threads(|| {
+    interruptible(py, || {
         detect_overlapping(&edge_pairs, n_nodes, seed, rounds, threshold).communities
-    }))
+    })
 }
 
 #[pyfunction]

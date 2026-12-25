@@ -52,4 +52,10 @@ mod tests {
         assert_eq!(select(&with_nan, 2, false), vec![false, true, false, true]);
         assert_eq!(select(&with_nan, 2, true), vec![false, true, false, true]);
     }
+
+    #[test]
+    fn zeros_of_either_sign_are_tied() {
+        assert_eq!(select(&[-0.0, 0.0], 1, false), vec![true, false]);
+        assert_eq!(select(&[0.0, -0.0], 1, true), vec![true, false]);
+    }
 }

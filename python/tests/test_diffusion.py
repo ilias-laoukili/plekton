@@ -81,6 +81,22 @@ def test_fit_sample_save_load_and_determinism(tmp_path: Path) -> None:
 
 @pytest.mark.requires_torch
 @pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
+def test_the_global_torch_random_state_is_left_alone(tmp_path: Path) -> None:
+    """Fit reseeded the caller's own random draws, and load advanced them."""
+    import torch  # noqa: PLC0415 - optional extra, absent from the base test run
+
+    train = [plekton.generate_sbm(10, 2, 0.5, 0.05, seed=s) for s in range(4)]
+    model = DiscreteGraphDiffusion(n_steps=4, hidden_dim=8, n_layers=1, n_heads=2, seed=0)
+    torch.manual_seed(123)
+    before = torch.get_rng_state()
+    model.fit(train, epochs=1, device="cpu")
+    model.sample(2, seed=1, device="cpu")
+    DiscreteGraphDiffusion.load(model.save(tmp_path / "m.pt"), device="cpu")
+    assert torch.equal(torch.get_rng_state(), before)
+
+
+@pytest.mark.requires_torch
+@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
 def test_load_refuses_a_size_prior_above_max_nodes(tmp_path: Path) -> None:
     """B19: an edited checkpoint sampled 200-node graphs under max_nodes=32."""
     import torch  # noqa: PLC0415 - optional extra, absent from the base test run

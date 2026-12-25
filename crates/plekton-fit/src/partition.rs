@@ -171,7 +171,7 @@ pub fn detect_label_propagation(
     let mut converged = false;
 
     let mut neighbour_labels: Vec<usize> = Vec::new();
-    for _ in 0..max_rounds {
+    for _ in (0..max_rounds).take_while(|_| !crate::stop::raised()) {
         order.shuffle(&mut rng);
         rounds_used += 1;
         let mut changed = false;

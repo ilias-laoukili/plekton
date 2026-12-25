@@ -94,8 +94,12 @@ def _build_denoiser(
     n_layers: int,
     n_heads: int,
     n_classes: int,
+    seed: int,
 ) -> _torch.nn.Module:
-    """Construct the lightweight DiGress-style Graph Transformer denoiser."""
+    """Construct the lightweight DiGress-style Graph Transformer denoiser.
+
+    ``seed`` fixes its initial weights and leaves PyTorch's global random state as it was.
+    """
     import torch  # noqa: PLC0415 - optional extra, deferred until use
 
     nn = torch.nn
@@ -245,7 +249,11 @@ def _build_denoiser(
             x_logits: _torch.Tensor | None = self.node_out(h) if self.node_out is not None else None
             return e_logits, x_logits
 
-    return _Denoiser()
+    # fork_rng(devices=[]) restores the CPU state only, so the layers must draw on the CPU even
+    # when the caller chose another default device.
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.set_rng_state(torch.Generator().manual_seed(seed).get_state())
+        return _Denoiser()
 
 
 def _q_matrix(alpha: float, marginal: _torch.Tensor) -> _torch.Tensor:
@@ -614,12 +622,12 @@ class DiscreteGraphDiffusion:
         self._device_str = str(dev)
         n_classes = self._estimate_priors(corpus, label_to_idx)
 
-        torch.manual_seed(self.seed)
         model = _build_denoiser(
             hidden_dim=self.hidden_dim,
             n_layers=self.n_layers,
             n_heads=self.n_heads,
             n_classes=n_classes,
+            seed=self.seed,
         ).to(dev)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr_val, weight_decay=1e-4)
 
@@ -918,6 +926,7 @@ class DiscreteGraphDiffusion:
             n_layers=obj.n_layers,
             n_heads=obj.n_heads,
             n_classes=n_classes,
+            seed=obj.seed,
         )
         model.load_state_dict(state_dict)
         model.to(dev)

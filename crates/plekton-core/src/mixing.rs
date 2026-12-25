@@ -29,9 +29,10 @@
 //! each pair of blocks, so that every block keeps its degrees and every
 //! attribute meets its target. Ties are then placed block pair by block pair,
 //! inside groups, up to each node's wanted degree; a second pass fills the
-//! degrees still wanted, only where the targets allow ties. A clustering
-//! target then rewires pairs of ties to close triangles, keeping every degree
-//! and the mixing.
+//! degrees still wanted, only where the targets allow ties. When the nodes
+//! left cannot tie with each other, a third pass splits a tie `x-y` into `u-x`
+//! and `v-y`. A clustering target then rewires pairs of ties to close
+//! triangles, keeping every degree and the mixing.
 //!
 //! How (directed): each node follows its wanted number of others, drawn with
 //! weight `popularity x factors`, where the popularity of a node is
@@ -46,8 +47,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use plekton_kernels::canonical::canon_edge as pair;
 use plekton_metrics::{
-    count_to_f64 as to_f64, mixing::attribute_mixing, skipped::SkippedMetric,
-    transitivity::transitivity,
+    count_to_f64 as to_f64,
+    mixing::attribute_mixing,
+    skipped::SkippedMetric,
+    stop,
+    transitivity::{transitivity, TRANSITIVITY_THRESHOLD},
 };
 use rand::{distributions::WeightedIndex, seq::SliceRandom, Rng};
 use rand_chacha::ChaCha8Rng;
@@ -55,7 +59,7 @@ use rand_distr::{Distribution, LogNormal, Normal};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    sampling::{check_size, seeded_rng},
+    sampling::{check_size, check_stop, seeded_rng},
     SynthGraphError,
 };
 
@@ -67,6 +71,11 @@ const MAX_MIXING_BLOCKS_SQ: usize = 16_000_000;
 const FIT_ROUNDS: usize = 30;
 /// Attempts to place one tie before giving it up.
 const PLACE_TRIES: usize = 20;
+/// Ties looked at in order, and as many at random, to finish two missing degrees: few for every
+/// pair of nodes, then many for the pairs that are left.
+const SPLIT_TRIES: [usize; 2] = [50, 500];
+/// Looks per tie of a group, on top of 10 000, before its missing degrees are given up.
+const SPLIT_LOOKS: usize = 10;
 /// Rewiring attempts per tie when closing triangles.
 const REWIRE_TRIES: usize = 200;
 /// How far closing triangles may move the mixing of a targeted attribute:
@@ -86,6 +95,8 @@ pub struct MixingTarget {
     pub within: Option<f64>,
     /// Share of ties between each pair of categories, e.g.
     /// `{"female": {"male": 1.0}}`. Made symmetric and normalised to sum to 1.
+    /// A pair left out has share 0. A category that no node has is refused,
+    /// unless all its shares are 0.
     #[serde(default)]
     pub matrix: Option<BTreeMap<String, BTreeMap<String, f64>>>,
 }
@@ -121,14 +132,18 @@ pub struct MixingRequest {
     /// Group of every node; ties stay inside groups; `null` takes no tie.
     #[serde(default)]
     pub groups: Option<Vec<Option<String>>>,
-    /// Wanted degree of every node. Replaces `mean_degree`.
+    /// Wanted degree of every node, cut to `max_degree` and to the other nodes
+    /// of its group. Replaces `mean_degree`.
     #[serde(default)]
     pub degrees: Option<Vec<usize>>,
-    /// Mean wanted degree, used when `degrees` is not given.
+    /// Mean wanted degree of the nodes that have someone to tie with, used when
+    /// `degrees` is not given. Refused above what the groups and `max_degree`
+    /// allow.
     #[serde(default)]
     pub mean_degree: Option<f64>,
     /// Spread of wanted degrees around `mean_degree` (σ of a log-normal);
-    /// `0` gives everyone the same degree.
+    /// `0` gives everyone the same degree, or nearly when the mean is not whole
+    /// or a group would add up to an odd number.
     #[serde(default)]
     pub degree_spread: f64,
     /// Cap on every node's degree (`1` for a matching).
@@ -171,8 +186,9 @@ pub struct AttributeReport {
 pub struct ClusteringReport {
     /// Target transitivity, if one was given.
     pub target: Option<f64>,
-    /// Measured transitivity (`None` for a directed graph, or without a path
-    /// of two ties).
+    /// Measured transitivity (`None` for a directed graph, without a path of
+    /// two ties, or above 20 000 nodes, where
+    /// [`MixingGraph::metrics_skipped`] says so).
     pub transitivity: Option<f64>,
 }
 
@@ -186,19 +202,25 @@ pub struct MixingGraph {
     /// Strength of every tie, in the order of `edges`, when asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strengths: Option<Vec<f64>>,
-    /// Mean wanted degree of the nodes that can take ties (out-degree when
-    /// directed); `None` when no node can take one — no node at all, or every
-    /// wanted degree 0 — so the mean would be over nothing.
+    /// Mean degree asked for (out-degree when directed): `mean_degree`, or the
+    /// mean of `degrees` over the nodes given more than 0, once cut to
+    /// `max_degree` and to their group. `None` when no node can take a tie — no
+    /// node at all, nobody to tie with, or every entry of `degrees` 0 — so the
+    /// mean would be over nothing.
     pub wanted_degree: Option<f64>,
-    /// Mean degree reached by the same nodes; `None` exactly when
-    /// [`Self::wanted_degree`] is.
+    /// Mean degree reached by the same nodes (with `mean_degree`, those that
+    /// have someone to tie with); `None` exactly when [`Self::wanted_degree`]
+    /// is.
     pub mean_degree: Option<f64>,
+    /// Nodes in a group whose degree (out-degree when directed) stays below
+    /// the one asked for.
+    pub unmet_degrees: usize,
     /// Mixing of every attribute given, targeted or not.
     pub mixing: BTreeMap<String, AttributeReport>,
     /// Clustering, target and measured.
     pub clustering: ClusteringReport,
-    /// Why [`Self::wanted_degree`] and [`Self::mean_degree`] are `None`, when
-    /// they are.
+    /// Why [`Self::wanted_degree`] and [`Self::mean_degree`], or the
+    /// transitivity above 20 000 nodes, are `None`, when they are.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub metrics_skipped: Vec<SkippedMetric>,
 }
@@ -209,35 +231,22 @@ pub struct MixingGraph {
 /// Returns [`SynthGraphError::InvalidParameter`] when a per-node list has the
 /// wrong length, a target names an attribute that is not given, a `within`
 /// is outside `[0, 1]`, a target has both or neither of `within` and
-/// `matrix`, neither `degrees` nor `mean_degree` is given, a clustering
-/// target is outside `[0, 1]` or given for a directed graph, or a strength
-/// is malformed.
+/// `matrix`, a `matrix` gives ties to a category no node has, neither
+/// `degrees` nor `mean_degree` is given, `mean_degree` is above what the
+/// groups and `max_degree` allow, a clustering target is outside `[0, 1]` or
+/// given for a directed graph, or a strength is malformed.
 pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, SynthGraphError> {
     check_size("nodes", request.nodes)?;
     validate(request)?;
     let n = request.nodes;
     let mut rng = seeded_rng(request.seed);
 
-    let groups = group_ids(request);
-    let wanted = wanted_degrees(request, &groups, &mut rng)?;
+    let codes = category_codes(request);
+    check_categories(request, &codes)?;
 
-    // Category index of every node, per attribute.
-    let mut codes: BTreeMap<&str, (Vec<String>, Vec<usize>)> = BTreeMap::new();
-    for (name, values) in &request.attributes {
-        let mut names: Vec<String> = values.clone();
-        names.sort();
-        names.dedup();
-        let index: HashMap<&str, usize> = names
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.as_str(), i))
-            .collect();
-        let per_node = values
-            .iter()
-            .map(|v| index.get(v.as_str()).copied().unwrap_or(0))
-            .collect();
-        codes.insert(name.as_str(), (names, per_node));
-    }
+    let groups = group_ids(request);
+    let limits = degree_limits(request, &groups);
+    let (wanted, leaving) = wanted_degrees(request, &limits, &groups, &mut rng)?;
 
     let edges = if request.directed {
         directed_ties(request, &codes, &wanted, &groups, &mut rng)?
@@ -250,7 +259,7 @@ pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, Syn
                     .keys()
                     .map(|a| codes[a.as_str()].1.as_slice())
                     .collect();
-                close_triangles(edges, n, target, &labels, &mut rng)
+                close_triangles(edges, n, target, &labels, &mut rng)?
             }
             None => edges,
         }
@@ -260,7 +269,11 @@ pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, Syn
         None => None,
     };
 
-    let reaching: Vec<usize> = (0..n).filter(|&u| wanted[u] > 0).collect();
+    // `mean_degree` is about the nodes that have someone to tie with, `degrees` about the
+    // nodes given more than 0.
+    let asked_mean = request.mean_degree.filter(|_| request.degrees.is_none());
+    let able = asked_mean.map_or(&wanted, |_| &limits);
+    let reaching: Vec<usize> = (0..n).filter(|&u| able[u] > 0).collect();
     let mut degree = vec![0usize; n];
     for &(a, b) in &edges {
         degree[a] += 1;
@@ -268,12 +281,13 @@ pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, Syn
             degree[b] += 1;
         }
     }
+    let unmet_degrees = unmet_degrees(request, &groups, &wanted, &leaving, &degree);
     // A mean over the nodes that can take ties: none when there are none.
     let mean = |xs: &[usize]| {
         (!reaching.is_empty())
             .then(|| to_f64(reaching.iter().map(|&u| xs[u]).sum()) / to_f64(reaching.len()))
     };
-    let metrics_skipped = if reaching.is_empty() {
+    let mut metrics_skipped = if reaching.is_empty() {
         let because = "no node can take a tie, so there is no node to average over";
         vec![
             SkippedMetric::undefined("wanted_degree", because),
@@ -282,6 +296,13 @@ pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, Syn
     } else {
         Vec::new()
     };
+    if !request.directed && n > TRANSITIVITY_THRESHOLD {
+        metrics_skipped.push(SkippedMetric::too_large(
+            "transitivity",
+            n,
+            TRANSITIVITY_THRESHOLD,
+        ));
+    }
 
     let mut mixing = BTreeMap::new();
     for (name, (names, per_node)) in &codes {
@@ -307,8 +328,9 @@ pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, Syn
         },
     };
     Ok(MixingGraph {
-        wanted_degree: mean(&wanted),
+        wanted_degree: mean(&wanted).map(|m| asked_mean.unwrap_or(m)),
         mean_degree: mean(&degree),
+        unmet_degrees,
         directed: request.directed,
         edges,
         strengths,
@@ -316,6 +338,46 @@ pub fn generate_mixing_graph(request: &MixingRequest) -> Result<MixingGraph, Syn
         clustering,
         metrics_skipped,
     })
+}
+
+/// Category names and the category index of every node, per attribute.
+fn category_codes(request: &MixingRequest) -> Codes<'_> {
+    let mut codes = Codes::new();
+    for (name, values) in &request.attributes {
+        let mut names: Vec<String> = values.clone();
+        names.sort();
+        names.dedup();
+        let index: HashMap<&str, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), i))
+            .collect();
+        let per_node = values
+            .iter()
+            .map(|v| index.get(v.as_str()).copied().unwrap_or(0))
+            .collect();
+        codes.insert(name.as_str(), (names, per_node));
+    }
+    codes
+}
+
+/// Refuses a `matrix` that gives ties to a category no node has.
+fn check_categories(request: &MixingRequest, codes: &Codes<'_>) -> Result<(), SynthGraphError> {
+    for (name, target) in &request.mixing {
+        let names = &codes[name.as_str()].0;
+        for (u, row) in target.matrix.iter().flatten() {
+            for (v, _) in row.iter().filter(|(_, &share)| share > 0.0) {
+                if let Some(absent) = [u, v].into_iter().find(|c| names.binary_search(c).is_err()) {
+                    let known = names[..names.len().min(10)].join(", ");
+                    let more = if names.len() > 10 { " and others" } else { "" };
+                    return Err(SynthGraphError::InvalidParameter(format!(
+                        "'{name}': the matrix gives ties to category '{absent}', which no node has (the nodes have: {known}{more})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Undirected ties: blocks, fitted tie budgets between blocks, placement.
@@ -375,8 +437,15 @@ fn undirected_ties(
         targets.push(target_matrix(&request.mixing[*name], names, &shares)?);
     }
 
-    let expected = fit(&stubs, &labels, &targets);
-    Ok(place(&expected, &members, &block_of, wanted, groups, rng))
+    let expected = fit(&stubs, &labels, &targets)?;
+    // Budgets far from the degrees mean that the targets contradict them: both cannot be met.
+    let ends = expected.iter().map(|row| row.iter().sum::<f64>());
+    let off: f64 = ends
+        .zip(&stubs)
+        .map(|(ends, asked)| (ends - asked).abs())
+        .sum();
+    let agree = off <= 0.05 * total;
+    place(&expected, agree, &members, &block_of, wanted, groups, rng)
 }
 
 /// The within share a target asks for.
@@ -524,55 +593,189 @@ fn group_ids(request: &MixingRequest) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// Wanted degree of every node, capped by its group size minus one and by
-/// `max_degree`. Drawn around `mean_degree` when `degrees` is not given.
-fn wanted_degrees(
-    request: &MixingRequest,
-    groups: &[Option<usize>],
-    rng: &mut ChaCha8Rng,
-) -> Result<Vec<usize>, SynthGraphError> {
-    let n = request.nodes;
+/// Most ties each node can take: the other nodes of its group, at most `max_degree`.
+fn degree_limits(request: &MixingRequest, groups: &[Option<usize>]) -> Vec<usize> {
     let mut sizes: HashMap<usize, usize> = HashMap::new();
     for g in groups.iter().flatten() {
         *sizes.entry(*g).or_insert(0) += 1;
     }
-    let raw: Vec<usize> = if let Some(d) = &request.degrees {
-        d.clone()
-    } else {
-        let mean = request.mean_degree.unwrap_or(0.0);
-        if n == 0 || mean <= 0.0 {
-            vec![0; n]
-        } else {
-            let spread = LogNormal::new(0.0, request.degree_spread)
-                .map_err(|e| SynthGraphError::InvalidParameter(e.to_string()))?;
-            let weights: Vec<f64> = (0..n).map(|_| spread.sample(rng)).collect();
-            let mean_weight = weights.iter().sum::<f64>() / to_f64(n.max(1));
-            if !mean_weight.is_finite() || mean_weight <= 0.0 {
-                return Err(SynthGraphError::InvalidParameter(
-                    "degree_spread produced non-finite log-normal weights".into(),
-                ));
-            }
-            let cap = request.max_degree.unwrap_or(usize::MAX);
-            return Ok((0..n)
-                .map(|u| {
-                    groups[u].map_or(0, |g| {
-                        let limit = (sizes[&g] - 1).min(cap);
-                        // Not `clamp(1.0, limit)`: `limit` is 0 for a node alone in its
-                        // group or under `max_degree: 0`, and `clamp` panics when min > max.
-                        let raw_d = (mean * weights[u] / mean_weight)
-                            .round()
-                            .max(1.0)
-                            .min(to_f64(limit));
-                        whole(raw_d).min(limit)
-                    })
-                })
-                .collect());
-        }
-    };
     let cap = request.max_degree.unwrap_or(usize::MAX);
-    Ok((0..n)
-        .map(|u| groups[u].map_or(0, |g| raw[u].min(sizes[&g] - 1).min(cap)))
-        .collect())
+    groups
+        .iter()
+        .map(|g| g.map_or(0, |g| (sizes[&g] - 1).min(cap)))
+        .collect()
+}
+
+/// Wanted degree of every node, never above its limit: `degrees`, or drawn so that the nodes
+/// that can take a tie average `mean_degree` as closely as whole degrees allow. The second part
+/// is what [`even_groups`] returns.
+fn wanted_degrees(
+    request: &MixingRequest,
+    limits: &[usize],
+    groups: &[Option<usize>],
+    rng: &mut ChaCha8Rng,
+) -> Result<(Vec<usize>, Vec<Vec<usize>>), SynthGraphError> {
+    if let Some(degrees) = &request.degrees {
+        let cut = degrees.iter().zip(limits).map(|(&d, &limit)| d.min(limit));
+        return Ok((cut.collect(), Vec::new()));
+    }
+    let mean = request.mean_degree.unwrap_or(0.0);
+    let able = to_f64(limits.iter().filter(|&&limit| limit > 0).count());
+    if able <= 0.0 || mean <= 0.0 {
+        return Ok((vec![0; limits.len()], Vec::new()));
+    }
+    let room: f64 = limits.iter().map(|&limit| to_f64(limit)).sum();
+    if mean > room / able * (1.0 + 1e-9) {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "mean_degree {mean} is above {}, the limit set by the groups and max_degree: a node ties at most once with each other node of its group, and at most max_degree times",
+            room / able
+        )));
+    }
+    let spread = LogNormal::new(0.0, request.degree_spread)
+        .map_err(|e| SynthGraphError::InvalidParameter(e.to_string()))?;
+    let weights: Vec<f64> = limits.iter().map(|_| spread.sample(rng)).collect();
+    let weight: f64 = weights.iter().sum();
+    if !weight.is_finite() || weight <= 0.0 {
+        return Err(SynthGraphError::InvalidParameter(
+            "degree_spread produced non-finite log-normal weights".into(),
+        ));
+    }
+    let total = (mean * able).min(room);
+    let shares = capped_shares(&weights, limits, total);
+    let mut degrees: Vec<usize> = shares.iter().map(|share| whole(share.floor())).collect();
+    // An undirected tie has two ends, so the degrees must add up to an even number.
+    let ends = if request.directed { 1 } else { 2 };
+    let goal = ends * whole((total / to_f64(ends)).round());
+    let missing = goal.saturating_sub(degrees.iter().sum());
+    if missing > 0 {
+        // The largest remainders first, at random among equals: a fixed order would line up
+        // with attributes that follow the node ids.
+        let mut order: Vec<usize> = (0..limits.len())
+            .filter(|&u| degrees[u] < limits[u])
+            .collect();
+        order.shuffle(rng);
+        order.sort_by(|&a, &b| shares[b].fract().total_cmp(&shares[a].fract()));
+        for &u in order.iter().take(missing) {
+            degrees[u] += 1;
+        }
+    }
+    let leaving = if request.directed {
+        Vec::new()
+    } else {
+        even_groups(&mut degrees, limits, groups, rng)
+    };
+    Ok((degrees, leaving))
+}
+
+/// Shares `total` in proportion to `weights`, no share above its limit: what a node cannot
+/// take goes to the others.
+fn capped_shares(weights: &[f64], limits: &[usize], total: f64) -> Vec<f64> {
+    let mut full: Vec<bool> = limits.iter().map(|&limit| limit == 0).collect();
+    loop {
+        let (mut rest, mut weight) = (total, 0.0);
+        for ((&w, &limit), &full) in weights.iter().zip(limits).zip(&full) {
+            if full {
+                rest -= to_f64(limit);
+            } else {
+                weight += w;
+            }
+        }
+        let scale = rest / weight;
+        let mut more = false;
+        for ((&w, &limit), full) in weights.iter().zip(limits).zip(&mut full) {
+            if !*full && scale * w >= to_f64(limit) {
+                *full = true;
+                more = true;
+            }
+        }
+        if !more {
+            return weights
+                .iter()
+                .zip(limits)
+                .zip(&full)
+                .map(|((&w, &limit), &full)| if full { to_f64(limit) } else { scale * w })
+                .collect();
+        }
+    }
+}
+
+/// Ties stay inside a group: when its degrees add up to an odd number, one node is left without a
+/// partner. Half of these groups take one more end each, so that the total stays the same, and the
+/// others are returned. An odd group with no free place cannot take one: groups with two free
+/// places take two instead.
+///
+/// Ends go to the lowest degrees of a group: anything else could turn degrees that a graph can
+/// have, such as 1, 0, 0, into 2, 0, 0. Who is left without a partner is up to the placing, which
+/// knows whom the targets let each node tie with.
+fn even_groups(
+    degrees: &mut [usize],
+    limits: &[usize],
+    groups: &[Option<usize>],
+    rng: &mut ChaCha8Rng,
+) -> Vec<Vec<usize>> {
+    let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (u, g) in groups.iter().enumerate() {
+        if let Some(g) = *g {
+            members.entry(g).or_default().push(u);
+        }
+    }
+    let (mut odd, mut even): (Vec<Vec<usize>>, Vec<Vec<usize>>) = members
+        .into_values()
+        .partition(|nodes| nodes.iter().map(|&u| degrees[u]).sum::<usize>() % 2 == 1);
+    // The free places of a group, lowest degree first, at random among equals.
+    let free = |nodes: &[usize], degrees: &[usize], rng: &mut ChaCha8Rng| {
+        let mut free: Vec<usize> = nodes.to_vec();
+        free.retain(|&u| degrees[u] < limits[u]);
+        free.shuffle(rng);
+        free.sort_by_key(|&u| degrees[u]);
+        free
+    };
+    odd.shuffle(rng);
+    let mut left = odd.len();
+    let mut leaving = Vec::new();
+    for nodes in odd {
+        match free(&nodes, degrees, rng).first() {
+            Some(&u) if left > 0 => {
+                degrees[u] += 1;
+                left -= 2;
+                even.push(nodes);
+            }
+            _ => leaving.push(nodes),
+        }
+    }
+    if left > 0 {
+        even.shuffle(rng);
+        for nodes in &even {
+            let free = free(nodes, degrees, rng);
+            let taken = free.len().min(left) / 2 * 2;
+            for &u in &free[..taken] {
+                degrees[u] += 1;
+            }
+            left -= taken;
+        }
+    }
+    leaving.truncate(leaving.len() - left);
+    leaving
+}
+
+/// Nodes in a group whose degree stays below the one asked for. Whoever is left without a partner
+/// in the groups that [`even_groups`] returns does not count: another group took the tie.
+fn unmet_degrees(
+    request: &MixingRequest,
+    groups: &[Option<usize>],
+    wanted: &[usize],
+    leaving: &[Vec<usize>],
+    degree: &[usize],
+) -> usize {
+    // `wanted` is already cut to the size of the group: `degrees` says what was asked for.
+    let cap = request.max_degree.unwrap_or(usize::MAX);
+    let given = request.degrees.as_ref();
+    let below = (0..degree.len())
+        .filter(|&u| groups[u].is_some())
+        .filter(|&u| degree[u] < given.map_or(wanted[u], |degrees| degrees[u].min(cap)))
+        .count();
+    let alone = |nodes: &&Vec<usize>| nodes.iter().any(|&u| degree[u] + 1 == wanted[u]);
+    below - leaving.iter().filter(alone).count()
 }
 
 /// Target share of tie ends between every pair of categories, symmetric,
@@ -601,7 +804,7 @@ fn target_matrix(
             .fold(0.0_f64, f64::max);
         if max_entry <= 0.0 {
             return Err(SynthGraphError::InvalidParameter(
-                "a mixing matrix names no category present in the nodes".into(),
+                "a mixing matrix has no share above 0".into(),
             ));
         }
         let mut m = vec![vec![0.0; c]; c];
@@ -617,7 +820,7 @@ fn target_matrix(
         let total: f64 = m.iter().flatten().sum();
         if total <= 0.0 || !total.is_finite() {
             return Err(SynthGraphError::InvalidParameter(
-                "a mixing matrix names no category present in the nodes".into(),
+                "a mixing matrix has no share above 0".into(),
             ));
         }
         return Ok(m
@@ -648,7 +851,7 @@ fn target_matrix(
     }
     // Move part of the random mixing off the diagonal.
     let k = 1.0 - within / rate;
-    let apart = across(shares);
+    let apart = across(shares)?;
     Ok((0..c)
         .map(|u| {
             (0..c)
@@ -660,7 +863,7 @@ fn target_matrix(
 
 /// Mixing with no tie inside a category, keeping each category's share.
 /// Exact when no category holds more than half the tie ends.
-fn across(shares: &[f64]) -> Vec<Vec<f64>> {
+fn across(shares: &[f64]) -> Result<Vec<Vec<f64>>, SynthGraphError> {
     let c = shares.len();
     let mut m: Vec<Vec<f64>> = (0..c)
         .map(|u| {
@@ -669,7 +872,9 @@ fn across(shares: &[f64]) -> Vec<Vec<f64>> {
                 .collect()
         })
         .collect();
+    let stop = stop::flag();
     for _ in 0..200 {
+        check_stop(&stop)?;
         let f: Vec<f64> = (0..c)
             .map(|u| {
                 let row: f64 = m[u].iter().sum();
@@ -686,22 +891,28 @@ fn across(shares: &[f64]) -> Vec<Vec<f64>> {
             }
         }
     }
-    m
+    Ok(m)
 }
 
 /// Expected tie ends between blocks: keeps each block's stubs and comes as
 /// close as it can to every attribute's target at once.
-fn fit(stubs: &[f64], labels: &[Vec<usize>], targets: &[Vec<Vec<f64>>]) -> Vec<Vec<f64>> {
+fn fit(
+    stubs: &[f64],
+    labels: &[Vec<usize>],
+    targets: &[Vec<Vec<f64>>],
+) -> Result<Vec<Vec<f64>>, SynthGraphError> {
     let k = stubs.len();
     let total: f64 = stubs.iter().sum();
     if total <= 0.0 {
-        return vec![vec![0.0; k]; k];
+        return Ok(vec![vec![0.0; k]; k]);
     }
     let mut e: Vec<Vec<f64>> = (0..k)
         .map(|i| (0..k).map(|j| stubs[i] * stubs[j] / total).collect())
         .collect();
+    let stop = stop::flag();
     for _ in 0..FIT_ROUNDS {
         for (a, t) in targets.iter().enumerate() {
+            check_stop(&stop)?;
             let c = t.len();
             let mut now = vec![vec![0.0; c]; c];
             for i in 0..k {
@@ -744,7 +955,7 @@ fn fit(stubs: &[f64], labels: &[Vec<usize>], targets: &[Vec<Vec<f64>>]) -> Vec<V
             }
         }
     }
-    e
+    Ok(e)
 }
 
 /// Number of O(1) random draws attempted from a free-node pool before falling
@@ -914,7 +1125,7 @@ fn pick_fill_partner(
     Some(candidates[pick.sample(rng)].0)
 }
 
-/// Places the ties in two passes, only between nodes of the same group and
+/// Places the ties in three passes, only between nodes of the same group and
 /// never beyond a node's wanted degree.
 ///
 /// 1. Budgets: about `expected[i][j]` ties between blocks `i` and `j`.
@@ -922,14 +1133,16 @@ fn pick_fill_partner(
 ///    the budgets assume) are filled between block pairs the targets allow
 ///    (`expected > 0`, so a `within = 0` stays exact), preferring the pairs
 ///    still furthest below their budget.
+/// 3. Finishing: see [`finish_degrees`].
 fn place(
     expected: &[Vec<f64>],
+    agree: bool,
     members: &[Vec<usize>],
     block_of: &[usize],
     wanted: &[usize],
     groups: &[Option<usize>],
     rng: &mut ChaCha8Rng,
-) -> Vec<(usize, usize)> {
+) -> Result<Vec<(usize, usize)>, SynthGraphError> {
     let n_blocks = members.len();
     let budget = |i: usize, j: usize| {
         if i == j {
@@ -942,6 +1155,7 @@ fn place(
     let mut degree = vec![0usize; wanted.len()];
     let mut ties: HashSet<(usize, usize)> = HashSet::new();
     let mut pools = FreePools::new(members, wanted, groups);
+    let stop = stop::flag();
 
     // 1. Budgets.
     let mut pairs: Vec<(usize, usize)> = (0..n_blocks)
@@ -953,6 +1167,7 @@ fn place(
         let target = budget(i, j);
         let count = whole(target.floor()) + usize::from(rng.gen::<f64>() < target - target.floor());
         'ties: for _ in 0..count {
+            check_stop(&stop)?;
             for _ in 0..PLACE_TRIES {
                 let Some(&u) = pools.in_block[i].choose(rng) else {
                     break 'ties;
@@ -985,6 +1200,7 @@ fn place(
     for u in order {
         let Some(g) = groups[u] else { continue };
         while degree[u] < wanted[u] {
+            check_stop(&stop)?;
             let Some(v) = pick_fill_partner(
                 u,
                 g,
@@ -1009,9 +1225,169 @@ fn place(
         }
     }
 
+    // 3. Finishing.
+    let unfinished = unfinished_groups(wanted, groups, &degree);
+    if !unfinished.is_empty() {
+        finish_degrees(
+            budget,
+            agree,
+            block_of,
+            wanted,
+            groups,
+            unfinished,
+            &mut degree,
+            &mut ties,
+            &mut placed,
+            rng,
+        )?;
+    }
+
     let mut edges: Vec<(usize, usize)> = ties.into_iter().collect();
     edges.sort_unstable();
-    edges
+    Ok(edges)
+}
+
+/// The nodes of one group below their wanted degree, and the ties of that group.
+type Unfinished = (Vec<usize>, Vec<(usize, usize)>);
+
+/// The groups with at least two tie ends missing (one alone has nobody to tie with), without
+/// their ties.
+fn unfinished_groups(
+    wanted: &[usize],
+    groups: &[Option<usize>],
+    degree: &[usize],
+) -> BTreeMap<usize, Unfinished> {
+    let mut unfinished: BTreeMap<usize, Unfinished> = BTreeMap::new();
+    for (u, group) in groups.iter().enumerate() {
+        if let (Some(g), true) = (*group, degree[u] < wanted[u]) {
+            unfinished.entry(g).or_default().0.push(u);
+        }
+    }
+    unfinished
+        .retain(|_, (short, _)| short.iter().map(|&u| wanted[u] - degree[u]).sum::<usize>() > 1);
+    unfinished
+}
+
+/// Finishes the degrees still missing when the short nodes cannot tie with each other: a tie
+/// `x-y` becomes `u-x` and `v-y`, where `u` and `v` are short, or are one node short of two.
+///
+/// `x` and `y` keep their degree, ties stay inside their group, and only blocks with a `budget`
+/// are tied. The first split that follows the budgets is taken, else the best of those looked at:
+/// degrees come before shares, so in small groups a share can still move away from its target.
+/// When the targets contradict the degrees (they do not `agree`), no split takes a tie from a pair
+/// of blocks below its budget: the shares are kept, and degrees stay missing.
+/// Draws nothing when no degree is missing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the state of `place`, which calls it once"
+)]
+fn finish_degrees(
+    budget: impl Fn(usize, usize) -> f64,
+    agree: bool,
+    block_of: &[usize],
+    wanted: &[usize],
+    groups: &[Option<usize>],
+    mut unfinished: BTreeMap<usize, Unfinished>,
+    degree: &mut [usize],
+    ties: &mut HashSet<(usize, usize)>,
+    placed: &mut [Vec<f64>],
+    rng: &mut ChaCha8Rng,
+) -> Result<(), SynthGraphError> {
+    let cell = |a: usize, b: usize| pair(block_of[a], block_of[b]);
+    let allowed = |a: usize, b: usize| {
+        let (row, col) = cell(a, b);
+        budget(row, col) > 0.0
+    };
+    for &(a, b) in ties.iter() {
+        if let Some((_, own)) = groups[a].and_then(|g| unfinished.get_mut(&g)) {
+            own.push((a, b));
+        }
+    }
+
+    let stop = stop::flag();
+    for (mut short, mut own) in unfinished.into_values() {
+        // By block: two short nodes of one block can most often split a tie of that block.
+        short.sort_by_key(|&u| block_of[u]);
+        own.sort_unstable_by_key(|&(a, b)| (block_of[a], a, b));
+        let first_tie: Vec<usize> = short
+            .iter()
+            .map(|&u| own.partition_point(|&(a, _)| block_of[a] < block_of[u]))
+            .collect();
+        let mut left = SPLIT_LOOKS * own.len() + 10_000;
+        for tries in SPLIT_TRIES {
+            // Pairs of blocks for which the targets forbid every tie looked at in this pass:
+            // looking again for each pair of their nodes would only cost time.
+            let mut hopeless: HashSet<(usize, usize)> = HashSet::new();
+            // Every pair of short nodes, the nearest in block order first; `u == v` at gap 0.
+            let pairs =
+                (0..short.len()).flat_map(|gap| (0..short.len() - gap).map(move |i| (i, i + gap)));
+            for (i, j) in pairs {
+                check_stop(&stop)?;
+                let (u, v) = (short[i], short[j]);
+                let blocks = (block_of[u], block_of[v]);
+                while degree[u] + usize::from(u == v) < wanted[u]
+                    && degree[v] < wanted[v]
+                    && !hopeless.contains(&blocks)
+                {
+                    let mut forbidden = true;
+                    let free = |a: usize, b: usize| a != b && !ties.contains(&pair(a, b));
+                    let room = |a: usize, b: usize| {
+                        let (row, col) = cell(a, b);
+                        budget(row, col) - placed[row][col]
+                    };
+                    let mut best: Option<(f64, usize, usize, usize)> = None;
+                    for look in 0..left.min(2 * tries.min(own.len())) {
+                        left -= 1;
+                        let at = if look % 2 == 0 {
+                            (first_tie[i] + look / 2) % own.len()
+                        } else {
+                            rng.gen_range(0..own.len())
+                        };
+                        let (a, b) = own[at];
+                        for (x, y) in [(a, b), (b, a)] {
+                            let kept = agree
+                                || room(x, y) < 0.0
+                                || [cell(u, x), cell(v, y)].contains(&cell(x, y));
+                            if !(kept && allowed(u, x) && allowed(v, y)) {
+                                continue;
+                            }
+                            forbidden = false;
+                            let gain = room(u, x) + room(v, y) - room(x, y);
+                            if best.is_none_or(|(most, ..)| gain > most) && free(u, x) && free(v, y)
+                            {
+                                best = Some((gain, at, x, y));
+                            }
+                        }
+                        if best.is_some_and(|(gain, ..)| gain > 0.0) {
+                            break;
+                        }
+                    }
+                    let Some((_, at, x, y)) = best else {
+                        if forbidden {
+                            hopeless.insert(blocks);
+                        }
+                        break;
+                    };
+                    for ((row, col), change) in
+                        [(cell(x, y), -1.0), (cell(u, x), 1.0), (cell(v, y), 1.0)]
+                    {
+                        placed[row][col] += change;
+                    }
+                    ties.remove(&own[at]);
+                    own[at] = pair(u, x);
+                    own.push(pair(v, y));
+                    ties.extend([pair(u, x), pair(v, y)]);
+                    degree[u] += 1;
+                    degree[v] += 1;
+                }
+                left = left.saturating_sub(1);
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn add_tie(
@@ -1089,14 +1465,14 @@ fn check_rewire_slack(
 /// the groups (all ties stay inside a group, so the hub, `v`, `w`, `x` and `y`
 /// share one). A step is kept when it adds triangles and leaves the pairs of
 /// categories of every targeted attribute (`labels`) within `MIX_SLACK` of
-/// what they were.
+/// what they were. Fails once the stop flag of this thread is raised.
 fn close_triangles(
     edges: Vec<(usize, usize)>,
     nodes: usize,
     target: f64,
     labels: &[&[usize]],
     rng: &mut ChaCha8Rng,
-) -> Vec<(usize, usize)> {
+) -> Result<Vec<(usize, usize)>, SynthGraphError> {
     let mut ties: HashSet<(usize, usize)> = edges.iter().copied().collect();
     let mut adjacent = vec![Vec::new(); nodes];
     for &(a, b) in &edges {
@@ -1118,14 +1494,17 @@ fn close_triangles(
         .iter()
         .map(|vs| to_f64(vs.len() * vs.len().saturating_sub(1) / 2))
         .sum();
-    let mut triangles: usize = edges
-        .iter()
-        .map(|&(a, b)| common(&adjacent, &ties, a, b))
-        .sum::<usize>()
-        / 3;
+    let stop = stop::flag();
+    // On a dense graph this first count alone takes a minute.
+    let mut triangles = 0;
+    for &(a, b) in &edges {
+        check_stop(&stop)?;
+        triangles += common(&adjacent, &ties, a, b);
+    }
+    triangles /= 3;
     let hubs: Vec<usize> = (0..nodes).filter(|&h| adjacent[h].len() >= 2).collect();
     if hubs.is_empty() {
-        return edges;
+        return Ok(edges);
     }
     // Change, per attribute, in the count of ties of each pair of categories.
     let mut moved: Vec<HashMap<(usize, usize), i64>> = vec![HashMap::new(); labels.len()];
@@ -1134,6 +1513,7 @@ fn close_triangles(
     let slack = MIX_SLACK * to_f64(edges.len());
 
     for _ in 0..REWIRE_TRIES * edges.len() {
+        check_stop(&stop)?;
         if 3.0 * to_f64(triangles) >= target * paths {
             break;
         }
@@ -1192,7 +1572,7 @@ fn close_triangles(
     }
     let mut edges: Vec<(usize, usize)> = ties.into_iter().collect();
     edges.sort_unstable();
-    edges
+    Ok(edges)
 }
 
 fn remove_tie(a: usize, b: usize, adjacent: &mut [Vec<usize>], ties: &mut HashSet<(usize, usize)>) {
@@ -1224,19 +1604,29 @@ struct Follow<'a> {
     within: Option<f64>,
     /// target share of ties per pair of categories, follower first.
     goal: Option<Vec<Vec<f64>>>,
-    /// Weight factor per pair of categories, follower first.
+    /// Weight factor per pair of categories, follower first. A `within` target needs two at
+    /// most, in one row: inside a category, then across.
     factors: Vec<Vec<f64>>,
 }
 
 impl Follow<'_> {
-    /// One round of fitting, given the expected ties `now` per pair of categories.
+    /// Row and column of a pair of categories, follower first, in [`Self::factors`].
+    fn entry(&self, u: usize, v: usize) -> (usize, usize) {
+        if self.goal.is_some() {
+            (u, v)
+        } else {
+            (0, usize::from(u != v))
+        }
+    }
+
+    /// One round of fitting, given the expected ties `now`, laid out like the factors.
     fn refit(&mut self, now: &[Vec<f64>]) {
         let total: f64 = now.iter().flatten().sum();
         if total <= 0.0 {
             return;
         }
-        let c = self.factors.len();
         if let Some(goal) = &self.goal {
+            let c = self.factors.len();
             let goal_total: f64 = goal.iter().flatten().sum();
             for i in 0..c {
                 for j in 0..c {
@@ -1248,32 +1638,31 @@ impl Follow<'_> {
                 }
             }
         } else if let Some(w) = self.within {
-            let share: f64 = (0..c).map(|i| now[i][i]).sum::<f64>() / total;
-            for (i, row) in self.factors.iter_mut().enumerate() {
-                for (j, f) in row.iter_mut().enumerate() {
-                    if i == j && share > 0.0 {
-                        *f *= w / share;
-                    } else if i != j && share < 1.0 {
-                        *f *= (1.0 - w) / (1.0 - share);
-                    }
+            let share = now[0][0] / total;
+            let ratios = [w / share, (1.0 - w) / (1.0 - share)];
+            for (f, ratio) in self.factors[0].iter_mut().zip(ratios) {
+                // Not finite when no tie is expected on that side: nothing to rescale.
+                if ratio.is_finite() {
+                    *f *= ratio;
                 }
             }
         }
-        // Renormalise by max finite factor each round so relative weights stay exact
-        // without overflowing to +inf over 30 multiplicative rounds.
-        let max_f = self
-            .factors
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|v| v.is_finite())
-            .fold(0.0_f64, f64::max);
-        if max_f > 0.0 {
-            for f in self.factors.iter_mut().flatten() {
-                if f.is_finite() {
-                    *f /= max_f;
-                } else {
+        // Each row is divided by its largest finite factor. Only the ratios inside a row
+        // matter: a follower compares its own targets. On one scale for the whole table, a row
+        // whose share is far from its out-degrees would shrink to 0 within the 30 rounds.
+        for row in &mut self.factors {
+            let max_f = row
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(0.0_f64, f64::max);
+            for f in row {
+                if !f.is_finite() {
                     *f = 1.0;
+                } else if *f > 0.0 {
+                    // A target out of reach shrinks a factor at every round. The floor keeps the
+                    // product over several attributes above 0: only a target of 0 forbids a tie.
+                    *f = (*f / max_f).max(1e-30);
                 }
             }
         }
@@ -1300,7 +1689,7 @@ fn build_directed_goal_matrix(
         .fold(0.0_f64, f64::max);
     if max_entry <= 0.0 {
         return Err(SynthGraphError::InvalidParameter(
-            "a mixing matrix names no category present in the nodes".into(),
+            "a mixing matrix has no share above 0".into(),
         ));
     }
     let mut m = vec![vec![0.0; c]; c];
@@ -1314,7 +1703,7 @@ fn build_directed_goal_matrix(
     let goal_total: f64 = m.iter().flatten().sum();
     if goal_total <= 0.0 || !goal_total.is_finite() {
         return Err(SynthGraphError::InvalidParameter(
-            "a mixing matrix names no category present in the nodes".into(),
+            "a mixing matrix has no share above 0".into(),
         ));
     }
     Ok(m)
@@ -1343,11 +1732,16 @@ fn build_directed_follows<'a>(
             .as_ref()
             .map(|matrix| build_directed_goal_matrix(names, matrix))
             .transpose()?;
+        let factors = if goal.is_some() {
+            vec![vec![1.0; c]; c]
+        } else {
+            vec![vec![1.0; c.min(2)]]
+        };
         targeted.push(Follow {
             labels: per_node,
             within: target.within,
             goal,
-            factors: vec![vec![1.0; c]; c],
+            factors,
         });
     }
     Ok(targeted)
@@ -1359,6 +1753,46 @@ struct DirectedGroupBlock {
     members: Vec<usize>,
     pop_sum: f64,
     member_dist: Option<WeightedIndex<f64>>,
+    /// Members that can be followed (popularity above 0), least popular first: in this order
+    /// the differences of `below` stay exact when a few hubs hold nearly all the popularity.
+    ranked: Vec<usize>,
+    /// Popularity of the first `i` ranked members together, for every `i`.
+    below: Vec<f64>,
+}
+
+impl DirectedGroupBlock {
+    fn new(block_id: usize, members: Vec<usize>, popularity: &[f64]) -> Self {
+        let mut ranked: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&v| popularity[v] > 0.0)
+            .collect();
+        ranked.sort_unstable_by(|&a, &b| popularity[a].total_cmp(&popularity[b]).then(a.cmp(&b)));
+        let mut below = vec![0.0];
+        let mut sum = 0.0;
+        for &v in &ranked {
+            sum += popularity[v];
+            below.push(sum);
+        }
+        Self {
+            block_id,
+            pop_sum: members.iter().map(|&v| popularity[v]).sum(),
+            member_dist: WeightedIndex::new(members.iter().map(|&v| popularity[v])).ok(),
+            members,
+            ranked,
+            below,
+        }
+    }
+
+    /// Place of `v` among the ranked members.
+    fn rank(&self, v: usize, popularity: &[f64]) -> usize {
+        self.ranked.partition_point(|&w| {
+            popularity[w]
+                .total_cmp(&popularity[v])
+                .then(w.cmp(&v))
+                .is_lt()
+        })
+    }
 }
 
 /// `(block_labels, per_group_blocks)` for directed mixing IPF and sampling.
@@ -1408,14 +1842,7 @@ fn build_directed_blocks(
     for blocks_in_g in by_group_block.into_values() {
         let mut cells = Vec::with_capacity(blocks_in_g.len());
         for (block_id, members) in blocks_in_g {
-            let pop_sum: f64 = members.iter().map(|&v| popularity[v]).sum();
-            let member_dist = WeightedIndex::new(members.iter().map(|&v| popularity[v])).ok();
-            cells.push(DirectedGroupBlock {
-                block_id,
-                members,
-                pop_sum,
-                member_dist,
-            });
+            cells.push(DirectedGroupBlock::new(block_id, members, popularity));
         }
         group_blocks.push(cells);
     }
@@ -1429,7 +1856,8 @@ fn block_factor(
     dst_block: usize,
 ) -> f64 {
     targeted.iter().enumerate().fold(1.0_f64, |w, (a, t)| {
-        w * t.factors[block_labels[src_block][a]][block_labels[dst_block][a]]
+        let (i, j) = t.entry(block_labels[src_block][a], block_labels[dst_block][a]);
+        w * t.factors[i][j]
     })
 }
 
@@ -1439,58 +1867,77 @@ fn fit_directed_ipf(
     popularity: &[f64],
     wanted: &[usize],
     targeted: &mut [Follow<'_>],
-) {
+) -> Result<(), SynthGraphError> {
+    // With one `within` target, the categories a follower is not in all have the same factor
+    // and count as one: a round costs the number of cells, not its square.
+    let one_within = matches!(targeted, [t] if t.within.is_some());
+    // Block and popularity of every cell of a group.
+    let mut every: Vec<(usize, f64)> = Vec::new();
     let mut dst_w: Vec<f64> = Vec::new();
+    let stop = stop::flag();
     for _ in 0..if targeted.is_empty() { 0 } else { FIT_ROUNDS } {
         let mut now: Vec<Vec<Vec<f64>>> = targeted
             .iter()
-            .map(|t| vec![vec![0.0; t.factors.len()]; t.factors.len()])
+            .map(|t| vec![vec![0.0; t.factors[0].len()]; t.factors.len()])
             .collect();
         for cells in group_blocks {
+            every.clear();
+            every.extend(cells.iter().map(|cell| (cell.block_id, cell.pop_sum)));
+            let pop_all: f64 = every.iter().map(|cell| cell.1).sum();
             for (si, src_cell) in cells.iter().enumerate() {
+                check_stop(&stop)?;
+                // The cells to follow, and the place of `src_cell` among them.
+                let merged;
+                let (dst_cells, own) = if one_within && cells.len() > 2 {
+                    let another = every[usize::from(si == 0)].0;
+                    merged = [every[si], (another, pop_all - src_cell.pop_sum)];
+                    (merged.as_slice(), 0)
+                } else {
+                    (every.as_slice(), si)
+                };
                 dst_w.clear();
-                let mut base_z = 0.0_f64;
+                let mut others = 0.0_f64;
                 let mut self_f = 0.0_f64;
-                for (di, dst_cell) in cells.iter().enumerate() {
-                    let f =
-                        block_factor(targeted, block_labels, src_cell.block_id, dst_cell.block_id);
-                    if di == si {
+                for (di, &(dst_block, pop_sum)) in dst_cells.iter().enumerate() {
+                    let f = block_factor(targeted, block_labels, src_cell.block_id, dst_block);
+                    if di == own {
                         self_f = f;
+                    } else {
+                        others = f.mul_add(pop_sum, others);
                     }
-                    let w = f * dst_cell.pop_sum;
-                    base_z += w;
-                    dst_w.push(w);
-                }
-                if base_z <= 0.0 {
-                    continue;
+                    dst_w.push(f * pop_sum);
                 }
                 let mut scale_sum = 0.0_f64;
-                let mut self_scale_sum = 0.0_f64;
+                let mut own_ties = 0.0_f64;
                 for &u in &src_cell.members {
                     if wanted[u] == 0 {
                         continue;
                     }
-                    let z_u = self_f.mul_add(-popularity[u], base_z);
+                    // Subtracted first: a node alone in its cell must expect exactly no tie there,
+                    // or the fit raises the factor of that rounding error until all others are 0.
+                    let mates = self_f * (src_cell.pop_sum - popularity[u]);
+                    let z_u = mates + others;
                     if z_u > 0.0 {
                         let s = to_f64(wanted[u]) / z_u;
                         scale_sum += s;
-                        self_scale_sum = s.mul_add(popularity[u], self_scale_sum);
+                        own_ties = s.mul_add(mates, own_ties);
                     }
                 }
                 if scale_sum <= 0.0 {
                     continue;
                 }
-                for (di, dst_cell) in cells.iter().enumerate() {
-                    let contrib = if di == si {
-                        (self_f * scale_sum.mul_add(src_cell.pop_sum, -self_scale_sum)).max(0.0)
+                for (di, &(dst_block, _)) in dst_cells.iter().enumerate() {
+                    let contrib = if di == own {
+                        own_ties
                     } else {
                         scale_sum * dst_w[di]
                     };
                     if contrib > 0.0 {
                         for (a, mat) in now.iter_mut().enumerate() {
                             let lu = block_labels[src_cell.block_id][a];
-                            let lv = block_labels[dst_cell.block_id][a];
-                            mat[lu][lv] += contrib;
+                            let lv = block_labels[dst_block][a];
+                            let (i, j) = targeted[a].entry(lu, lv);
+                            mat[i][j] += contrib;
                         }
                     }
                 }
@@ -1500,6 +1947,7 @@ fn fit_directed_ipf(
             t.refit(now);
         }
     }
+    Ok(())
 }
 
 fn directed_ties(
@@ -1553,7 +2001,7 @@ fn directed_ties(
         &popularity,
         wanted,
         &mut targeted,
-    );
+    )?;
     sample_directed_edges(
         &group_blocks,
         &block_labels,
@@ -1565,85 +2013,73 @@ fn directed_ties(
     )
 }
 
+/// Draws the nodes `u` still has to follow, with weight `factor x popularity`.
+///
+/// The nodes already drawn, and `u` itself, cut the ranked members of the cells into runs of
+/// free nodes: a draw takes a run, then a node in it. The cost follows the number of cells and
+/// of ties of `u`, not the number of nodes.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal exact fallback sampler for dense directed nodes"
 )]
 fn sample_node_remaining_exact(
     u: usize,
+    si: usize,
     want: usize,
     cells: &[DirectedGroupBlock],
     factors: &[f64],
     popularity: &[f64],
-    picked: &mut HashSet<usize>,
+    picked: &mut HashMap<usize, usize>,
     edges: &mut Vec<(usize, usize)>,
     rng: &mut ChaCha8Rng,
 ) {
-    let mut candidates: Vec<(usize, f64)> = Vec::new();
-    let mut pending_zero: Vec<(usize, &f64)> = Vec::new();
-    let zero = 0.0_f64;
-
-    loop {
-        if picked.len() >= want {
-            return;
-        }
-        candidates.clear();
-        for (di, dst_cell) in cells.iter().enumerate() {
-            let f = factors[di];
-            if f <= 0.0 || !f.is_finite() {
-                continue;
+    let mut taken: Vec<(usize, usize)> = picked
+        .iter()
+        .map(|(&v, &di)| (di, cells[di].rank(v, popularity)))
+        .collect();
+    if popularity[u] > 0.0 {
+        taken.push((si, cells[si].rank(u, popularity)));
+    }
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    while picked.len() < want {
+        #[expect(
+            clippy::stable_sort_primitive,
+            reason = "all but the last draws are in order already, which the stable sort uses"
+        )]
+        taken.sort();
+        // The runs of free ranks: (cell, first rank, end).
+        runs.clear();
+        let mut next = taken.iter().peekable();
+        for (di, cell) in cells.iter().enumerate() {
+            let mut start = 0;
+            while let Some(&(_, rank)) = next.next_if(|t| t.0 == di) {
+                runs.push((di, start, rank));
+                start = rank + 1;
             }
-            for &v in &dst_cell.members {
-                if v != u && !picked.contains(&v) {
-                    let w = f * popularity[v];
-                    if w > 0.0 && w.is_finite() {
-                        candidates.push((v, w));
-                    }
-                }
-            }
+            runs.push((di, start, cell.ranked.len()));
         }
-        let need = want - picked.len();
-        if candidates.is_empty() {
-            return;
-        }
-        if need >= candidates.len() {
-            for &(v, _) in &candidates {
-                if picked.insert(v) {
-                    edges.push((u, v));
-                }
-            }
-            return;
-        }
-        let max_w = candidates.iter().map(|c| c.1).fold(0.0_f64, f64::max);
-        let Ok(mut dist) = WeightedIndex::new(candidates.iter().map(|c| c.1 / max_w)) else {
+        let weights = runs
+            .iter()
+            .map(|&(di, start, end)| factors[di] * (cells[di].below[end] - cells[di].below[start]));
+        let Ok(run_dist) = WeightedIndex::new(weights) else {
             return;
         };
-        pending_zero.clear();
+        // A node drawn since the last cut is a miss; after a few, cut the runs again. The first
+        // draw after a cut is always a new node.
         let mut misses = 0usize;
-        let mut rebuilt = false;
-        while picked.len() < want {
-            let idx = dist.sample(rng);
-            let v = candidates[idx].0;
-            if picked.insert(v) {
+        while picked.len() < want && misses < 4 {
+            let (di, start, end) = runs[run_dist.sample(rng)];
+            let cell = &cells[di];
+            let at = rng.gen_range(cell.below[start]..cell.below[end]);
+            let rank = start + cell.below[start..end].partition_point(|&b| b <= at) - 1;
+            let v = cell.ranked[rank];
+            if picked.insert(v, di).is_none() {
                 edges.push((u, v));
-                pending_zero.push((idx, &zero));
+                taken.push((di, rank));
                 misses = 0;
             } else {
                 misses += 1;
-                if misses >= 4 {
-                    pending_zero.sort_unstable_by_key(|&(i, _)| i);
-                    pending_zero.dedup_by_key(|(i, _)| *i);
-                    if dist.update_weights(&pending_zero).is_err() {
-                        rebuilt = true;
-                        break;
-                    }
-                    pending_zero.clear();
-                    misses = 0;
-                }
             }
-        }
-        if !rebuilt {
-            return;
         }
     }
 }
@@ -1660,8 +2096,8 @@ fn sample_directed_for_node(
     cells: &[DirectedGroupBlock],
     factors: &[f64],
     popularity: &[f64],
-    block_weights: &mut Vec<f64>,
-    picked: &mut HashSet<usize>,
+    block_dist: Option<&WeightedIndex<f64>>,
+    picked: &mut HashMap<usize, usize>,
     edges: &mut Vec<(usize, usize)>,
     rng: &mut ChaCha8Rng,
 ) {
@@ -1679,29 +2115,7 @@ fn sample_directed_for_node(
         return;
     }
 
-    block_weights.clear();
-    for (di, dst_cell) in cells.iter().enumerate() {
-        let w = if di == si {
-            let has_other_pos = dst_cell.members.len() > 1
-                && dst_cell.pop_sum > 0.0
-                && (dst_cell.pop_sum > popularity[u]
-                    || dst_cell
-                        .members
-                        .iter()
-                        .any(|&v| v != u && popularity[v] > 0.0));
-            if has_other_pos {
-                // Keep full `pop_sum` so rejecting `v == u` on `member_dist`
-                // produces exact target weight `factors[di] * popularity[v]`.
-                factors[di] * dst_cell.pop_sum
-            } else {
-                0.0
-            }
-        } else {
-            factors[di] * dst_cell.pop_sum
-        };
-        block_weights.push(if w.is_finite() && w > 0.0 { w } else { 0.0 });
-    }
-    let Ok(block_dist) = WeightedIndex::new(&*block_weights) else {
+    let Some(block_dist) = block_dist else {
         return;
     };
 
@@ -1711,7 +2125,7 @@ fn sample_directed_for_node(
         let di = block_dist.sample(rng);
         let picked_ok = cells[di].member_dist.as_ref().is_some_and(|member_dist| {
             let v = cells[di].members[member_dist.sample(rng)];
-            if v != u && picked.insert(v) {
+            if v != u && picked.insert(v, di).is_none() {
                 edges.push((u, v));
                 true
             } else {
@@ -1724,7 +2138,7 @@ fn sample_directed_for_node(
             misses += 1;
             if misses >= 8 {
                 sample_node_remaining_exact(
-                    u, want, cells, factors, popularity, picked, edges, rng,
+                    u, si, want, cells, factors, popularity, picked, edges, rng,
                 );
                 break;
             }
@@ -1747,9 +2161,10 @@ fn sample_directed_edges(
             "cannot allocate {projected_edges} directed mixing edges"
         ))
     })?;
-    let mut picked: HashSet<usize> = HashSet::new();
+    // The nodes one node follows, with their cell.
+    let mut picked: HashMap<usize, usize> = HashMap::new();
     let mut factors: Vec<f64> = Vec::new();
-    let mut block_weights: Vec<f64> = Vec::new();
+    let stop = stop::flag();
 
     for cells in group_blocks {
         for (si, src_cell) in cells.iter().enumerate() {
@@ -1763,19 +2178,29 @@ fn sample_directed_edges(
                     self_f = f_clean;
                 }
                 if f_clean > 0.0 {
-                    total_avail_all += dst_cell
-                        .members
-                        .iter()
-                        .filter(|&&v| popularity[v] > 0.0)
-                        .count();
+                    total_avail_all += dst_cell.ranked.len();
                 }
                 factors.push(f_clean);
             }
             if total_avail_all == 0 {
                 continue;
             }
+            // The cell of the follower keeps its full weight: drawing the follower itself is a
+            // miss, which leaves the other weights exact. Alone in its cell, it has nobody there.
+            let alone = src_cell.members.len() == 1;
+            let block_dist = WeightedIndex::new(cells.iter().zip(&factors).enumerate().map(
+                |(di, (cell, f))| {
+                    if alone && di == si {
+                        0.0
+                    } else {
+                        f * cell.pop_sum
+                    }
+                },
+            ))
+            .ok();
 
             for &u in &src_cell.members {
+                check_stop(&stop)?;
                 let want = wanted[u];
                 if want == 0 {
                     continue;
@@ -1791,7 +2216,7 @@ fn sample_directed_edges(
                         cells,
                         &factors,
                         popularity,
-                        &mut block_weights,
+                        block_dist.as_ref(),
                         &mut picked,
                         &mut edges,
                         rng,
@@ -1829,7 +2254,8 @@ fn tie_strengths(
                 .map(|(_, bonus)| bonus)
                 .sum();
             let x = base + noise.sample(rng) + alike;
-            1.0 / (1.0 + (-x).exp())
+            // Rounding would reach the ends of the open interval.
+            (1.0 / (1.0 + (-x).exp())).clamp(f64::MIN_POSITIVE, 1.0_f64.next_down())
         })
         .collect())
 }
@@ -2082,10 +2508,9 @@ mod tests {
 
     #[test]
     fn no_node_to_average_over_means_no_mean_degree() -> Result {
-        // No node at all, then nodes that all want no tie (a degree drawn around
-        // `mean_degree` is at least 1, so that takes explicit zero degrees): the
-        // mean degrees are over nothing, so they are absent with their reason,
-        // never a made-up 0.
+        // No node at all, then nodes that are all given degree 0: the mean
+        // degrees are over nothing, so they are absent with their reason, never
+        // a made-up 0.
         for request in [
             MixingRequest {
                 nodes: 0,
@@ -2164,6 +2589,20 @@ mod tests {
         }
     }
 
+    fn matrix_target(shares: &[(&str, &str, f64)]) -> MixingTarget {
+        let mut matrix: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        for &(u, v, share) in shares {
+            matrix
+                .entry(u.to_string())
+                .or_default()
+                .insert(v.to_string(), share);
+        }
+        MixingTarget {
+            within: None,
+            matrix: Some(matrix),
+        }
+    }
+
     #[test]
     fn clustering_closes_triangles_keeping_degrees_and_mixing() -> Result {
         let n = 400;
@@ -2207,6 +2646,57 @@ mod tests {
         Ok(())
     }
 
+    /// A call can spend nearly all its time in any one of these steps.
+    #[test]
+    fn a_raised_stop_flag_ends_every_long_step() {
+        let rng = &mut seeded_rng(Some(1));
+        let (members, blocks, groups) = ([vec![0, 1]], [0; 2], [Some(0); 2]);
+        let popularity = [1.0; 2];
+        let cells = [vec![DirectedGroupBlock::new(0, vec![0, 1], &popularity)]];
+        let mut follow = [Follow {
+            labels: &blocks,
+            within: Some(1.0),
+            goal: None,
+            factors: vec![vec![1.0]],
+        }];
+        stop::set(std::sync::Arc::new(true.into()));
+        let ended = [
+            across(&[0.5; 2]).is_err(),
+            fit(&[2.0], &[vec![0]], &[vec![vec![1.0]]]).is_err(),
+            // The budgets, then (none being due there) the filling.
+            place(&[vec![2.0]], true, &members, &blocks, &[1; 2], &groups, rng).is_err(),
+            place(
+                &[vec![1e-9]],
+                true,
+                &members,
+                &blocks,
+                &[1; 2],
+                &groups,
+                rng,
+            )
+            .is_err(),
+            finish_degrees(
+                |_, _| 1.0,
+                true,
+                &blocks,
+                &[1; 2],
+                &groups,
+                unfinished_groups(&[1; 2], &groups, &[0; 2]),
+                &mut [0; 2],
+                &mut HashSet::new(),
+                &mut [vec![0.0]],
+                rng,
+            )
+            .is_err(),
+            close_triangles(vec![(0, 1), (1, 2)], 3, 1.0, &[], rng).is_err(),
+            fit_directed_ipf(&cells, &[vec![0]], &popularity, &[1; 2], &mut follow).is_err(),
+            sample_directed_edges(&cells, &[vec![0]], &popularity, &follow, &[1; 2], 2, rng)
+                .is_err(),
+        ];
+        stop::set(std::sync::Arc::default());
+        assert_eq!(ended, [true; 8]);
+    }
+
     #[test]
     fn directed_ties_follow_popularity_and_mixing() -> Result {
         let n = 1000;
@@ -2236,6 +2726,71 @@ mod tests {
         let within = graph.mixing["milieu"].within.ok_or("within")?;
         assert!((within - 0.7).abs() < 0.03, "target 0.7, got {within}");
         assert!(graph.directed && graph.clustering.transitivity.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_tiny_matrix_row_keeps_its_ties() -> Result {
+        // The ties of `c` split 1 to 3 however small its shares are. At 1e-12 the graph was empty.
+        let n = 3000;
+        for tiny in [1e-3, 1e-12, 1e-100] {
+            let request = MixingRequest {
+                nodes: n,
+                seed: Some(1),
+                attributes: milieu(n),
+                mean_degree: Some(5.0),
+                directed: true,
+                mixing: BTreeMap::from([(
+                    "milieu".to_string(),
+                    matrix_target(&[
+                        ("a", "a", 0.3),
+                        ("a", "b", 0.2),
+                        ("a", "c", 0.1),
+                        ("b", "a", 0.1),
+                        ("b", "b", 0.2),
+                        ("b", "c", 0.1),
+                        ("c", "a", tiny),
+                        ("c", "b", 3.0 * tiny),
+                    ]),
+                )]),
+                ..MixingRequest::default()
+            };
+            let edges = generate_mixing_graph(&request)?.edges;
+            assert_eq!(edges.len(), 5 * n, "row {tiny}");
+            let from_c: Vec<usize> = edges
+                .iter()
+                .filter(|(from, _)| from % 3 == 2)
+                .map(|(_, to)| to % 3)
+                .collect();
+            let to_b = to_f64(from_c.iter().filter(|&&to| to == 1).count()) / to_f64(from_c.len());
+            assert!((to_b - 0.75).abs() < 0.03, "row {tiny}: {to_b} go to b");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strengths_stay_inside_the_open_interval() -> Result {
+        for bonus in [40.0, -800.0] {
+            let request = MixingRequest {
+                nodes: 200,
+                seed: Some(1),
+                attributes: BTreeMap::from([("c".to_string(), vec!["a".to_string(); 200])]),
+                mean_degree: Some(4.0),
+                strength: Some(StrengthSpec {
+                    mean: 0.5,
+                    spread: 0.0,
+                    same: BTreeMap::from([("c".to_string(), bonus)]),
+                }),
+                ..MixingRequest::default()
+            };
+            let graph = generate_mixing_graph(&request)?;
+            let strengths = graph.strengths.ok_or("strengths")?;
+            assert!(
+                strengths.iter().all(|&s| s > 0.0 && s < 1.0),
+                "bonus {bonus}: {}",
+                strengths[0]
+            );
+        }
         Ok(())
     }
 
@@ -2274,6 +2829,501 @@ mod tests {
             "typical strength 0.4, got {apart}"
         );
         assert!(alike > apart + 0.2, "alike {alike}, apart {apart}");
+        Ok(())
+    }
+
+    fn degrees_of(nodes: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+        let mut degrees = vec![0; nodes];
+        for &(u, v) in edges {
+            degrees[u] += 1;
+            degrees[v] += 1;
+        }
+        degrees
+    }
+
+    #[test]
+    fn wanted_degrees_are_met() -> Result {
+        // 200 nodes with degrees 1 to 7: more than half of these graphs missed some.
+        for seed in 0..300 {
+            let mut rng = seeded_rng(Some(1000 + seed));
+            let mut degrees: Vec<usize> = (0..200).map(|_| rng.gen_range(1..=7)).collect();
+            if degrees.iter().sum::<usize>() % 2 == 1 {
+                degrees[0] = if degrees[0] == 7 { 6 } else { degrees[0] + 1 };
+            }
+            let graph = generate_mixing_graph(&MixingRequest {
+                nodes: 200,
+                seed: Some(seed),
+                degrees: Some(degrees.clone()),
+                ..MixingRequest::default()
+            })?;
+            assert_eq!(degrees_of(200, &graph.edges), degrees, "seed {seed}");
+            assert_eq!(graph.unmet_degrees, 0, "seed {seed}");
+        }
+        // All ties inside two categories, then a dense graph, then a few very large degrees.
+        let base = MixingRequest {
+            seed: Some(1),
+            ..MixingRequest::default()
+        };
+        let inside = MixingRequest {
+            nodes: 200,
+            attributes: BTreeMap::from([(
+                "c".to_string(),
+                (0..200).map(|i| ["a", "b"][i % 2].to_string()).collect(),
+            )]),
+            degrees: Some((0..200).map(|i| 1 + i % 7).collect()),
+            mixing: BTreeMap::from([("c".to_string(), within_target(1.0))]),
+            ..base.clone()
+        };
+        let dense = MixingRequest {
+            nodes: 20,
+            degrees: Some(vec![10; 20]),
+            ..base.clone()
+        };
+        let uneven = MixingRequest {
+            nodes: 5000,
+            mean_degree: Some(10.0),
+            degree_spread: 1.5,
+            ..base
+        };
+        for (request, ties) in [(inside, 397), (dense, 100), (uneven, 25_000)] {
+            let graph = generate_mixing_graph(&request)?;
+            assert_eq!((graph.edges.len(), graph.unmet_degrees), (ties, 0));
+            for report in graph.mixing.values() {
+                assert_eq!(report.within, Some(1.0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn degrees_that_cannot_be_met_are_counted() -> Result {
+        let request = |degrees: &[usize]| MixingRequest {
+            nodes: degrees.len(),
+            seed: Some(1),
+            degrees: Some(degrees.to_vec()),
+            ..MixingRequest::default()
+        };
+        let only_a = MixingRequest {
+            attributes: BTreeMap::from([("c".to_string(), labels(&["a", "a", "b", "b"]))]),
+            mixing: BTreeMap::from([("c".to_string(), matrix_target(&[("a", "a", 1.0)]))]),
+            ..request(&[1; 4])
+        };
+        let capped = MixingRequest {
+            max_degree: Some(2),
+            ..request(&[5; 4])
+        };
+        let no_group = MixingRequest {
+            groups: Some(vec![Some("g".into()), Some("g".into()), None]),
+            ..request(&[1; 3])
+        };
+        for (request, ties, unmet) in [
+            (request(&[3; 5]), 7, 1), // an odd sum
+            (request(&[5; 4]), 6, 4), // more than the three other nodes
+            (only_a, 1, 2),
+            (capped, 4, 0),
+            (no_group, 1, 0),
+        ] {
+            let graph = generate_mixing_graph(&request)?;
+            assert_eq!((graph.edges.len(), graph.unmet_degrees), (ties, unmet));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_that_cannot_split_a_tie_are_not_tried_again() -> Result {
+        // 40 short nodes in two blocks and 100 ties, none of which the targets allow to split.
+        let block_of: Vec<usize> = (0..240).map(|u| u % 2).collect();
+        let mut degree: Vec<usize> = (0..240).map(|u| usize::from(u >= 40)).collect();
+        let mut ties: HashSet<(usize, usize)> = (20..120).map(|i| (2 * i, 2 * i + 1)).collect();
+        let unfinished = unfinished_groups(&[1; 240], &[Some(0); 240], &degree);
+        let asked = std::cell::Cell::new(0);
+        finish_degrees(
+            |_, _| {
+                asked.set(asked.get() + 1);
+                0.0
+            },
+            true,
+            &block_of,
+            &[1; 240],
+            &[Some(0); 240],
+            unfinished,
+            &mut degree,
+            &mut ties,
+            &mut [vec![0.0; 2], vec![0.0; 2]],
+            &mut seeded_rng(Some(1)),
+        )?;
+        assert_eq!((ties.len(), degree.iter().sum::<usize>()), (100, 200));
+        // Three pairs of blocks, 100 then 200 looks, each tie in its two orders. Asking for each
+        // of the 780 pairs of nodes would use the whole budget of 11 000 looks.
+        assert_eq!(asked.get(), 3 * (100 + 200) * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn shares_that_contradict_the_degrees_are_kept() -> Result {
+        // Everyone wants six ties, but the shares give the `b` a twentieth of the tie ends.
+        // Finishing the degrees at any price left 0.04 of the ties inside `a`, for 0.9 asked.
+        for size in [100, 1000] {
+            let graph = generate_mixing_graph(&MixingRequest {
+                nodes: 1000,
+                seed: Some(1),
+                attributes: BTreeMap::from([(
+                    "c".to_string(),
+                    (0..1000).map(|i| ["a", "b"][i % 2].to_string()).collect(),
+                )]),
+                groups: Some((0..1000).map(|i| Some(format!("g{}", i / size))).collect()),
+                mean_degree: Some(6.0),
+                mixing: BTreeMap::from([(
+                    "c".to_string(),
+                    matrix_target(&[("a", "a", 0.9), ("a", "b", 0.1)]),
+                )]),
+                ..MixingRequest::default()
+            })?;
+            let within = graph.mixing["c"].within.ok_or("within")?;
+            assert!(within > 0.6, "groups of {size}: {within}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_contradictions_cost_no_ties() -> Result {
+        // `b` holds a bit more or less than the 15 % of the ends that this share needs. Some
+        // seeds lost a tenth of the ties, and went further from the target.
+        let rng = &mut seeded_rng(Some(1));
+        let request = MixingRequest {
+            nodes: 1200,
+            attributes: BTreeMap::from([(
+                "c".to_string(),
+                (0..1200)
+                    .map(|_| ["b", "a"][usize::from(rng.gen::<f64>() < 0.85)].to_string())
+                    .collect(),
+            )]),
+            groups: Some((0..1200).map(|i| Some(format!("h{}", i / 4))).collect()),
+            mean_degree: Some(2.0),
+            mixing: BTreeMap::from([("c".to_string(), within_target(0.7))]),
+            ..MixingRequest::default()
+        };
+        // Only `a` may tie, so no share can move: 60 nodes and 234 tie ends.
+        let only_a = MixingRequest {
+            nodes: 120,
+            attributes: BTreeMap::from([(
+                "c".to_string(),
+                (0..120).map(|i| ["a", "b"][i % 2].to_string()).collect(),
+            )]),
+            degrees: Some((0..120).map(|i| 1 + i / 2 % 7).collect()),
+            mixing: BTreeMap::from([("c".to_string(), matrix_target(&[("a", "a", 1.0)]))]),
+            ..MixingRequest::default()
+        };
+        for (request, least) in [(request, 1190), (only_a, 117)] {
+            for seed in 0..12 {
+                let ties = generate_mixing_graph(&MixingRequest {
+                    seed: Some(seed),
+                    ..request.clone()
+                })?;
+                let ties = ties.edges.len();
+                assert!(ties >= least, "seed {seed}: {ties} ties, {least} expected");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_groups_meet_the_degrees_before_the_shares() -> Result {
+        let rng = &mut seeded_rng(Some(2));
+        for (names, within, size, mean, ties) in [
+            // Households of six with any mix of `a` and `b`: a lone `b` who wants three ties has
+            // to tie with three `a`, whatever share of ties the whole graph should have there.
+            (vec!["a", "b"], 0.9, 6, 3.0, 1800),
+            // No graph has a share so low with four `a` for one `b`, but few degrees are missing.
+            (vec!["a", "a", "a", "a", "b"], 0.35, 6, 3.0, 1800),
+            // The person left alone in half of the households of three is not one of them.
+            (vec!["a", "a", "a", "a", "b"], 0.35, 3, 1.0, 600),
+        ] {
+            let graph = generate_mixing_graph(&MixingRequest {
+                nodes: 1200,
+                seed: Some(1),
+                attributes: BTreeMap::from([(
+                    "c".to_string(),
+                    (0..1200)
+                        .map(|_| names[rng.gen_range(0..names.len())].to_string())
+                        .collect(),
+                )]),
+                groups: Some((0..1200).map(|i| Some(format!("g{}", i / size))).collect()),
+                mean_degree: Some(mean),
+                mixing: BTreeMap::from([("c".to_string(), within_target(within))]),
+                ..MixingRequest::default()
+            })?;
+            let found = (graph.edges.len(), graph.unmet_degrees);
+            assert_eq!(found, (ties, 0), "within {within}, groups of {size}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finishing_the_degrees_stays_close_to_the_targets() -> Result {
+        // Splits that ignore the budgets, or do not count themselves in, give 0.54 or 0.55.
+        let rng = &mut seeded_rng(Some(3));
+        let graph = generate_mixing_graph(&MixingRequest {
+            nodes: 9600,
+            seed: Some(1),
+            attributes: BTreeMap::from([(
+                "c".to_string(),
+                (0..9600)
+                    .map(|_| ["a", "b"][rng.gen_range(0..2)].to_string())
+                    .collect(),
+            )]),
+            groups: Some((0..9600).map(|i| Some(format!("g{}", i / 8))).collect()),
+            mean_degree: Some(3.0),
+            mixing: BTreeMap::from([("c".to_string(), within_target(0.5))]),
+            ..MixingRequest::default()
+        })?;
+        assert_eq!(graph.unmet_degrees, 0);
+        let within = graph.mixing["c"].within.ok_or("within")?;
+        assert!((within - 0.5).abs() < 0.025, "{within}");
+        Ok(())
+    }
+
+    #[test]
+    fn extra_ties_do_not_follow_the_order_of_the_nodes() -> Result {
+        let rng = &mut seeded_rng(Some(1));
+        let request = MixingRequest {
+            nodes: 1000,
+            mean_degree: Some(1.5),
+            ..MixingRequest::default()
+        };
+        let (wanted, _) = wanted_degrees(&request, &[999; 1000], &[Some(0); 1000], rng)?;
+        let early = wanted[..500].iter().filter(|&&d| d == 2).count();
+        assert!((200..300).contains(&early), "{early} of 500");
+
+        // 200 odd groups of three: 100 of them take one more end, the others are returned.
+        let mut degrees = vec![1; 600];
+        let groups: Vec<Option<usize>> = (0..600).map(|u| Some(u / 3)).collect();
+        let leaving = even_groups(&mut degrees, &[2; 600], &groups, rng);
+        assert_eq!(leaving.len(), 100);
+        let early = leaving.iter().filter(|nodes| nodes[0] < 300).count();
+        assert!((30..70).contains(&early), "{early} of 100");
+        let graph = generate_mixing_graph(&MixingRequest {
+            nodes: 600,
+            seed: Some(1),
+            mean_degree: Some(1.0),
+            groups: Some(groups.iter().map(|g| Some(format!("{g:?}"))).collect()),
+            ..MixingRequest::default()
+        })?;
+        assert_eq!((graph.edges.len(), graph.unmet_degrees), (300, 0));
+        // Whoever takes one more end, or is left without a tie, can be any of the three.
+        for (degrees, changed) in [(degrees, 2), (degrees_of(600, &graph.edges), 0)] {
+            for place in 0..3 {
+                let there = (0..200).filter(|g| degrees[3 * g + place] == changed);
+                let there = there.count();
+                assert!(
+                    (16..60).contains(&there),
+                    "degree {changed}, place {place}: {there} of 100"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mean_degree_is_the_one_asked_for() -> Result {
+        for (mean, spread, max_degree) in [
+            (0.3, 0.0, None),
+            (1.5, 0.0, None),
+            (2.4, 0.0, None),
+            (2.5, 0.0, None),
+            (10.0, 1.5, Some(20)),
+        ] {
+            for directed in [false, true] {
+                let graph = generate_mixing_graph(&MixingRequest {
+                    nodes: 2000,
+                    seed: Some(1),
+                    mean_degree: Some(mean),
+                    degree_spread: spread,
+                    max_degree,
+                    directed,
+                    ..MixingRequest::default()
+                })?;
+                assert_eq!(graph.wanted_degree, Some(mean));
+                assert_eq!(graph.mean_degree, Some(mean), "directed {directed}");
+                if let (Some(cap), false) = (max_degree, directed) {
+                    assert!(degrees_of(2000, &graph.edges).iter().all(|&d| d <= cap));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mean_degree_is_kept_with_small_groups() -> Result {
+        let request = |sizes: &[usize], mean: f64| MixingRequest {
+            nodes: sizes.iter().sum(),
+            seed: Some(1),
+            mean_degree: Some(mean),
+            groups: Some(
+                sizes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(g, &size)| vec![Some(format!("g{g}")); size])
+                    .collect(),
+            ),
+            ..MixingRequest::default()
+        };
+        for (request, ties) in [
+            // Three ties each make 15 tie ends in a household of five: one was always lost.
+            (request(&[5; 200], 3.0), 1500),
+            // The pairs hold one tie each and the lone node none: the large group makes up for
+            // the pairs, and the lone node does not count.
+            (request(&[16, 2, 2, 1], 4.0), 40),
+            // No graph of three nodes has the degrees 2, 0, 0 or 2, 2, 0.
+            (request(&[3; 2000], 0.2), 600),
+            (request(&[3; 2000], 1.8), 5400),
+        ] {
+            let graph = generate_mixing_graph(&request)?;
+            assert_eq!((graph.edges.len(), graph.unmet_degrees), (ties, 0));
+            assert_eq!(graph.mean_degree, request.mean_degree);
+        }
+        // Two odd groups of five, at most three ties each: only one of them can take one more.
+        let groups: Vec<Option<usize>> = (0..10).map(|u| Some(u / 5)).collect();
+        let orders = [
+            ([3, 3, 3, 3, 3, 3, 3, 3, 2, 2], 0, [15, 14]),
+            ([3, 3, 3, 2, 2, 3, 3, 3, 3, 3], 5, [14, 15]),
+        ];
+        for (seed, (mut degrees, full, sums)) in (0..20).zip(orders.into_iter().cycle()) {
+            let rng = &mut seeded_rng(Some(seed));
+            let leaving = even_groups(&mut degrees, &[3; 10], &groups, rng);
+            assert_eq!(leaving, [Vec::from_iter(full..full + 5)], "seed {seed}");
+            let found = [&degrees[..5], &degrees[5..]].map(|group| group.iter().sum::<usize>());
+            assert_eq!(found, sums, "seed {seed}");
+        }
+        // Two full groups of three: either of the two pairs with free places takes their ends.
+        let groups = [0, 0, 0, 1, 1, 1, 2, 2, 3, 3].map(Some);
+        let taking: HashSet<usize> = (0..20)
+            .filter_map(|seed| {
+                let mut degrees = [1, 1, 1, 1, 1, 1, 0, 0, 0, 0];
+                even_groups(&mut degrees, &[1; 10], &groups, &mut seeded_rng(Some(seed)));
+                degrees[6..].iter().position(|&d| d == 1)
+            })
+            .collect();
+        assert_eq!(taking, HashSet::from([0, 2]));
+        // One tie each at most: a group of three has one tie, and the large group must make up
+        // for the people left alone, whether its own number of ends is odd or even.
+        for seed in 0..20 {
+            for (sizes, mean, ties) in [
+                ([3, 3, 3, 3, 10], 9.0 / 11.0, 9),
+                ([3, 3, 3, 3, 11], 18.0 / 23.0, 9),
+            ] {
+                let graph = generate_mixing_graph(&MixingRequest {
+                    seed: Some(seed),
+                    max_degree: Some(1),
+                    ..request(&sizes, mean)
+                })?;
+                let found = (graph.edges.len(), graph.unmet_degrees);
+                assert_eq!(found, (ties, 0), "seed {seed}, {sizes:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whoever_has_no_partner_is_the_one_left_alone() -> Result {
+        // Households of three who only tie alike: two of them always can.
+        let rng = &mut seeded_rng(Some(7));
+        let graph = generate_mixing_graph(&MixingRequest {
+            nodes: 3000,
+            seed: Some(1),
+            attributes: BTreeMap::from([(
+                "sex".to_string(),
+                (0..3000)
+                    .map(|_| ["f", "m"][rng.gen_range(0..2)].to_string())
+                    .collect(),
+            )]),
+            groups: Some((0..3000).map(|i| Some(format!("h{}", i / 3))).collect()),
+            mean_degree: Some(1.0),
+            mixing: BTreeMap::from([("sex".to_string(), within_target(1.0))]),
+            ..MixingRequest::default()
+        })?;
+        let tied: HashSet<usize> = graph.edges.iter().map(|&(a, _)| a / 3).collect();
+        assert_eq!(tied.len(), 1000);
+        assert_eq!(graph.mixing["sex"].within, Some(1.0));
+        Ok(())
+    }
+
+    #[test]
+    fn odd_groups_that_nobody_can_help_keep_their_ties() -> Result {
+        // One tie each in households of three: every one has room for its couple, and leaves one
+        // person out. Lowering a degree there takes the couple away when it falls on the `f`.
+        let graph = generate_mixing_graph(&MixingRequest {
+            nodes: 900,
+            seed: Some(1),
+            attributes: BTreeMap::from([(
+                "sex".to_string(),
+                (0..900)
+                    .map(|i| ["f", "m", "m"][i % 3].to_string())
+                    .collect(),
+            )]),
+            groups: Some((0..900).map(|i| Some(format!("h{}", i / 3))).collect()),
+            mean_degree: Some(1.0),
+            max_degree: Some(1),
+            mixing: BTreeMap::from([("sex".to_string(), within_target(0.0))]),
+            ..MixingRequest::default()
+        })?;
+        assert_eq!((graph.edges.len(), graph.unmet_degrees), (300, 300));
+        Ok(())
+    }
+
+    #[test]
+    fn a_mean_degree_above_the_limits_is_refused() -> Result {
+        let request = |nodes: usize, mean: f64, max_degree: Option<usize>| MixingRequest {
+            nodes,
+            seed: Some(1),
+            mean_degree: Some(mean),
+            max_degree,
+            ..MixingRequest::default()
+        };
+        for (refused, highest) in [
+            (request(50, 21.0, Some(20)), "above 20,"),
+            (request(5, 10.0, None), "above 4,"),
+        ] {
+            let error = generate_mixing_graph(&refused)
+                .err()
+                .ok_or("accepted")?
+                .to_string();
+            assert!(error.contains(highest), "{error}");
+        }
+        let complete = generate_mixing_graph(&request(5, 4.0, None))?;
+        assert_eq!(complete.edges.len(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn a_matrix_category_no_node_has_is_refused() -> Result {
+        let request = |directed: bool, shares: &[(&str, &str, f64)]| MixingRequest {
+            nodes: 2000,
+            seed: Some(1),
+            attributes: BTreeMap::from([(
+                "c".to_string(),
+                (0..2000).map(|i| ["a", "b"][i % 2].to_string()).collect(),
+            )]),
+            mean_degree: Some(6.0),
+            directed,
+            mixing: BTreeMap::from([("c".to_string(), matrix_target(shares))]),
+            ..MixingRequest::default()
+        };
+        for (directed, ties) in [(false, 6000), (true, 12_000)] {
+            // `B` for `b`: half the ties were missing and the target was reported as reached.
+            let misspelt = request(directed, &[("a", "a", 0.5), ("B", "B", 0.5)]);
+            let error = generate_mixing_graph(&misspelt)
+                .err()
+                .ok_or("accepted")?
+                .to_string();
+            assert!(error.contains("'B'") && error.contains("a, b"), "{error}");
+            // A share of 0 asks for nothing, so any category can have one.
+            let absent = request(
+                directed,
+                &[("a", "a", 0.5), ("b", "b", 0.5), ("b", "Z", 0.0)],
+            );
+            assert_eq!(generate_mixing_graph(&absent)?.edges.len(), ties);
+        }
         Ok(())
     }
 
@@ -2358,23 +3408,13 @@ mod tests {
         // when node 0 itself is a high-popularity hub (popularity[0] == 9.0).
         for pop0 in [1.0_f64, 9.0_f64] {
             let popularity = [pop0, 1.0, 1.0, 1.0];
-            let cells = vec![
-                DirectedGroupBlock {
-                    block_id: 0,
-                    members: vec![0, 1],
-                    pop_sum: pop0 + 1.0,
-                    member_dist: WeightedIndex::new([pop0, 1.0]).ok(),
-                },
-                DirectedGroupBlock {
-                    block_id: 1,
-                    members: vec![2, 3],
-                    pop_sum: 2.0,
-                    member_dist: WeightedIndex::new([1.0, 1.0]).ok(),
-                },
+            let cells = [
+                DirectedGroupBlock::new(0, vec![0, 1], &popularity),
+                DirectedGroupBlock::new(1, vec![2, 3], &popularity),
             ];
             let factors = [1.0, 1.0];
-            let mut block_weights = Vec::new();
-            let mut picked = HashSet::new();
+            let block_dist = WeightedIndex::new([pop0 + 1.0, 2.0]).ok();
+            let mut picked = HashMap::new();
             let mut edges = Vec::new();
             let mut rng = seeded_rng(Some(42));
             let trials = 6_000usize;
@@ -2389,7 +3429,7 @@ mod tests {
                     &cells,
                     &factors,
                     &popularity,
-                    &mut block_weights,
+                    block_dist.as_ref(),
                     &mut picked,
                     &mut edges,
                     &mut rng,
@@ -2405,5 +3445,165 @@ mod tests {
                 "pop0={pop0}: own-block probability {p_own} drifted from exact 1/3"
             );
         }
+    }
+
+    #[test]
+    fn remaining_draws_follow_the_weights() {
+        // Node 0 follows 3 of the 7 others. The expected chances of being followed come from
+        // the 210 ordered draws without repeat, each node weighing `factor x popularity`.
+        let popularity = [0.5, 1.0, 0.01, 0.2, 0.9, 0.001, 0.3, 0.05];
+        let expected = [0.0, 0.9971, 0.0981, 0.3761, 0.8841, 0.0020, 0.5446, 0.0981];
+        let cells = [
+            DirectedGroupBlock::new(0, vec![0, 1, 2], &popularity),
+            DirectedGroupBlock::new(1, vec![3, 4, 5, 6, 7], &popularity),
+        ];
+        let mut rng = seeded_rng(Some(42));
+        let trials = 20_000usize;
+        let mut followed = [0usize; 8];
+        for _ in 0..trials {
+            let mut picked = HashMap::new();
+            let mut edges = Vec::new();
+            sample_node_remaining_exact(
+                0,
+                0,
+                3,
+                &cells,
+                &[1.0, 0.2],
+                &popularity,
+                &mut picked,
+                &mut edges,
+                &mut rng,
+            );
+            assert_eq!((picked.len(), edges.len()), (3, 3));
+            for (_, v) in edges {
+                followed[v] += 1;
+            }
+        }
+        for (v, (&count, chance)) in followed.iter().zip(expected).enumerate() {
+            let got = to_f64(count) / to_f64(trials);
+            assert!((got - chance).abs() < 0.015, "node {v}: {got} for {chance}");
+        }
+    }
+
+    #[test]
+    fn very_uneven_popularities_still_give_every_tie() -> Result {
+        // Each node follows 10 of the 11 others. The popularities are so far apart that the
+        // rounding of one hides the others: half of these seeds used to loop for ever.
+        for seed in 0..20 {
+            let graph = generate_mixing_graph(&MixingRequest {
+                nodes: 12,
+                seed: Some(seed),
+                mean_degree: Some(10.0),
+                directed: true,
+                popularity_spread: 40.0,
+                ..MixingRequest::default()
+            })?;
+            assert_eq!((graph.edges.len(), graph.unmet_degrees), (120, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn within_targets_near_one_keep_the_ties_of_isolated_nodes() -> Result {
+        // In groups of five with nine combinations of categories, most nodes share theirs with
+        // nobody. The factor of the other combinations reached 0, and they followed nobody.
+        let rng = &mut seeded_rng(Some(3));
+        let mut column = || -> Vec<String> {
+            (0..1000)
+                .map(|_| ["a", "b", "c"][rng.gen_range(0..3)].to_string())
+                .collect()
+        };
+        let mut request = MixingRequest {
+            nodes: 1000,
+            seed: Some(1),
+            attributes: BTreeMap::from([("c".to_string(), column()), ("d".to_string(), column())]),
+            groups: Some((0..1000).map(|i| Some(format!("g{}", i / 5))).collect()),
+            degrees: Some(vec![2; 1000]),
+            directed: true,
+            ..MixingRequest::default()
+        };
+        for within in [0.999_999, 1.0] {
+            request.mixing = ["c", "d"]
+                .map(|name| (name.to_string(), within_target(within)))
+                .into();
+            let graph = generate_mixing_graph(&request)?;
+            if within < 1.0 {
+                assert_eq!((graph.edges.len(), graph.unmet_degrees), (2000, 0));
+            } else {
+                // Exactly 1 still forbids every other tie.
+                assert_eq!(graph.mixing["c"].within, Some(1.0));
+                assert_eq!(graph.mixing["d"].within, Some(1.0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_alone_in_its_category_keeps_its_ties() -> Result {
+        // `x` can follow nobody of its own category, whatever share the matrix gives it. With
+        // the rounding error of an empty share instead of 0, it followed nobody at all.
+        let n = 20;
+        for seed in 0..20 {
+            let graph = generate_mixing_graph(&MixingRequest {
+                nodes: n,
+                seed: Some(seed),
+                attributes: BTreeMap::from([(
+                    "c".to_string(),
+                    (0..n)
+                        .map(|i| if i == 0 { "x" } else { ["a", "b"][i % 2] }.to_string())
+                        .collect(),
+                )]),
+                mean_degree: Some(4.0),
+                directed: true,
+                popularity_spread: 1.0,
+                mixing: BTreeMap::from([(
+                    "c".to_string(),
+                    matrix_target(&[
+                        ("x", "x", 1.0),
+                        ("x", "a", 1.0),
+                        ("x", "b", 1.0),
+                        ("a", "x", 1.0),
+                        ("a", "a", 1.0),
+                        ("a", "b", 1.0),
+                        ("b", "x", 1.0),
+                        ("b", "a", 1.0),
+                        ("b", "b", 1.0),
+                    ]),
+                )]),
+                ..MixingRequest::default()
+            })?;
+            assert_eq!((graph.edges.len(), graph.unmet_degrees), (4 * n, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn categories_counted_as_one_give_the_same_fit() -> Result {
+        // A second target on an attribute with a single category changes nothing, but it makes
+        // the fit go through every pair of categories.
+        let n = 2000;
+        let alone = MixingRequest {
+            nodes: n,
+            seed: Some(1),
+            attributes: BTreeMap::from([
+                (
+                    "c".to_string(),
+                    (0..n).map(|i| format!("c{}", i * i / 40_000)).collect(),
+                ),
+                ("one".to_string(), vec!["x".to_string(); n]),
+            ]),
+            mean_degree: Some(5.0),
+            directed: true,
+            popularity_spread: 1.0,
+            mixing: BTreeMap::from([("c".to_string(), within_target(0.4))]),
+            ..MixingRequest::default()
+        };
+        let mut both = alone.clone();
+        both.mixing.insert("one".to_string(), within_target(1.0));
+        let graph = generate_mixing_graph(&alone)?;
+        assert_eq!(graph.edges, generate_mixing_graph(&both)?.edges);
+        let within = graph.mixing["c"].within.ok_or("within")?;
+        assert!((within - 0.4).abs() < 0.03, "target 0.4, got {within}");
+        Ok(())
     }
 }

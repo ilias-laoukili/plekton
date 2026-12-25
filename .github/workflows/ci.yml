@@ -58,6 +58,10 @@ jobs:
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # shortcut: Rust 1.101.0 crashes on the `numpy` crate on Windows (rust-lang/rust#164207),
+      # go back to stable once a fixed release is out. The variable outranks rust-toolchain.toml.
+      RUSTUP_TOOLCHAIN: ${{ matrix.os == 'windows-latest' && '1.100.1' || 'stable' }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +71,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -134,11 +138,14 @@ jobs:
   numpy-min:
     name: NumPy 1.24 (windows-latest, Python 3.11)
     runs-on: windows-latest
+    env:
+      # Same Windows compiler crash as in the `python` job.
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:

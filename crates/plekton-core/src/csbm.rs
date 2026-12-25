@@ -9,7 +9,10 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Exp, Normal, Uniform};
 
 use crate::{
-    sampling::{check_size, compute_dc_theta, edge_homophily, seeded_rng, DegreeCorrection},
+    sampling::{
+        block_edge_probs, check_size, compute_dc_theta, edge_homophily, seeded_rng,
+        DegreeCorrection,
+    },
     types::CsbmCoreResult,
     SynthGraphError,
 };
@@ -43,9 +46,11 @@ pub struct CsbmConfig<'a> {
     pub n_nodes: usize,
     /// Number of communities / blocks (`1..=n_nodes`).
     pub n_communities: usize,
-    /// Target edge homophily in `[0, 1]`.
+    /// Target edge homophily in `[0, 1]`. Without effect when pairs exist on one side
+    /// only (one community, or communities of one node).
     pub homophily: f64,
-    /// Target average degree (`>= 0`, finite).
+    /// Target average degree (`>= 0`, finite). Refused when the communities are too
+    /// small to reach it.
     pub avg_degree: f64,
     /// Node feature dimension (`> 0`).
     pub feat_dim: usize,
@@ -57,7 +62,8 @@ pub struct CsbmConfig<'a> {
     pub class_weights: Option<&'a [f64]>,
     /// Optional DC-SBM Pareto exponent `γ > 2` for heavy-tailed degrees.
     pub theta_exponent: Option<f64>,
-    /// Triangle-closing probability per sampled edge in `[0, 1]`.
+    /// Triangle-closing probability per sampled edge in `[0, 1]`. It adds edges, so the
+    /// mean degree exceeds `avg_degree`.
     pub p_triangle: f64,
     /// Per-node feature label-noise probability in `[0, 1]`.
     pub feat_noise_ratio: f64,
@@ -278,6 +284,21 @@ fn generate_node_features(
     rng: &mut ChaCha8Rng,
 ) -> Result<Vec<f32>, SynthGraphError> {
     let feat_dim = config.feat_dim;
+    // Checked first: the centroids are no longer than the features (n_communities <= n_nodes).
+    let x_len = config.n_nodes.checked_mul(feat_dim).ok_or_else(|| {
+        SynthGraphError::Feature(format!(
+            "n_nodes ({}) * feat_dim ({feat_dim}) overflows usize",
+            config.n_nodes
+        ))
+    })?;
+    if x_len > crate::sampling::MAX_FEATURE_FLOATS {
+        return Err(SynthGraphError::InvalidParameter(format!(
+            "feature buffer size n_nodes ({}) * feat_dim ({feat_dim}) = {x_len} exceeds MAX_FEATURE_FLOATS ({})",
+            config.n_nodes,
+            crate::sampling::MAX_FEATURE_FLOATS
+        )));
+    }
+
     // Use caller-supplied centroids or generate `N(0, 1/√feat_dim)` defaults.
     let owned_centroids: Vec<f64>;
     let centroids: &[f64] = if let Some(supplied) = config.centroids_override {
@@ -312,19 +333,6 @@ fn generate_node_features(
         None => None,
     };
 
-    let x_len = config.n_nodes.checked_mul(feat_dim).ok_or_else(|| {
-        SynthGraphError::Feature(format!(
-            "n_nodes ({}) * feat_dim ({feat_dim}) overflows usize",
-            config.n_nodes
-        ))
-    })?;
-    if x_len > crate::sampling::MAX_FEATURE_FLOATS {
-        return Err(SynthGraphError::InvalidParameter(format!(
-            "feature buffer size n_nodes ({}) * feat_dim ({feat_dim}) = {x_len} exceeds MAX_FEATURE_FLOATS ({})",
-            config.n_nodes,
-            crate::sampling::MAX_FEATURE_FLOATS
-        )));
-    }
     let mut x_flat: Vec<f32> = Vec::new();
     x_flat.try_reserve(x_len).map_err(|_| {
         SynthGraphError::GenerationFailed(format!("cannot allocate {x_len} feature floats"))
@@ -789,12 +797,11 @@ fn sample_csbm_edges(
         block_nodes[community].push(node_idx);
     }
 
-    let (p_in, p_out) = if let (Some(p_in), Some(p_out)) =
-        (config.p_in_override, config.p_out_override)
-    {
-        (p_in, p_out)
-    } else {
-        crate::sampling::block_edge_probs(block_sizes, n_nodes, config.homophily, config.avg_degree)
+    let (p_in, p_out) = match (config.p_in_override, config.p_out_override) {
+        (Some(p_in), Some(p_out)) => (p_in, p_out),
+        // The matrix holds every probability; the two scalars are not read.
+        _ if config.b_matrix.is_some() => (0.0, 0.0),
+        _ => block_edge_probs(block_sizes, n_nodes, config.homophily, config.avg_degree)?,
     };
 
     let correction = config
@@ -822,10 +829,11 @@ fn sample_csbm_edges(
         use_dc,
         intra_only,
         |block_a, block_b| {
-            config.b_matrix.map_or_else(
-                || if block_a == block_b { p_in } else { p_out },
-                |bm| bm[block_a * n_communities + block_b],
-            )
+            config
+                .b_matrix
+                .map_or(if block_a == block_b { p_in } else { p_out }, |bm| {
+                    bm[block_a * n_communities + block_b]
+                })
         },
         rng,
         &mut edges,

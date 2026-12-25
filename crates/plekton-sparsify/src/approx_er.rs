@@ -25,7 +25,9 @@
 //! orthogonally onto `range(L_w)` by subtracting each connected component's mean.
 //! Because no global ridge shift is added, every connected component is solved
 //! independently to its exact pseudoinverse `L_w⁺`, preserving scale equivariance
-//! across arbitrary weight dynamic ranges.
+//! across arbitrary weight dynamic ranges. Inside one component, double precision
+//! resolves weight ratios up to about `1e10`, or `1e8` with 100 000 nodes; a
+//! resistance that a wider range spoils is usually reported as not converged.
 //!
 //! ## Cost
 //!
@@ -48,7 +50,7 @@
 //! implementation of the method) gives different scores, each approximating the
 //! same `R_eff` within the JL error bound.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use plekton_metrics::count_to_f64;
 use rand::SeedableRng;
@@ -88,7 +90,9 @@ pub struct ApproxErConfig {
     pub seed: u64,
     /// Maximum conjugate-gradient iterations per column solve. Default `500`.
     pub max_cg_iters: usize,
-    /// CG convergence tolerance on the residual L2 norm. Default `1e-6`.
+    /// CG convergence tolerance on the residual L2 norm, relative to the right-hand
+    /// side. Default `1e-6`. The solver goes below it when weights are unequal, or the
+    /// graph very large, so as not to miss a weak link.
     pub cg_tol: f64,
     /// Optional cap on the JL dimension `k`. `None` uses the formula's `k`
     /// unchanged; `Some(cap)` bounds `k ≤ cap` so the method stays
@@ -128,11 +132,14 @@ fn jl_dimension(n_nodes: usize, config: &ApproxErConfig) -> usize {
 /// solves inside [`approx_er_scores_weighted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApproxErDiagnostics {
-    /// `true` iff every projected column solve met the relative residual
-    /// tolerance `‖r_k‖₂ ≤ cg_tol · ‖b‖₂` within `max_cg_iters`.
+    /// `true` iff every projected column solve reached its target within
+    /// `max_cg_iters`, and its recomputed residual is at most twice that target. The
+    /// target is `cg_tol · ‖b‖₂`, or lower not to miss a weak link. Usually
+    /// `false` too when the weights of a component span more than double precision
+    /// can resolve (see the [module](self) documentation). The test is cautious:
+    /// scores can be good when it is `false`.
     pub converged: bool,
-    /// Number of projected column solves that reached `max_cg_iters` without
-    /// satisfying the relative tolerance.
+    /// Number of projected column solves that missed their target.
     pub unconverged_cols: usize,
     /// Largest CG iteration count reached by any column solve.
     pub max_iters_reached: usize,
@@ -263,8 +270,9 @@ fn solve_approx_er_raw(
     let unconverged_cols = AtomicUsize::new(0);
     let max_iters_reached = AtomicUsize::new(0);
 
+    let stop = plekton_metrics::stop::flag();
     let mut start = 0usize;
-    while start < k {
+    while start < k && !stop.load(Ordering::Relaxed) {
         let cols = (k - start).min(batch_cap);
         let active = &mut batch[..cols * n_nodes];
         fill_projection_batch(
@@ -284,6 +292,7 @@ fn solve_approx_er_raw(
             config,
             &unconverged_cols,
             &max_iters_reached,
+            &stop,
         );
 
         if track_trace {
@@ -293,7 +302,8 @@ fn solve_approx_er_raw(
         start += cols;
     }
 
-    let unconverged = unconverged_cols.into_inner();
+    // Columns that a raised stop flag left unsolved count as unconverged.
+    let unconverged = unconverged_cols.into_inner() + (k - start);
     let diagnostics = ApproxErDiagnostics {
         converged: unconverged == 0,
         unconverged_cols: unconverged,
@@ -533,9 +543,30 @@ struct WeightedLaplacian {
     comp_members: Vec<usize>,
     comp_offsets: Vec<usize>,
     resistance_floor: f64,
+    /// See [`weakest_link`].
+    weakest_link: f64,
+    /// `√(1 / (n · vol))`, with `vol` the sum of degrees.
+    unit_share: f64,
 }
 
 impl WeightedLaplacian {
+    /// Relative residual to aim at when the caller asks for `tol`.
+    ///
+    /// When a link of weight `w` joins two halves of the graph, the current that crosses it
+    /// is about `2 · √w · unit_share` of `‖b‖`: a solve that stops above that misses the
+    /// link. The target therefore follows `√w`, which solves a weak link as well as `tol`
+    /// solves a unit one. Two bounds complete it. Half a percent of that current is accurate
+    /// enough. And on graphs so large that the default `tol` of `1e-6` would miss a unit
+    /// link, the target goes down with `unit_share`, to a tenth of that current.
+    fn target(&self, tol: f64) -> f64 {
+        if self.weakest_link < f64::EPSILON * f64::EPSILON {
+            // Rounding erases such a link from the system: no residual can resolve it.
+            return 0.0;
+        }
+        let unit_target = (0.01 * self.unit_share).max(tol * (2e5 * self.unit_share).min(1.0));
+        tol.min(self.weakest_link.sqrt() * unit_target)
+    }
+
     /// Orthogonally project `v` onto `range(L_w)` by subtracting each non-trivial
     /// connected component's mean.
     fn project_range(&self, v: &mut [f64]) {
@@ -548,11 +579,42 @@ impl WeightedLaplacian {
             }
         }
     }
+
+    /// `out = L_w x`.
+    #[allow(
+        clippy::suboptimal_flops,
+        reason = "plain mul+add (no FMA) keeps PCG rounding identical across platforms"
+    )]
+    fn matvec(&self, x: &[f64], out: &mut [f64]) {
+        for i in 0..x.len() {
+            let neighbour_sum: f64 = self.neighbours[i].iter().map(|&(j, w)| w * x[j]).sum();
+            out[i] = self.degree[i] * x[i] - neighbour_sum;
+        }
+    }
+
+    /// `‖b − L_w x‖₂` over `range(L_w)`, computed in `buffer`.
+    fn residual_norm(&self, x: &[f64], b: &[f64], buffer: &mut [f64]) -> f64 {
+        self.matvec(x, buffer);
+        for (out, &rhs) in buffer.iter_mut().zip(b) {
+            *out = rhs - *out;
+        }
+        self.project_range(buffer);
+        buffer.iter().map(|r| r * r).sum::<f64>().sqrt()
+    }
+}
+
+/// The weakest edge of a maximum-weight spanning tree. An edge weaker still is bypassed by
+/// stronger ones, which set its resistance.
+fn weakest_link(n_nodes: usize, edges: &[(usize, usize)], weights: &[f64]) -> f64 {
+    let mut in_tree = vec![false; edges.len()];
+    crate::restore_forest(n_nodes, edges, weights, &mut in_tree);
+    let tree = weights.iter().zip(in_tree).filter(|(_, kept)| *kept);
+    tree.fold(1.0, |least, (&weight, _)| least.min(weight))
 }
 
 /// Build weighted adjacency, weighted degree vector, Jacobi inverse diagonal,
 /// CSR connected components for nullspace projection, and scale-equivariant
-/// resistance floor (ignoring self-loops).
+/// resistance floor (ignoring self-loops). `weights` are at most 1.
 fn build_weighted_laplacian(
     n_nodes: usize,
     edges: &[(usize, usize)],
@@ -602,6 +664,8 @@ fn build_weighted_laplacian(
         }
         comp_offsets.push(comp_members.len());
     }
+    let volume: f64 = degree.iter().sum();
+    let unit_share = (1.0 / (count_to_f64(comp_members.len()) * volume)).sqrt();
 
     WeightedLaplacian {
         neighbours,
@@ -610,6 +674,8 @@ fn build_weighted_laplacian(
         comp_members,
         comp_offsets,
         resistance_floor,
+        weakest_link: weights.map_or(1.0, |ws| weakest_link(n_nodes, edges, ws)),
+        unit_share,
     }
 }
 
@@ -711,6 +777,7 @@ fn solve_projection_batch(
     config: &ApproxErConfig,
     unconverged_cols: &AtomicUsize,
     max_iters_reached: &AtomicUsize,
+    stop: &AtomicBool,
 ) {
     match plan {
         LaplacianPlan::Multi(mc) => {
@@ -724,6 +791,7 @@ fn solve_projection_batch(
                         config.cg_tol,
                         scratch,
                         local_b,
+                        stop,
                     );
                     if !converged {
                         unconverged_cols.fetch_add(1, Ordering::Relaxed);
@@ -736,8 +804,14 @@ fn solve_projection_batch(
             active.par_chunks_mut(n_nodes).for_each_init(
                 || CgScratch::new(n_nodes),
                 |scratch, column| {
-                    let (iters, converged) =
-                        pcg_jacobi_into(lap, column, config.max_cg_iters, config.cg_tol, scratch);
+                    let (iters, converged) = pcg_jacobi_into(
+                        lap,
+                        column,
+                        config.max_cg_iters,
+                        config.cg_tol,
+                        scratch,
+                        stop,
+                    );
                     if !converged {
                         unconverged_cols.fetch_add(1, Ordering::Relaxed);
                     }
@@ -755,6 +829,7 @@ fn solve_components_into(
     tol: f64,
     scratch: &mut CgScratch,
     local_b: &mut [f64],
+    stop: &AtomicBool,
 ) -> (usize, bool) {
     let mut max_it = 0usize;
     let mut all_conv = true;
@@ -763,8 +838,14 @@ fn solve_components_into(
         for (local_i, &u) in nodes.iter().enumerate() {
             local_b[local_i] = column[u];
         }
-        let (iters, conv) =
-            pcg_jacobi_into(&mc.laps[cid], &mut local_b[..n_c], max_iters, tol, scratch);
+        let (iters, conv) = pcg_jacobi_into(
+            &mc.laps[cid],
+            &mut local_b[..n_c],
+            max_iters,
+            tol,
+            scratch,
+            stop,
+        );
         max_it = max_it.max(iters);
         all_conv &= conv;
         for (local_i, &u) in nodes.iter().enumerate() {
@@ -867,6 +948,7 @@ fn accumulate_edge_scores(
 /// Per-thread scratch buffers for [`pcg_jacobi_into`].
 struct CgScratch {
     x: Vec<f64>,
+    loose_x: Vec<f64>,
     residual: Vec<f64>,
     precond: Vec<f64>,
     direction: Vec<f64>,
@@ -877,6 +959,7 @@ impl CgScratch {
     fn new(n: usize) -> Self {
         Self {
             x: vec![0.0; n],
+            loose_x: vec![0.0; n],
             residual: vec![0.0; n],
             precond: vec![0.0; n],
             direction: vec![0.0; n],
@@ -889,8 +972,10 @@ impl CgScratch {
 /// `x = L_w^+ b` by nullspace-projected Jacobi-preconditioned conjugate
 /// gradient, writing `x` back into `b`.
 ///
-/// Returns `(iterations_used, converged)` where convergence is checked against
-/// the relative L2 residual `‖r‖₂ ≤ tol · ‖b‖₂`.
+/// Returns `(iterations_used, converged)`. The target is
+/// `lap.target(tol) · ‖b‖₂`, and `converged` also requires the
+/// recomputed residual `b − L_w x` to be at most twice that target. A raised `stop`
+/// ends the solve, unconverged.
 #[allow(
     clippy::suboptimal_flops,
     reason = "plain mul+add (no FMA) keeps PCG rounding identical across platforms"
@@ -901,17 +986,13 @@ fn pcg_jacobi_into(
     max_iters: usize,
     tol: f64,
     scratch: &mut CgScratch,
+    stop: &AtomicBool,
 ) -> (usize, bool) {
     let n = b.len();
-    let matvec = |x: &[f64], out: &mut [f64]| {
-        for i in 0..n {
-            let neighbour_sum: f64 = lap.neighbours[i].iter().map(|&(j, w)| w * x[j]).sum();
-            out[i] = lap.degree[i] * x[i] - neighbour_sum;
-        }
-    };
     let dot = |a: &[f64], c: &[f64]| -> f64 { a.iter().zip(c).map(|(x, y)| x * y).sum() };
 
     let x = &mut scratch.x[..n];
+    let loose_x = &mut scratch.loose_x[..n];
     let residual = &mut scratch.residual[..n];
     let precond = &mut scratch.precond[..n];
     let direction = &mut scratch.direction[..n];
@@ -929,11 +1010,9 @@ fn pcg_jacobi_into(
         b.copy_from_slice(x);
         return (0, true);
     }
-    let target = tol * b_norm;
-    if b_norm <= target {
-        b.copy_from_slice(x);
-        return (0, true);
-    }
+    let target = lap.target(tol) * b_norm;
+    let loose_target = tol * b_norm;
+    let mut has_loose = false;
 
     for i in 0..n {
         precond[i] = lap.inv_diag[i] * residual[i];
@@ -945,8 +1024,11 @@ fn pcg_jacobi_into(
     let mut iters = 0usize;
     let mut converged = false;
     for step in 1..=max_iters {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         iters = step;
-        matvec(direction, ap);
+        lap.matvec(direction, ap);
         let denom = dot(direction, ap);
         if denom <= 0.0 || !denom.is_finite() {
             converged = dot(residual, residual).sqrt() <= target;
@@ -965,6 +1047,10 @@ fn pcg_jacobi_into(
         if res_sq.sqrt() <= target {
             converged = true;
             break;
+        }
+        if !has_loose && res_sq.sqrt() <= loose_target {
+            loose_x.copy_from_slice(x);
+            has_loose = true;
         }
         lap.project_range(residual);
         for i in 0..n {
@@ -986,6 +1072,17 @@ fn pcg_jacobi_into(
     }
 
     lap.project_range(x);
+    // Rounding moves the updated residual away from the true one: judge by the true one.
+    let left = lap.residual_norm(x, b, ap);
+    converged = converged && target > 0.0 && left <= 2.0 * target;
+    if !converged && has_loose {
+        // Past double precision the tighter solve can diverge, and spoil heavy edges
+        // that were right at `tol`.
+        lap.project_range(loose_x);
+        if left.is_nan() || left > lap.residual_norm(loose_x, b, ap) {
+            x.copy_from_slice(loose_x);
+        }
+    }
     b.copy_from_slice(x);
     (iters, converged)
 }
@@ -1375,6 +1472,171 @@ mod tests {
             .scores
             .iter()
             .all(|&s| s.is_finite() && s.mul_add(1e307, -1.0).abs() < 0.35));
+    }
+
+    /// Two unit-weight cliques of `size` nodes and, last, an edge of weight `link`
+    /// between them.
+    fn two_cliques(size: usize, link: f64) -> (Vec<(usize, usize)>, Vec<f64>) {
+        let mut edges = Vec::new();
+        for start in [0, size] {
+            for u in start..start + size {
+                edges.extend((u + 1..start + size).map(|v| (u, v)));
+            }
+        }
+        let mut weights = vec![1.0; edges.len()];
+        edges.push((size - 1, size));
+        weights.push(link);
+        (edges, weights)
+    }
+
+    #[test]
+    fn weak_link_between_heavy_clusters_is_resolved() {
+        // Two K_100 joined by an edge of weight 1e-8. The solver used to stop before any
+        // current crossed the link: it reported a total of 397 for 1e12, as converged.
+        let (edges, weights) = two_cliques(100, 1e-8);
+        let cfg = ApproxErConfig {
+            seed: 1,
+            max_dim: Some(256),
+            ..ApproxErConfig::default()
+        };
+        let out = approx_er_scores_weighted(200, &edges, Some(&weights), &cfg).unwrap();
+        assert!(out.diagnostics.converged);
+        // 0.35 is four standard deviations of the projection noise, `√(2 / 256)`.
+        let link = out.scores[edges.len() - 1] / 1e8;
+        assert!((link - 1.0).abs() < 0.35, "link: {link} of the exact value");
+        let total = out.total_effective_resistance.unwrap() / 1e12;
+        assert!(
+            (total - 1.0).abs() < 0.35,
+            "total: {total} of the exact value"
+        );
+        // The same draws, solved much further.
+        let cfg = ApproxErConfig {
+            cg_tol: 1e-13,
+            ..cfg
+        };
+        let further = approx_er_scores_weighted(200, &edges, Some(&weights), &cfg).unwrap();
+        for (got, want) in out.scores.iter().zip(&further.scores) {
+            assert!((got / want - 1.0).abs() < 1e-2, "{got}, not {want}");
+        }
+    }
+
+    #[test]
+    fn a_solve_cut_short_keeps_the_better_solution() {
+        // Two rings with chords. About seven iterations reach `cg_tol`, before any current
+        // crosses the link; fourteen solve the link, but stay above the target.
+        let ring =
+            |at: usize| (0..20).map(move |i| [1, 3].map(|step| (at + i, at + (i + step) % 20)));
+        let mut edges: Vec<(usize, usize)> = ring(0).chain(ring(20)).flatten().collect();
+        let mut weights = vec![1.0; edges.len()];
+        edges.push((19, 20));
+        weights.push(1e-8);
+        let cfg = ApproxErConfig {
+            seed: 1,
+            max_dim: Some(256),
+            cg_tol: 1e-3,
+            max_cg_iters: 14,
+            ..ApproxErConfig::default()
+        };
+        let out = approx_er_scores_weighted(40, &edges, Some(&weights), &cfg).unwrap();
+        assert!(out.diagnostics.unconverged_cols > 200);
+        let link = out.scores[edges.len() - 1] / 1e8;
+        assert!((link - 1.0).abs() < 0.35, "link: {link} of the exact value");
+    }
+
+    #[test]
+    fn a_weak_edge_that_stronger_ones_bypass_is_no_weak_link() {
+        // Gaussian kernel of 40 points on a line: the weights span 28 decades, but every
+        // node has strong neighbours. No solve can follow the weakest edge.
+        let mut edges = Vec::new();
+        let mut weights = Vec::new();
+        for u in 0..40_u32 {
+            for v in u + 1..40 {
+                edges.push((u as usize, v as usize));
+                weights.push((-0.043 * f64::from(v - u).powi(2)).exp());
+            }
+        }
+        let cfg = ApproxErConfig::default();
+        let out = approx_er_scores_weighted(40, &edges, Some(&weights), &cfg).unwrap();
+        assert!(out.diagnostics.converged);
+    }
+
+    #[test]
+    fn the_target_follows_the_callers_tolerance_and_the_weakest_link() {
+        let target = |tol: f64, weights: Option<&[f64]>| {
+            build_weighted_laplacian(3, &[(0, 1), (1, 2)], weights).target(tol) / tol
+        };
+        for tol in [1e-1, 1e-6, 1e-14] {
+            assert_eq!(target(tol, None), 1.0, "{tol:e}");
+            assert_eq!(target(tol, Some(&[1.0, 1.0])), 1.0, "{tol:e}");
+        }
+        assert!((target(1e-1, Some(&[1.0, 0.25])) - 0.5).abs() < 1e-12);
+        // On this tiny graph 1e-6 is already more than a link of weight 0.25 needs.
+        assert_eq!(target(1e-6, Some(&[1.0, 0.25])), 1.0);
+        // Three nodes, degrees 1, 2 and 1.
+        let share = build_weighted_laplacian(3, &[(0, 1), (1, 2)], None).unit_share;
+        assert!((share - (1.0_f64 / 12.0).sqrt()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_unit_link_between_two_huge_halves_is_not_missed() {
+        // 1e6 nodes of degree 10: the current across a bridge is 6.3e-7 of the right-hand side.
+        let mut lap = build_weighted_laplacian(2, &[(0, 1)], None);
+        lap.unit_share = 1e-13_f64.sqrt();
+        assert!(lap.target(1e-6) < 0.11 * 6.3e-7);
+    }
+
+    #[test]
+    fn weights_beyond_double_precision_are_reported_and_spare_the_heavy_edges() {
+        let cfg = ApproxErConfig {
+            seed: 1,
+            max_dim: Some(64),
+            ..ApproxErConfig::default()
+        };
+        let solve = |link: f64| {
+            let (edges, weights) = two_cliques(30, link);
+            approx_er_scores_weighted(60, &edges, Some(&weights), &cfg).unwrap()
+        };
+        let resolved = solve(1e-6);
+        assert!(resolved.diagnostics.converged);
+        let n_heavy = resolved.scores.len() - 1;
+        for link in [1e-13, 1e-14] {
+            let hopeless = solve(link);
+            assert!(!hopeless.diagnostics.converged, "link {link:e}");
+            // The link is a bridge: its weight does not change the exact scores of the others.
+            for (want, got) in resolved.scores.iter().zip(&hopeless.scores).take(n_heavy) {
+                assert!(
+                    (got / want - 1.0).abs() < 1e-5,
+                    "link {link:e}: {got}, not {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_that_rounding_erases_is_reported() {
+        // Solved as if the link were not there, the system leaves almost no residual. The
+        // last ratio is zero once scaled.
+        let edges = [(0, 1), (1, 2), (2, 3)];
+        for (heavy, link) in [(1.0, 1e-40), (1.0, 1e-300), (1e300, 1e-300)] {
+            for seed in 0..10 {
+                let cfg = ApproxErConfig {
+                    seed,
+                    ..ApproxErConfig::default()
+                };
+                let weights = [heavy, link, heavy];
+                let out = approx_er_scores_weighted(4, &edges, Some(&weights), &cfg).unwrap();
+                assert!(!out.diagnostics.converged, "link {link:e}, seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_raised_stop_flag_ends_a_solve() {
+        let lap = build_weighted_laplacian(3, &[(0, 1), (1, 2)], None);
+        let mut b = [1.0, 0.0, -1.0];
+        let stop = AtomicBool::new(true);
+        let outcome = pcg_jacobi_into(&lap, &mut b, 500, 1e-6, &mut CgScratch::new(3), &stop);
+        assert_eq!(outcome, (0, false));
     }
 
     #[test]

@@ -249,7 +249,9 @@ def total_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL &
         msg = (
             "metrics.total_effective_resistance: Jacobi-preconditioned CG did not converge on "
             f"{diag['unconverged_cols']}/{diag['projection_dim']} projected columns within "
-            f"max_cg_iters={iters}; raise max_cg_iters or pass return_diagnostics=True"
+            f"max_cg_iters={iters}; raise max_cg_iters, raise cg_tol if it is below 1e-12, or "
+            "narrow the range of the weights (double precision cannot resolve weight ratios beyond "
+            "about 1e10, or 1e8 on large graphs)"
         )
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return val
@@ -282,7 +284,10 @@ def clustering(graph: Graph | npt.ArrayLike, *, n_nodes: int | None = None) -> f
 
 
 def transitivity(graph: Graph | npt.ArrayLike, *, n_nodes: int | None = None) -> float | None:
-    """Global transitivity (3 * triangles / open_triplets), or ``None`` if undefined."""
+    """Global transitivity (3 * triangles / open_triplets).
+
+    ``None`` if undefined, or above 20,000 nodes.
+    """
     g = as_graph(graph, n_nodes, caller="metrics.transitivity")
     val: float | None = _ext.transitivity(g.n_nodes, g.edges)
     return val
