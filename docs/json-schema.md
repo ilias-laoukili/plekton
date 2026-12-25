@@ -65,7 +65,7 @@ A parameter set for a model that does not use it is refused, except `homophily` 
 {
   "metadata": {
     "schema": "plekton.graph/v2",
-    "plekton_version": "0.2.0",
+    "plekton_version": "0.3.0",
     "n_nodes": 1000,
     "n_edges": 4985,
     "directed": false,
