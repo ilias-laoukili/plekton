@@ -829,10 +829,11 @@ fn sample_csbm_edges(
         use_dc,
         intra_only,
         |block_a, block_b| {
-            config.b_matrix.map_or_else(
-                || if block_a == block_b { p_in } else { p_out },
-                |bm| bm[block_a * n_communities + block_b],
-            )
+            config
+                .b_matrix
+                .map_or(if block_a == block_b { p_in } else { p_out }, |bm| {
+                    bm[block_a * n_communities + block_b]
+                })
         },
         rng,
         &mut edges,

@@ -84,6 +84,9 @@ jobs:
           python-version: "3.11"
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
+          # shortcut: Rust 1.101.0 crashes on the `numpy` crate on Windows (rust-lang/rust#164207),
+          # go back to stable once a fixed release is out.
+          rust-toolchain: "1.100.1"
           args: --release --out dist
       - name: Test built wheel
         shell: bash

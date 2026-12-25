@@ -75,7 +75,7 @@ pub fn attribute_mixing(
         })
         .sum();
     let within = crate::count_to_f64(same) / crate::count_to_f64(edges.len());
-    let r = (random < 1.0).then(|| (within - random) / (1.0 - random));
+    let r = (random < 1.0).then_some((within - random) / (1.0 - random));
     Ok(Some(Mixing { within, random, r }))
 }
 
