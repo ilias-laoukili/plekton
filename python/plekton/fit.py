@@ -61,6 +61,26 @@ def fit_blockmodel(
       ``"seed"`` is the one that ran.
 
     ``seed`` only applies to ``labels="detect"``.
+
+    Blocks are numbered ``0..K-1`` in the order their label first appears among the nodes, not
+    by label value. In the result, ``labels[i]`` is the block of node ``i`` of the input graph,
+    and ``block_sizes`` and ``b_matrix`` follow the block numbers. ``theta`` is grouped by block,
+    as :func:`plekton.generate_sbm_from_fit` expects: block 0 first, and the nodes of a block by
+    increasing id. ``theta[j]`` belongs to node ``order[j]`` with
+    ``order = np.argsort(fitted["labels"], kind="stable")``, and node ``j`` of a regenerated graph
+    stands for that same node.
+
+    ``b_matrix`` goes with ``theta``: together they give back the observed number of edges of each
+    block pair on average. Alone, ``b_matrix`` can give too many when degrees are uneven (14 % more
+    on a graph with large hubs); a plain SBM or :func:`plekton.generate_csbm` needs the density of
+    each block pair instead.
+
+    No probability exceeds 1, which has two effects when degrees are very uneven:
+
+    * a block pair can come back with fewer edges, when it is dense or when its links belong to
+      the small nodes of a block whose hub is linked elsewhere;
+    * very large hubs come back smaller, and the other nodes take up the difference. On a star
+      with 99 leaves, the hub has 66 links on average and a leaf 1.3.
     """
     rounds_val = check_int("max_rounds", max_rounds, minimum=0)
     g = as_graph(graph, n_nodes, caller="fit.fit_blockmodel")
@@ -128,6 +148,7 @@ def overlapping_communities(
     """Detect overlapping communities via SLPA (Xie, Szymanski & Liu, 2011).
 
     ``seed=None`` draws a seed; pass one explicitly to reproduce the result.
+    Every one of the ``rounds`` runs, so the count is refused above 1,000,000.
     """
     rounds_val = check_int("rounds", rounds, minimum=0)
     g = as_graph(graph, n_nodes, caller="fit.overlapping_communities")

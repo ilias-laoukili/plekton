@@ -139,6 +139,8 @@ pub fn generate_agm_core(
 /// Assigns nodes to `n_communities` overlapping communities with expected
 /// membership count `avg_memberships in (0, n_communities]` and uniform positive
 /// `affiliation_strength`, then samples edges via [`generate_agm_core`].
+/// Drawing the memberships takes `O(n_nodes * n_communities)` time when
+/// `avg_memberships > 1`.
 ///
 /// # Errors
 /// Returns [`SynthGraphError::InvalidParameter`] on invalid counts, rates, or
@@ -224,8 +226,9 @@ pub fn generate_overlapping_sbm_core(
     generate_agm_core(n_nodes, &comms, background_prob, Some(edge_seed))
 }
 
+/// Probability `1 - exp(-fu * fv)` that two affiliation strengths join their nodes.
 #[inline]
-fn agm_pair_prob(fu: f64, fv: f64) -> f64 {
+pub fn agm_pair_prob(fu: f64, fv: f64) -> f64 {
     let prod = fu * fv;
     if prod <= 0.0 {
         0.0
@@ -244,7 +247,7 @@ fn push_agm_edge(
     edges.push(plekton_kernels::canonical::canon_edge(u, v));
     if edges.len() > MAX_AGM_EDGES {
         return Err(SynthGraphError::GenerationFailed(format!(
-            "AGM edge count exceeded MAX_AGM_EDGES ({MAX_AGM_EDGES})"
+            "edge count exceeded the limit of {MAX_AGM_EDGES}"
         )));
     }
     Ok(())
@@ -355,7 +358,10 @@ fn sample_agm_inter_slices(
     Ok(())
 }
 
-fn sample_community_edges(
+/// Joins every pair of `members` independently with [`agm_pair_prob`] of their strengths.
+///
+/// Also draws Phase 2 of BTER.
+pub fn sample_community_edges(
     members: &[(usize, f64)],
     rng: &mut impl Rng,
     edges: &mut Vec<(usize, usize)>,

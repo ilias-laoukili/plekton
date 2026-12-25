@@ -66,8 +66,10 @@ def generate_sbm(
 
     ``n_nodes`` nodes in ``n_communities`` balanced blocks, intra-block edge
     probability ``p_in`` and inter-block ``p_out``; ``theta_exponent`` (> 2)
-    draws Pareto degree weights. Returns an undirected ``Graph`` with
-    ``labels`` and ``metadata = {"homophily", "seed"}``.
+    draws Pareto degree weights. Each pair then links with its block's probability
+    times both weights, at most 1, so an exponent near 2 gives somewhat fewer edges.
+    Returns an undirected ``Graph`` with ``labels`` and
+    ``metadata = {"homophily", "seed"}``.
     """
     n = _check_int("n_nodes", n_nodes, minimum=0)
     k = _check_int("n_communities", n_communities, minimum=0)
@@ -98,8 +100,11 @@ def generate_sbm_from_fit(
 ) -> Graph:
     """Regenerate a graph from a fitted blockmodel ``(block_sizes, b_matrix, theta)``.
 
-    Takes the output of :func:`plekton.fit.fit_blockmodel`. Returns an undirected
-    ``Graph`` with ``labels`` and ``metadata = {"homophily", "seed"}``.
+    Takes the output of :func:`plekton.fit.fit_blockmodel`. Nodes are laid out block by
+    block: the first ``block_sizes[0]`` nodes form block 0, and ``theta`` holds one weight
+    per node in that order. A fitted ``b_matrix`` needs its ``theta``: without it, the graph
+    can have too many edges when degrees are uneven. Returns an undirected ``Graph`` with ``labels``
+    and ``metadata = {"homophily", "seed"}``.
     """
     n = _check_int("n_nodes", n_nodes, minimum=0)
     sizes = [_check_int("block_sizes", s, minimum=0) for s in block_sizes]
@@ -175,6 +180,19 @@ def generate_csbm(  # noqa: PLR0913 - the cSBM keyword surface, one argument per
 ) -> Graph:
     """Contextual SBM: block structure plus correlated ``feat_dim``-dimensional features.
 
+    ``homophily`` is the target share of edges inside communities and ``avg_degree`` the
+    target mean degree. With one community every edge is inside it, and ``avg_degree`` still
+    holds. An ``avg_degree`` that would need an edge probability above 1 raises
+    :class:`ValueError`, which names the largest one possible.
+
+    Two options move the mean degree away from ``avg_degree``. ``theta_exponent`` (> 2) draws
+    heavy-tailed degree weights whose probabilities are clipped at 1: near 2 the mean degree
+    falls below the target. For 10 at 2.2, it is about 8.1 with 1000 nodes and 8.5 with 20 000.
+    ``p_triangle`` adds edges: each sampled edge closes a triangle with that probability, and the
+    homophily moves towards ``1 / n_communities``. With 2000 nodes, 4 communities,
+    ``homophily=0.8`` and ``avg_degree=10``, ``p_triangle=0.3`` gives a mean degree near 12.9 and
+    a homophily near 0.76.
+
     Class centroids are scaled by ``mu``; ``feature_dist`` is ``"gaussian"``,
     ``"uniform"`` or ``"laplacian"``. Returns an undirected ``Graph`` with
     ``labels``, ``x`` (float32 ``(n_nodes, feat_dim)``) and
@@ -227,6 +245,12 @@ def generate_bter(
     ``clustering_by_degree`` specifies the target mean local clustering
     coefficient in ``[0, 1]`` for degrees ``>= 2`` (omitted degrees default to
     ``0.0``).
+
+    Degrees are met on average, and degrees that no simple graph can have raise
+    :class:`ValueError` (an odd sum is accepted). Clustering usually lands somewhat above its
+    target, because the second phase closes extra triangles. When high clustering ties up the
+    low-degree nodes, hubs run out of partners: they then end up below their target, and
+    low-degree nodes above.
     """
     raw_deg = degree_counts.items() if isinstance(degree_counts, Mapping) else degree_counts
     deg_pairs = [
@@ -287,9 +311,10 @@ def generate_hyperbolic(
     holds the ``(n_nodes, 2)`` float32 hyperbolic coordinates ``(radius, angle)``.
 
     ``mu`` is calibrated so the expected mean degree is ``avg_degree``: exactly
-    up to 1024 nodes, within about 1-2 % beyond (on top of Bernoulli noise). A
-    temperature so high that no ``mu`` reaches ``avg_degree`` raises
-    :class:`ValueError`.
+    up to 1024 nodes, from a sample of nodes up to 4096 (within about 1-2 %), and
+    over every pair of hidden degrees above (within about 1 % at 20,000 nodes and
+    less on larger graphs). The realised degree adds sampling noise. A temperature
+    so high that no ``mu`` reaches ``avg_degree`` raises :class:`ValueError`.
     """
     n = _check_int("n_nodes", n_nodes, minimum=0)
     deg = _check_float("avg_degree", avg_degree)

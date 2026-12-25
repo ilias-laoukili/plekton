@@ -118,5 +118,7 @@ def test_null_distribution_builtin_and_custom_callable_agree() -> None:
 
     with pytest.raises(ValueError, match="n_samples"):
         null.null_distribution(tri, "clustering", n_samples=0, seed=1)
+    with pytest.raises(TypeError, match="n_samples must be an integer, got NoneType"):
+        null.null_distribution(tri, "clustering", n_samples=None, seed=1)
     with pytest.raises(ValueError, match="unknown metric"):
         null.null_distribution(tri, "not_a_metric", n_samples=5, seed=1)

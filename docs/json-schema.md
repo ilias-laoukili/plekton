@@ -35,19 +35,21 @@ Machine-readable schemas live in [`schemas/graph.v2.schema.json`](https://github
 
 ### `parameters`
 
+A parameter set for a model that does not use it is refused, except `homophily` and `avg_degree`, which `ba` ignores. `null` counts as not set, but these two and `ensure_connected` do not take it.
+
 | Field | Type | Applies to | Description |
 |---|---|---|---|
 | `n_nodes` | int | all | Total number of nodes |
 | `n_communities` | int | all | Number of community blocks |
-| `homophily` | float `[0,1]` | SBM/cSBM | Target fraction of intra-community edges |
-| `avg_degree` | float | SBM/cSBM | Target average node degree |
+| `homophily` | float `[0,1]` | SBM/cSBM | Target fraction of intra-community edges (no effect with one community) |
+| `avg_degree` | float | SBM/cSBM | Target average node degree; refused if the communities are too small to reach it |
 | `features_dim` | int | cSBM | Feature vector dimensionality (default `16`) |
 | `mu` | float | cSBM | Signal-to-noise ratio (centroid separation, default `1.0`) |
 | `feature_dist` | string | cSBM | `"gaussian"`, `"uniform"`, or `"laplacian"` |
 | `theta_exponent` | float\|null | DC-SBM/cSBM | Pareto exponent $\gamma > 2$ for degree heterogeneity |
-| `b_matrix` | float[]\|null | SBM | Optional symmetric $K \times K$ mixing matrix (row-major) |
+| `b_matrix` | float[]\|null | SBM/cSBM | Optional symmetric $K \times K$ mixing matrix (row-major) |
 | `block_sizes` | int[]\|null | SBM | Optional block sizes summing to `n_nodes` |
-| `theta` | float[]\|null | SBM | Optional supplied per-node degree weights (mutually exclusive with `theta_exponent`) |
+| `theta` | float[]\|null | SBM | Optional degree weights, one per node, block 0 first (mutually exclusive with `theta_exponent`) |
 | `feat_noise_ratio` | float `[0,1]` | cSBM | Fraction of nodes with noisy class labels for features |
 | `ensure_connected` | bool | cSBM | Stitch disconnected components with random bridges |
 | `m` | int\|null | BA | Edges added per new node (default `2`) |
@@ -94,7 +96,7 @@ Machine-readable schemas live in [`schemas/graph.v2.schema.json`](https://github
 - **`metadata.schema` vs `metadata.plekton_version`**: `schema` (`"plekton.graph/v2"`) governs read compatibility. `plekton_version` is always stamped with the producer's SemVer string (like Parquet/ONNX `producer_version`) for provenance only and is never used to decide whether a file can be read. Exports are byte-deterministic for a given `plekton` version (zero timestamps or random IDs), and hashes change across `plekton` releases.
 - **`directed` & edges**: undirected graphs (`"directed": false`) store each edge once with `source < target`; directed graphs (`"directed": true`) store each arc `(source, target)` once.
 - **`weighted` & `edges[].weight`**: when `"weighted": true`, every edge carries a strictly positive finite `weight`; when `"weighted": false`, `weight` is omitted.
-- **Optional `nodes[].community`**: unlike `v1`, `community` is optional in `v2` (omitted or `null` on unlabelled graphs), so an unlabelled `Graph` round-trips through `to_json` / `Graph.from_json` with `labels=None` and `homophily=null` (never fabricated as community `0`).
+- **Optional `nodes[].community`**: unlike `v1`, `community` is optional in `v2` (omitted or `null` on unlabelled graphs), so an unlabelled `Graph` round-trips through `to_json` / `Graph.from_json` with `labels=None` and `homophily=null` (never fabricated as community `0`). Labels and features live on the nodes, so a graph without nodes loses them.
 - **`seed`**: optional non-negative integer recording the generator seed (`generate_from_config` in Python draws and records a seed whenever the input omits one).
 - **`features`**: present on nodes when `graph.x` is set (e.g., cSBM or `generate_hyperbolic(..., include_coords=True)`). Written as float64, each value the shortest decimal that reads back to the same double, so features (like weights) round-trip bit for bit. Features of a `v1` document read back as float32, the dtype `v1` was written from.
 - **Producer metadata**: any other `graph.metadata` key, such as the parameters a generator records (`generate_hyperbolic` writes `model`, `avg_degree`, `gamma`, `temperature` and `mu`), is written after the keys above, in sorted order, and `Graph.from_json` reads it back into `Graph.metadata`. Values must be JSON-serialisable. Keys the format defines itself (`n_nodes`, `homophily`, `metrics_skipped`, ...) are always recomputed from the graph, never copied.

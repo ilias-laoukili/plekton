@@ -21,6 +21,8 @@
 //!   `p_e = ℓ_e / Σ ℓ`, keeps edges drawn `k_e ≥ 1` times, and reweights them to
 //!   `w'_e = k_e · w_e / (q · p_e)`.
 
+use std::sync::atomic::Ordering;
+
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -30,8 +32,8 @@ use crate::{
 };
 
 /// Most with-replacement draws [`sparsify_spectral`] accepts, unless the graph has
-/// more edges: each draw is a few nanoseconds that cannot be interrupted, so an
-/// unbounded `n_samples` could block for hours.
+/// more edges: each draw takes tens of nanoseconds, so an unbounded `n_samples`
+/// could run for hours.
 pub const MAX_SPECTRAL_SAMPLES: usize = 100_000_000;
 
 /// Sampling rule for [`sparsify_spectral`].
@@ -172,15 +174,8 @@ fn sample_with_replacement(
         return (kept_edges, kept_mask, kept_weights);
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "retention_ratio is in (0, 1] so floored product fits usize"
-    )]
-    let q = n_samples.unwrap_or_else(|| {
-        ((plekton_metrics::count_to_f64(active_indices.len()) * retention_ratio).floor() as usize)
-            .max(1)
-    });
+    let q = n_samples
+        .unwrap_or_else(|| crate::num_to_keep(active_indices.len(), retention_ratio).max(1));
 
     // Accumulate unnormalised prefix sums so float drift never piles onto the last edge.
     let mut cdf = Vec::with_capacity(active_indices.len());
@@ -196,7 +191,8 @@ fn sample_with_replacement(
 
     let mut counts = vec![0usize; n_edges];
     let last_slot = active_indices.len().saturating_sub(1);
-    for _ in 0..q {
+    let stop = plekton_metrics::stop::flag();
+    for _ in (0..q).take_while(|_| !stop.load(Ordering::Relaxed)) {
         let u: f64 = rng.gen::<f64>() * total_lev;
         let slot = cdf.partition_point(|&val| val <= u).min(last_slot);
         counts[active_indices[slot]] += 1;
@@ -223,7 +219,8 @@ fn sample_with_replacement(
 ///
 /// # Errors
 /// Returns [`SparsifyError::InvalidRatio`], [`SparsifyError::InvalidSampleCount`],
-/// [`SparsifyError::TooManySamples`], or any error propagated from
+/// [`SparsifyError::TooManySamples`], [`SparsifyError::InvalidWeight`] if a
+/// reweighted edge weight does not fit in an `f64`, or any error propagated from
 /// [`crate::approx_er::approx_er_scores_weighted`].
 pub fn sparsify_spectral(
     n_nodes: usize,
@@ -275,6 +272,10 @@ pub fn sparsify_spectral(
             &mut rng,
         ),
     };
+    if !kept_weights.iter().all(|w| w.is_finite()) {
+        let largest = weights.map_or(1.0, |ws| ws.iter().copied().fold(0.0_f64, f64::max));
+        return Err(SparsifyError::InvalidWeight(largest));
+    }
 
     Ok(SpectralSparsifyResult {
         kept_edges,
@@ -548,6 +549,33 @@ mod tests {
             (achieved - 2.0).abs() < 1e-6,
             "sub-2^-64 scale failed: achieved={achieved}, c={c}"
         );
+    }
+
+    #[test]
+    fn weights_that_overflow_once_reweighted_are_refused() {
+        let edges = complete_graph(12);
+        let weights = vec![1e308; edges.len()];
+        let cfg = ApproxErConfig::default();
+        for mode in [
+            SpectralMode::Independent,
+            SpectralMode::WithReplacement { n_samples: None },
+        ] {
+            assert_eq!(
+                sparsify_spectral(12, &edges, Some(&weights), 0.3, mode, &cfg),
+                Err(SparsifyError::InvalidWeight(1e308)),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_number_of_draws_undoes_the_rounding_of_the_ratio() {
+        // 100 * 0.29 is just below 29. With equal leverages, a new weight is a multiple of 100 / 29.
+        let edges: Vec<(usize, usize)> = (0..100).map(|i| (i, i + 1)).collect();
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        let (_, _, kept) = sample_with_replacement(&edges, None, &[1.0; 100], 0.29, None, &mut rng);
+        let least = kept.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((least - 100.0 / 29.0).abs() < 1e-9, "{least}");
     }
 
     #[test]

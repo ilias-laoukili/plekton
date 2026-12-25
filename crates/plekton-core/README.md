@@ -11,7 +11,7 @@ Pure-Rust synthetic graph generation engine:
 - **Hyperbolic S¹/ℍ² (`generate_hyperbolic_core`)** — popularity-vs-similarity geometric graphs with power-law degrees and tunable clustering via temperature.
 - **AGM / BIGCLAM (`generate_agm_core`, `generate_overlapping_sbm_core`)** — affiliation graphs with overlapping communities.
 - **Degree-preserving null models** — Erdős–Gallai graphicability (`is_graphical`), Havel–Hakimi + Maslov–Sneppen simple-graph sampling (`configuration_model_simple`, `rewire_degree_preserving`), and Rayon-parallel thread-independent Monte Carlo testing (`null_distribution`).
-- **Temporal graph cores** — coupled autoregressive node signals (`generate_coupled_signals_core`), Perra ADN + exact Ogata-thinned Hawkes event streams (`generate_temporal_events_core`, `fit_hawkes_params_core`), and Markovian dynamic SBM snapshots (`generate_temporal_snapshots_core`).
+- **Temporal graph cores** — coupled autoregressive node signals (`generate_coupled_signals_core`), Perra ADN + Ogata-thinned Hawkes event streams (`generate_temporal_events_core`, `fit_hawkes_params_core`), and Markovian dynamic SBM snapshots (`generate_temporal_snapshots_core`).
 
 Zero Python or NumPy dependencies. Python bindings live in [`plekton-python`](https://github.com/ilias-laoukili/plekton/tree/main/crates/plekton-python).
 

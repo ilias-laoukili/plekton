@@ -65,9 +65,12 @@ def _freeze(value: object) -> object:
 
 def freeze_metadata(mapping: Mapping[str, Any] | None) -> Mapping[str, Any]:
     """Return a recursively read-only mapping for metadata or attribute dicts."""
-    frozen = _freeze(mapping or {})
-    assert isinstance(frozen, Mapping)  # noqa: S101 - _freeze(Mapping) returns MappingProxyType
-    return frozen
+    if mapping is None:
+        return MappingProxyType({})
+    if not isinstance(mapping, Mapping):
+        msg = f"metadata must be a mapping, got {type(mapping).__name__}"
+        raise TypeError(msg)
+    return MappingProxyType({key: _freeze(item) for key, item in mapping.items()})
 
 
 def _thaw(value: object) -> object:
@@ -305,7 +308,7 @@ def _fill(  # noqa: PLR0913 - one argument per stored field
         "_x": None if x is None else _readonly(x),
         "_weights": None if weights is None else _readonly(weights),
         "_directed": directed,
-        "_metadata": _freeze(metadata or {}),
+        "_metadata": freeze_metadata(metadata),
         "_edge_attrs": MappingProxyType({k: _readonly(v) for k, v in edge_attrs.items()}),
     }
     for name, value in state.items():

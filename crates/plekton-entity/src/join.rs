@@ -53,7 +53,7 @@ pub const TIME_BASE: &str = "time_base";
 /// How many cross-domain edges a join may produce before it refuses.
 ///
 /// Deliberately not a tuning knob with a nice default: it is a ceiling, and the action when it
-/// trips is to narrow the window.
+/// trips is to narrow the window. An edge takes about 1 kB, so this many need about 5 GB.
 pub const MAX_EDGES: usize = 5_000_000;
 
 /// How many examples a report keeps, matching [`crate::graph`]'s cap on the same kind of list.
@@ -95,6 +95,10 @@ pub struct JoinReport {
     pub sources_never_observed: usize,
     /// Up to `MAX_EXAMPLES` of them, so the number can be acted on rather than only read.
     pub source_examples: Vec<String>,
+    /// Relations with no `at` attribute. A join has no instant for them, so they give no
+    /// observation.
+    #[serde(default)]
+    pub relations_without_time: usize,
 }
 
 /// Why a join refused.
@@ -219,7 +223,8 @@ fn window_to_nanos(window_s: f64) -> Result<i64, JoinError> {
     if !window_s.is_finite() || window_s < 0.0 {
         return Err(JoinError::InvalidWindow { window_s });
     }
-    let nanos = window_s * 1e9;
+    // Rounded, because some decimal fractions of a second fall just beside a whole nanosecond.
+    let nanos = (window_s * 1e9).round();
     if !nanos.is_finite() || nanos >= MAX_NS_EXCL {
         return Err(JoinError::InvalidWindow { window_s });
     }
@@ -356,7 +361,7 @@ fn parse_unix_seconds_nanos(at: &str) -> Option<i64> {
         const MIN_NS: f64 = -9_223_372_036_854_775_808.0;
         const MAX_NS_EXCL: f64 = 9_223_372_036_854_775_808.0;
         let seconds: f64 = at.parse().ok()?;
-        let nanos = seconds * 1e9;
+        let nanos = (seconds * 1e9).round();
         if !nanos.is_finite() || !(MIN_NS..MAX_NS_EXCL).contains(&nanos) {
             return None;
         }
@@ -415,6 +420,8 @@ struct Reduced {
     rows: Vec<Observed>,
     /// Ids that appeared only as a source endpoint.
     sources_never_observed: Vec<String>,
+    /// Relations with no [`AT`] attribute.
+    relations_without_time: usize,
 }
 
 /// Reduce an extraction to the observations a join can use, refusing what it cannot.
@@ -425,8 +432,10 @@ struct Reduced {
 fn observations(extraction: &Extraction) -> Result<Reduced, JoinError> {
     let mut out = Vec::new();
     let mut sources: Vec<String> = Vec::new();
+    let mut relations_without_time = 0usize;
     for relation in &extraction.relations {
         let Some(at_val) = relation.attrs.get(AT) else {
+            relations_without_time += 1;
             continue;
         };
         sources.push(relation.src.clone());
@@ -496,6 +505,7 @@ fn observations(extraction: &Extraction) -> Result<Reduced, JoinError> {
     Ok(Reduced {
         rows: out,
         sources_never_observed: unreachable,
+        relations_without_time,
     })
 }
 
@@ -553,6 +563,7 @@ pub fn co_occurrence(
             distinct_pairs: 0,
             sources_never_observed: unreachable.len(),
             source_examples: unreachable.into_iter().take(MAX_EXAMPLES).collect(),
+            relations_without_time: reduced.relations_without_time,
         };
         return Ok((Vec::new(), report));
     }
@@ -627,6 +638,7 @@ pub fn co_occurrence(
         distinct_pairs: pairs.len(),
         sources_never_observed: unreachable.len(),
         source_examples: unreachable.into_iter().take(MAX_EXAMPLES).collect(),
+        relations_without_time: reduced.relations_without_time,
     };
     Ok((edges, report))
 }
@@ -673,7 +685,7 @@ impl Calibration {
     }
 }
 
-/// Deterministic 64-bit mixer for independent multi-domain circular calibration shifts.
+/// Deterministic 64-bit mixer for the circular calibration shifts.
 const fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -691,6 +703,13 @@ const fn splitmix64(mut x: u64) -> u64 {
 ///
 /// Deterministic rather than random so two runs over one input agree. A null model whose number
 /// moves between runs is a number nobody can quote.
+///
+/// Use about 100 rounds, and more for a window that is small beside the beat of the data: with one
+/// event per hour and a window of 5 s, about one shift in 350 produces a coincidence. When none
+/// does, [`Calibration::lift`] is `None`.
+///
+/// Shifts are whole seconds, milliseconds or microseconds when all the times are. Times rounded to
+/// a longer step (a minute, say) look like a beat, and the lift is then too high.
 ///
 /// # Errors
 ///
@@ -733,35 +752,53 @@ pub fn calibrate(
         });
     }
 
+    // A shift off the resolution of the times would change how often unrelated events meet: two
+    // whole seconds are inside a window of 0.25 s only when they are equal.
+    let start = i128::from(first.at_nanos);
+    let step = [1_000_000_000, 1_000_000, 1_000]
+        .into_iter()
+        .find(|step| {
+            sorted
+                .iter()
+                .all(|row| (i128::from(row.at_nanos) - start) % step == 0)
+        })
+        .unwrap_or(1);
+    let steps = span_wide / step;
+
     let mut shifted: Vec<(i64, usize)> = Vec::with_capacity(compact_rows.len());
-    let modulus = span_wide + 1;
+    let modulus = span_wide + step;
     let mut total = 0usize;
     let mut max = 0usize;
     let mut round_offsets = vec![0_i128; n_domains];
+    let parts = i128::try_from(rounds).unwrap_or(1);
     for round in 1..=rounds {
         let round_wide = i128::try_from(round).unwrap_or(1);
+        // With two domains, each round draws its shift in its own equal part of the span, so
+        // the rounds cover all of it. Drawn and not regular: regular steps can all be whole
+        // periods of the data, and put every event back on its partner.
+        let (from, width) = if n_domains == 2 {
+            let from = steps * (round_wide - 1) / parts;
+            let to = steps * round_wide / parts;
+            (from, (to - from).max(1))
+        } else {
+            (0, steps)
+        };
         for (dom_id, slot_offset) in round_offsets.iter_mut().enumerate().skip(1) {
-            *slot_offset = if n_domains == 2 {
-                let denom = i128::try_from(rounds.saturating_add(1)).unwrap_or(2);
-                ((span_wide * round_wide) / denom).max(1)
-            } else {
-                // Independent deterministic shift per (round, domain) so >=3 domains
-                // never rotate in lockstep.
-                let key = (round as u64)
-                    .wrapping_mul(0xD1B5_4A32_D192_ED03)
-                    .wrapping_add((dom_id as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-                let mixed = i128::from(splitmix64(key));
-                (mixed % span_wide) + 1
-            };
+            // Independent deterministic shift per (round, domain) so >=3 domains
+            // never rotate in lockstep.
+            let key = (round as u64)
+                .wrapping_mul(0xD1B5_4A32_D192_ED03)
+                .wrapping_add((dom_id as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+            let mixed = i128::from(splitmix64(key));
+            *slot_offset = step * (from + mixed % width + 1);
         }
         shifted.clear();
         for &(at_nanos, dom_id) in &compact_rows {
             let new_ns = if dom_id == 0 {
                 at_nanos
             } else {
-                let from_start = i128::from(at_nanos) - i128::from(first.at_nanos);
-                let rotated = (from_start + round_offsets[dom_id]) % modulus;
-                i64::try_from(i128::from(first.at_nanos) + rotated).unwrap_or(at_nanos)
+                let rotated = (i128::from(at_nanos) - start + round_offsets[dom_id]) % modulus;
+                i64::try_from(start + rotated).unwrap_or(at_nanos)
             };
             shifted.push((new_ns, dom_id));
         }
@@ -806,7 +843,7 @@ fn project_compact(sorted: &[(i64, usize)], window_nanos: i64, counts: &mut [usi
 
 #[cfg(test)]
 mod tests {
-    use super::{co_occurrence, JoinError, MAX_EDGES};
+    use super::{co_occurrence, parse_unix_seconds_nanos, window_to_nanos, JoinError, MAX_EDGES};
     use crate::model::{Extraction, Relation};
 
     /// One `observed` edge, as the probe adapter writes it.
@@ -1157,6 +1194,34 @@ mod tests {
             "the responder DID become an observation and must not be reported as unreachable"
         );
     }
+
+    #[test]
+    fn a_relation_without_a_timestamp_is_counted_whether_or_not_the_rest_joins() {
+        let ip = observed("ip", "host", "192.0.2.1", "2026-08-22T10:00:00Z", "rfc3339");
+        let can = observed("can", "id", "0x0C9", "2026-08-22T10:00:01Z", "rfc3339");
+        let mut untimed = ip.clone();
+        untimed.attrs.remove("at");
+        for (relations, edges) in [
+            (vec![ip.clone(), can, untimed.clone()], 1),
+            (vec![ip, untimed], 0),
+        ] {
+            let Ok((_edges, report)) = co_occurrence(&extraction(relations), 60.0, MAX_EDGES)
+            else {
+                panic!("a wall-clock join must succeed")
+            };
+            assert_eq!((report.edges, report.relations_without_time), (edges, 1));
+        }
+    }
+
+    /// As floats, some of these are a little under the whole nanosecond they stand for.
+    #[test]
+    fn no_number_of_milliseconds_loses_a_nanosecond() {
+        let short = (1..=99_999_u32)
+            .filter(|&ms| window_to_nanos(f64::from(ms) / 1e3) != Ok(i64::from(ms) * 1_000_000))
+            .count();
+        assert_eq!(short, 0, "of 99 999 windows");
+        assert_eq!(parse_unix_seconds_nanos("1.001e0"), Some(1_001_000_000));
+    }
 }
 
 #[cfg(test)]
@@ -1206,7 +1271,7 @@ mod calibration_tests {
                 },
                 5.0,
                 MAX_EDGES,
-                8,
+                64,
             )
         };
         let (Ok(tight), Ok(loose)) = (of(aligned), of(spread)) else {
@@ -1224,6 +1289,95 @@ mod calibration_tests {
             tight.lift(),
             loose.lift(),
         );
+    }
+
+    /// Most logs hold whole seconds, or milliseconds. Shifts off that grid gave 2.33, 0.51 and
+    /// 1.51 here.
+    #[test]
+    fn unrelated_events_on_whole_units_have_no_lift() {
+        for (unit_s, unit_ms) in [(1.0, 1000), (0.001, 1)] {
+            let relations: Vec<Relation> = (0..4000u64)
+                .map(|event| {
+                    let domain = if event % 2 == 0 { "ip" } else { "can" };
+                    let mut relation = observed(domain, &event.to_string(), 0);
+                    let ms = super::splitmix64(event) % 20_000 * unit_ms;
+                    let at = format!("{}.{:03}", ms / 1000, ms % 1000);
+                    relation.attrs.insert("at".to_owned(), at.into());
+                    relation
+                        .attrs
+                        .insert("time_base".to_owned(), "unix_seconds".into());
+                    relation
+                })
+                .collect();
+            let input = Extraction {
+                relations,
+                ..Extraction::default()
+            };
+            for units in [0.25, 0.9, 1.0] {
+                let Ok(calibration) = calibrate(&input, units * unit_s, MAX_EDGES, 100) else {
+                    panic!("the calibration must run")
+                };
+                let lift = calibration.lift().unwrap_or(0.0);
+                assert!((lift - 1.0).abs() < 0.2, "{units} times {unit_s} s: {lift}");
+            }
+        }
+    }
+
+    /// A regular beat is where regular shifts fail: they can all put every event back in line,
+    /// and chance then looks as strong as the signal.
+    #[test]
+    fn a_regular_beat_does_not_hide_its_own_alignment() {
+        let lift = |events: u32, rounds: usize, beat_ms: u32| {
+            let mut relations = Vec::new();
+            for event in 0..events {
+                for domain in ["ip", "can"] {
+                    let mut relation = observed(domain, &event.to_string(), 0);
+                    let at = format!("{}.{:03}", event * beat_ms / 1000, event * beat_ms % 1000);
+                    relation.attrs.insert("at".to_owned(), at.into());
+                    relation
+                        .attrs
+                        .insert("time_base".to_owned(), "unix_seconds".into());
+                    relations.push(relation);
+                }
+            }
+            let input = Extraction {
+                relations,
+                ..Extraction::default()
+            };
+            let window = f64::from(beat_ms) / 12_000.0;
+            let Ok(calibration) = calibrate(&input, window, MAX_EDGES, rounds) else {
+                panic!("must calibrate")
+            };
+            calibration.lift()
+        };
+        for (events, beat_ms) in [56, 90, 101, 145, 234]
+            .map(|events| (events, 60_000))
+            .into_iter()
+            .chain([(101, 250)])
+        {
+            let found = lift(events, 99, beat_ms);
+            assert!(found.is_some_and(|x| x > 3.0), "{events}: {found:?}");
+        }
+        // With few rounds chance may give nothing at all, but never as much as the signal.
+        for rounds in [4, 9, 19] {
+            let found = lift(101, rounds, 60_000);
+            assert!(found.is_none_or(|x| x > 3.0), "{rounds}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn as_many_rounds_as_seconds_try_every_shift_once() {
+        let mut relations = vec![observed("ip", "first", 0)];
+        relations.extend([90, 95, 100].map(|second| observed("can", &second.to_string(), second)));
+        let input = Extraction {
+            relations,
+            ..Extraction::default()
+        };
+        let Ok(calibration) = calibrate(&input, 5.0, MAX_EDGES, 100) else {
+            panic!("must calibrate")
+        };
+        // Each of the three meets the first event at 6 of its 100 other places, 0 to 5 s.
+        assert!((calibration.mean_under_chance - 0.18).abs() < 1e-12);
     }
 
     /// It blocks nothing. The join's own count is unchanged by calibrating.

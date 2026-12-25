@@ -56,6 +56,37 @@ def test_a_drawn_detection_seed_is_recorded_and_reproduces() -> None:
     np.testing.assert_array_equal(first["labels"], again["labels"])
 
 
+def test_regeneration_keeps_the_edge_count_of_uneven_degrees() -> None:
+    """A star came back with 75 of its 99 edges: clipped pairs and self pairs were lost."""
+    star = plekton.Graph([[0, leaf] for leaf in range(1, 100)], n_nodes=100)
+    fitted = plekton.fit.fit_blockmodel(star, labels=np.zeros(100, dtype=np.int64))
+    counts = [
+        plekton.generate_sbm_from_fit(
+            100,
+            fitted["block_sizes"],
+            fitted["b_matrix"],
+            theta=fitted["theta"],
+            seed=seed,
+        ).n_edges
+        for seed in range(200)
+    ]
+    assert abs(np.mean(counts) - 99) < 3
+
+
+def test_theta_is_grouped_by_block_and_labels_follow_the_nodes() -> None:
+    """The documented way from the nodes to theta: a stable sort of the labels."""
+    graph = plekton.Graph([[1, 3], [1, 5], [0, 2]], n_nodes=6, labels=[7, 3, 7, 3, 7, 3])
+    fitted = plekton.fit.fit_blockmodel(graph)
+    np.testing.assert_array_equal(fitted["labels"], [0, 1, 0, 1, 0, 1])
+    assert fitted["block_sizes"] == [3, 3]
+    np.testing.assert_allclose(fitted["theta"], [1.5, 1.5, 0.0, 1.5, 0.75, 0.75])
+
+    order = np.argsort(fitted["labels"], kind="stable")
+    degrees = np.bincount(graph.edges.ravel(), minlength=6)[order].reshape(2, 3)
+    expected = degrees / degrees.mean(axis=1, keepdims=True)
+    np.testing.assert_allclose(fitted["theta"], expected.ravel())
+
+
 def test_fit_blockmodel_never_infers_the_partition_silently() -> None:
     """No labels and no detection request is an error, not a default."""
     edges = np.array([[0, 1], [1, 2], [2, 3]], dtype=np.int64)

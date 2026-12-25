@@ -8,7 +8,7 @@
 //! processes, or two kinds invented in a test, and a test proves exactly that.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{AdapterError, Attrs, Entity, Extraction, Limits, Relation};
 
@@ -116,6 +116,10 @@ pub struct Diagnostics {
     pub records_skipped: BTreeMap<String, usize>,
     /// Total of the above.
     pub records_skipped_total: usize,
+    /// Mapped parts that were not found or not used, by reason. See
+    /// [`Extraction::parts_skipped`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts_skipped: BTreeMap<String, usize>,
     /// Entities per kind, exact.
     pub entity_counts_by_kind: BTreeMap<String, usize>,
     /// Relations per kind, exact — counting only those that survived resolution.
@@ -125,7 +129,11 @@ pub struct Diagnostics {
     pub duplicate_entity_ids: usize,
     /// Duplicate ids whose attributes actually disagreed — the subset of the above worth
     /// worrying about, because something upstream is calling two different things the same.
+    /// Only the first few are kept.
     pub conflicting_entity_ids: Vec<String>,
+    /// How many distinct ids disagreed, those not kept above included.
+    #[serde(default)]
+    pub conflicting_entity_ids_total: usize,
     /// Relations naming an entity that was never declared. **Dropped**, and counted here:
     /// inventing the missing endpoint would fabricate structure that no record supports.
     pub unresolved_references: usize,
@@ -156,18 +164,21 @@ pub fn build_bounded(
         relations: raw_relations,
         records_parsed,
         records_skipped,
+        parts_skipped,
     } = extraction;
 
     let mut diagnostics = Diagnostics {
         records_parsed,
         records_skipped_total: records_skipped.values().sum(),
         records_skipped,
+        parts_skipped,
         ..Diagnostics::default()
     };
 
     // ── Entities: de-duplicate, keeping the first definition ──────────────────
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut entities: Vec<Entity> = Vec::with_capacity(raw_entities.len().min(limits.max_entities));
+    let mut conflicting: HashSet<usize> = HashSet::new();
     for entity in raw_entities {
         let Some(&existing) = index_of.get(&entity.id) else {
             if entities.len() >= limits.max_entities {
@@ -189,12 +200,13 @@ pub fn build_bounded(
             kept.kind != entity.kind || attrs_conflict(&kept.attrs, &entity.attrs)
         });
         if disagrees
+            && conflicting.insert(existing)
             && diagnostics.conflicting_entity_ids.len() < MAX_EXAMPLES
-            && !diagnostics.conflicting_entity_ids.contains(&entity.id)
         {
             diagnostics.conflicting_entity_ids.push(entity.id);
         }
     }
+    diagnostics.conflicting_entity_ids_total = conflicting.len();
 
     // ── Relations: resolve endpoints, drop and report what does not resolve ───
     let mut relations: Vec<Relation> = Vec::with_capacity(raw_relations.len());
@@ -473,7 +485,7 @@ mod tests {
             entities: vec![Entity::new("a", kind_a), Entity::new("b", kind_b)],
             relations: vec![Relation::new("a", "b", relation)],
             records_parsed: 1,
-            records_skipped: BTreeMap::new(),
+            ..Extraction::default()
         }
     }
 
@@ -529,7 +541,7 @@ mod tests {
             entities: vec![Entity::new("a", "host")],
             relations: vec![Relation::new("a", "ghost", "connected_to")],
             records_parsed: 1,
-            records_skipped: BTreeMap::new(),
+            ..Extraction::default()
         };
         let graph = build(extraction, DEFAULT_TOP_HUBS);
 
@@ -552,13 +564,30 @@ mod tests {
             ],
             relations: Vec::new(),
             records_parsed: 4,
-            records_skipped: BTreeMap::new(),
+            ..Extraction::default()
         };
         let graph = build(extraction, DEFAULT_TOP_HUBS);
 
         assert_eq!(graph.metrics.n_entities, 1);
         assert_eq!(graph.diagnostics.duplicate_entity_ids, 3);
         assert_eq!(graph.diagnostics.conflicting_entity_ids, vec!["h1"]);
+    }
+
+    #[test]
+    fn every_conflicting_id_is_counted_and_only_a_few_are_listed() {
+        let mut extraction = Extraction::default();
+        for os in ["linux", "windows", "macos"] {
+            for host in 0..25 {
+                let entity = Entity::new(format!("h{host}"), "host").with("os", os);
+                extraction.entities.push(entity);
+            }
+        }
+        let graph = build(extraction, DEFAULT_TOP_HUBS);
+
+        assert_eq!(graph.diagnostics.duplicate_entity_ids, 50);
+        // Each host disagrees twice, and is one conflicting id.
+        assert_eq!(graph.diagnostics.conflicting_entity_ids_total, 25);
+        assert_eq!(graph.diagnostics.conflicting_entity_ids.len(), MAX_EXAMPLES);
     }
 
     #[test]
@@ -574,7 +603,7 @@ mod tests {
                 Relation::new("hub", "b", "connected_to"),
             ],
             records_parsed: 2,
-            records_skipped: BTreeMap::new(),
+            ..Extraction::default()
         };
         let graph = build(extraction, DEFAULT_TOP_HUBS);
 
@@ -599,7 +628,7 @@ mod tests {
             ],
             relations: vec![Relation::new("a", "b", "connected_to")],
             records_parsed: 1,
-            records_skipped: BTreeMap::new(),
+            ..Extraction::default()
         };
         let graph = build(extraction, DEFAULT_TOP_HUBS);
 
@@ -635,7 +664,7 @@ mod tests {
                 Relation::new("h1", "d1", "queried"),      // cross-kind
             ],
             records_parsed: 2,
-            records_skipped: BTreeMap::new(),
+            ..Extraction::default()
         };
         let graph = build(extraction, DEFAULT_TOP_HUBS);
         let Some(homophily) = graph.metrics.type_homophily else {

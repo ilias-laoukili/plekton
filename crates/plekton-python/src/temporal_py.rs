@@ -11,13 +11,15 @@ use ndarray::{Array1, Array2, Array3};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use plekton::{
     fit_hawkes_params_core, fit_hawkes_params_undirected_core, generate_coupled_signals_core,
-    generate_temporal_events_core, generate_temporal_snapshots_core, SynthGraphError,
+    generate_temporal_events_core, generate_temporal_events_with_sizes,
+    generate_temporal_snapshots_core, generate_temporal_snapshots_with_sizes, SynthGraphError,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
 use crate::{
     edges_py::{read_edges, try_to_i64, usize_edges_to_array2_synth as edges_to_array2},
     err as map_err,
+    interrupt::interruptible,
 };
 
 type SignalsPyOut<'py> = (Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<f64>>);
@@ -88,7 +90,7 @@ type EventsPyOut<'py> = (
 #[pyfunction]
 #[pyo3(signature = (
     n_nodes, n_communities, duration, rate, homophily, burstiness,
-    activity_exponent, hawkes_decay, directed, seed
+    activity_exponent, hawkes_decay, directed, seed, block_sizes=None
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -106,20 +108,38 @@ fn generate_temporal_events(
     hawkes_decay: Option<f64>,
     directed: bool,
     seed: u64,
+    block_sizes: Option<Vec<usize>>,
 ) -> PyResult<EventsPyOut<'_>> {
     let (eids, edges, timestamps, labels) = py
         .allow_threads(|| {
-            let res = generate_temporal_events_core(
-                n_nodes,
-                n_communities,
-                duration,
-                rate,
-                homophily,
-                burstiness,
-                activity_exponent,
-                hawkes_decay,
-                directed,
-                Some(seed),
+            let res = block_sizes.map_or_else(
+                || {
+                    generate_temporal_events_core(
+                        n_nodes,
+                        n_communities,
+                        duration,
+                        rate,
+                        homophily,
+                        burstiness,
+                        activity_exponent,
+                        hawkes_decay,
+                        directed,
+                        Some(seed),
+                    )
+                },
+                |sizes| {
+                    generate_temporal_events_with_sizes(
+                        &sizes,
+                        duration,
+                        rate,
+                        homophily,
+                        burstiness,
+                        activity_exponent,
+                        hawkes_decay,
+                        directed,
+                        Some(seed),
+                    )
+                },
             )?;
             let edge_arr = edges_to_array2(res.edges)?;
             let lbl_vec = res
@@ -152,7 +172,9 @@ type SnapshotsPyOut<'py> = (
 );
 
 #[pyfunction]
-#[pyo3(signature = (n_nodes, n_communities, n_steps, p_in, p_out, p_stay, label_switch_prob, seed))]
+#[pyo3(signature = (
+    n_nodes, n_communities, n_steps, p_in, p_out, p_stay, label_switch_prob, seed, block_sizes=None
+))]
 #[allow(
     clippy::too_many_arguments,
     reason = "flat PyO3 binding for dynamic SBM snapshot generation"
@@ -167,18 +189,34 @@ fn generate_temporal_snapshots(
     p_stay: f64,
     label_switch_prob: f64,
     seed: u64,
+    block_sizes: Option<Vec<usize>>,
 ) -> PyResult<SnapshotsPyOut<'_>> {
     let (times, edges, offsets, labels) = py
         .allow_threads(|| {
-            let res = generate_temporal_snapshots_core(
-                n_nodes,
-                n_communities,
-                n_steps,
-                p_in,
-                p_out,
-                p_stay,
-                label_switch_prob,
-                Some(seed),
+            let res = block_sizes.map_or_else(
+                || {
+                    generate_temporal_snapshots_core(
+                        n_nodes,
+                        n_communities,
+                        n_steps,
+                        p_in,
+                        p_out,
+                        p_stay,
+                        label_switch_prob,
+                        Some(seed),
+                    )
+                },
+                |sizes| {
+                    generate_temporal_snapshots_with_sizes(
+                        &sizes,
+                        n_steps,
+                        p_in,
+                        p_out,
+                        p_stay,
+                        label_switch_prob,
+                        Some(seed),
+                    )
+                },
             )?;
             let edge_arr = edges_to_array2(res.edges)?;
             let off_vec = res
@@ -228,8 +266,10 @@ fn fit_hawkes_params(
         src_usize.push(u);
     }
     let ts_vec: Vec<f64> = timestamps.as_array().iter().copied().collect();
-    py.allow_threads(|| fit_hawkes_params_core(n_nodes, &src_usize, &ts_vec, duration))
-        .map_err(map_err)
+    interruptible(py, || {
+        fit_hawkes_params_core(n_nodes, &src_usize, &ts_vec, duration)
+    })?
+    .map_err(map_err)
 }
 
 #[pyfunction]
@@ -263,8 +303,10 @@ fn fit_hawkes_params_undirected(
     }
     let edges: Vec<(usize, usize)> = src_vec.into_iter().zip(dst_vec).collect();
     let ts_vec: Vec<f64> = timestamps.as_array().iter().copied().collect();
-    py.allow_threads(|| fit_hawkes_params_undirected_core(n_nodes, &edges, &ts_vec, duration))
-        .map_err(map_err)
+    interruptible(py, || {
+        fit_hawkes_params_undirected_core(n_nodes, &edges, &ts_vec, duration)
+    })?
+    .map_err(map_err)
 }
 
 pub fn register<'py>(

@@ -143,7 +143,11 @@ def _derive_p_in_p_out(
     homophily: float,
     avg_degree: float,
 ) -> tuple[float, float]:
-    """Derive ``(p_in, p_out)`` matching target homophily and average degree."""
+    """Derive ``(p_in, p_out)`` matching target homophily and average degree.
+
+    With one community, or only communities of one node, every edge goes to the only side that
+    has pairs. Raises :class:`ValueError` when a probability would exceed 1.
+    """
     if n_nodes <= 0 or n_communities <= 0:
         msg = f"n_nodes ({n_nodes}) and n_communities ({n_communities}) must be > 0"
         raise ValueError(msg)
@@ -153,14 +157,35 @@ def _derive_p_in_p_out(
     if not math.isfinite(avg_degree) or avg_degree < 0.0:
         msg = f"avg_degree must be finite and >= 0, got {avg_degree}"
         raise ValueError(msg)
-    block_size = n_nodes / n_communities
-    p_in = min(1.0, homophily * avg_degree / (block_size - 1.0)) if block_size > 1.0 else 0.0
-    p_out = (
-        min(1.0, (1.0 - homophily) * avg_degree / ((n_communities - 1) * block_size))
-        if n_communities > 1
-        else 0.0
-    )
-    return p_in, p_out
+    # Partners per node on each side. The generator gives ``larger`` communities one more node.
+    size, larger = divmod(n_nodes, n_communities)
+    pairs_in = size * (n_communities * (size - 1) + 2 * larger) / n_nodes
+    pairs_out = n_nodes - 1 - pairs_in
+    if pairs_out <= 0.0:
+        share_in = 1.0
+    elif pairs_in <= 0.0:
+        share_in = 0.0
+    else:
+        share_in = homophily
+
+    def probability(share: float, pairs: float) -> float:
+        wanted = share * avg_degree
+        if wanted <= 0.0:
+            return 0.0
+        return wanted / pairs if pairs > 0.0 else math.inf
+
+    p_in = probability(share_in, pairs_in)
+    p_out = probability(1.0 - share_in, pairs_out)
+    largest = max(p_in, p_out)
+    # The margin accepts a request exactly at the limit despite rounding.
+    if largest > 1.0 + 1e-9:
+        msg = (
+            f"avg_degree ({avg_degree}) cannot be reached with homophily {homophily} and "
+            f"{n_communities} communities of {n_nodes} nodes in all: an edge probability would "
+            f"be {largest:.3f}; the largest reachable avg_degree is {avg_degree / largest}"
+        )
+        raise ValueError(msg)
+    return min(1.0, p_in), min(1.0, p_out)
 
 
 def generate_realistic(  # noqa: PLR0913 - flat SBM + feature-model generation surface
@@ -179,6 +204,9 @@ def generate_realistic(  # noqa: PLR0913 - flat SBM + feature-model generation s
 
     One seed drives both the topology and the feature bootstrap; ``seed=None``
     draws it, and ``data.seed`` records the seed that ran.
+
+    Raises :class:`ValueError` when no edge probability up to 1 gives ``avg_degree`` with this
+    ``homophily`` and these communities. ``p_in`` and ``p_out`` replace both when given.
     """
     import torch  # noqa: PLC0415 - optional extra
     from torch_geometric.data import Data  # noqa: PLC0415 - optional extra

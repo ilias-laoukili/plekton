@@ -194,6 +194,7 @@ def test_n_nodes_must_be_a_non_negative_integer(n_nodes: object) -> None:
 
 
 _HUGE = 10**15  # above MAX_NODES: allocating per node used to abort the interpreter (B1)
+_HUGE_GRAPH = Graph([[0, 1]], n_nodes=_HUGE)  # holds its edges only
 _HUGE_REQUESTS: dict[str, Callable[[], object]] = {
     "generate_sbm": lambda: plekton.generate_sbm(_HUGE, 2, 0.0, 0.0),
     "generate_csbm": lambda: plekton.generate_csbm(_HUGE, 2, 0.5, 0.0, 2, 1.0),
@@ -213,14 +214,51 @@ _HUGE_REQUESTS: dict[str, Callable[[], object]] = {
         avg_memberships=1.0,
         affiliation_strength=1e-30,
     ),
+    # Every call that reads a graph goes through one check.
+    "metrics": lambda: plekton.metrics.degree_summary(_HUGE_GRAPH),
+    "fit": lambda: plekton.fit.label_propagation(_HUGE_GRAPH),
+    "null": lambda: plekton.null.rewire_degree_preserving(_HUGE_GRAPH),
+    "sparsify": lambda: plekton.sparsify.similarity_scores(_HUGE_GRAPH, "jaccard"),
 }
 
 
 @pytest.mark.parametrize("request_name", list(_HUGE_REQUESTS))
 def test_a_huge_node_count_is_refused_before_allocating(request_name: str) -> None:
-    """Above MAX_NODES every generator raises ValueError instead of aborting (B1)."""
+    """Above MAX_NODES every native call raises ValueError instead of aborting (B1)."""
     with pytest.raises(ValueError, match="MAX_NODES"):
         _HUGE_REQUESTS[request_name]()
+
+
+def test_an_average_degree_is_reached_or_refused() -> None:
+    """One community lost 30 % of its edges; an unreachable degree gave 10.9 for 20."""
+    one = plekton.generate_csbm(2000, 1, 0.7, 10.0, 4, 1.0, seed=1)
+    assert 2 * one.n_edges / 2000 == pytest.approx(10.0, abs=0.5)
+    with pytest.raises(ValueError, match=r"avg_degree \(20\) cannot be reached"):
+        plekton.generate_csbm(1000, 100, 0.9, 20.0, 4, 1.0)
+
+
+def test_a_config_key_the_model_ignores_is_refused() -> None:
+    """An sbm config accepted ensure_connected and returned hundreds of components."""
+    parameters = {"n_nodes": 100, "n_communities": 2, "avg_degree": 1.0, "ensure_connected": True}
+    with pytest.raises(ValueError, match="does not use ensure_connected"):
+        plekton.generate_from_config(json.dumps({"model_type": "sbm", "parameters": parameters}))
+    parameters["ensure_connected"] = False
+    plekton.generate_from_config(json.dumps({"model_type": "sbm", "parameters": parameters}))
+
+
+def test_huge_features_are_refused_before_allocating() -> None:
+    """The class centroids, 80 GB here, used to be filled before the size check."""
+    with pytest.raises(ValueError, match="MAX_FEATURE_FLOATS"):
+        plekton.generate_csbm(2, 1, 0.5, 1.0, 10**10, 1.0)
+
+
+@pytest.mark.parametrize("metadata", [[1], "abc", 5, []])
+@pytest.mark.parametrize("build", [Graph, plekton.temporal.EventGraph], ids=["Graph", "EventGraph"])
+def test_metadata_must_be_a_mapping(build: Callable[..., object], metadata: object) -> None:
+    """Graph kept a tuple or a string, and EventGraph raised an empty AssertionError."""
+    parts = {} if build is Graph else {"timestamps": [0.5]}
+    with pytest.raises(TypeError, match="metadata must be a mapping, got"):
+        build([[0, 1]], n_nodes=2, metadata=metadata, **parts)
 
 
 def test_parts_must_match_the_graph() -> None:

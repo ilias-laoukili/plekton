@@ -102,6 +102,12 @@ pub struct Extraction {
     pub records_parsed: usize,
     /// Records read and *not* understood, counted by reason.
     pub records_skipped: BTreeMap<String, usize>,
+    /// Mapped parts that were not found or not used, counted by reason: a relation with one end
+    /// missing, an id that is a list or an object, a field that no record has.
+    ///
+    /// Kept apart from `records_skipped`, because the rest of the record may still be used.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts_skipped: BTreeMap<String, usize>,
 }
 
 impl Extraction {
@@ -112,6 +118,13 @@ impl Extraction {
     /// broadly why, and a thousand distinct strings would tell it neither.
     pub fn skip(&mut self, reason: impl Into<String>) {
         *self.records_skipped.entry(reason.into()).or_insert(0) += 1;
+    }
+
+    /// Record that one part of a record could not be used, and why.
+    ///
+    /// The reason is a short stable category, as for [`Self::skip`].
+    pub fn skip_part(&mut self, reason: impl Into<String>) {
+        *self.parts_skipped.entry(reason.into()).or_insert(0) += 1;
     }
 
     /// Total records the adapter refused.
@@ -224,7 +237,7 @@ pub enum AdapterError {
     #[error(
         "this input has at least {seen} {unit}, above the limit of {limit}. Structure would \
          otherwise describe only a prefix, and the shape of a prefix is not the shape of the \
-         log. Pre-filter or split the input, or raise `{knob}` explicitly (memory grows with it)."
+         log. Pre-filter or split the input. `{knob}` sets this limit, and memory grows with it."
     )]
     TooLarge {
         /// How many were seen before stopping.
@@ -233,7 +246,8 @@ pub enum AdapterError {
         limit: usize,
         /// What is being counted, e.g. `"records"`.
         unit: &'static str,
-        /// The argument that raises this limit.
+        /// The argument that sets this limit. A name in capitals is a constant instead, and
+        /// only a smaller input gets past it.
         knob: &'static str,
     },
     /// The input was structurally unusable (not merely one bad record).

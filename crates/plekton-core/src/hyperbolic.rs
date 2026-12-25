@@ -35,11 +35,14 @@ use crate::{
 /// Upper bound on total hyperbolic edges to protect against runaway allocation.
 pub const MAX_HYPERBOLIC_EDGES: usize = 50_000_000;
 
-/// Pivot budget of the `mu` calibration: up to this many nodes every node is a
-/// pivot and the expected mean degree is exact. Beyond, the
+/// Pivot budget of the `mu` calibration up to 4096 nodes: up to this many nodes
+/// every node is a pivot and the expected mean degree is exact. Beyond, the
 /// `CALIBRATION_PIVOTS / 8` largest hidden degrees count exactly and strided
-/// pivots, weighted, stand for the other nodes.
+/// pivots, weighted, stand for the other nodes. Larger graphs use [`LogProducts`].
 const CALIBRATION_PIVOTS: usize = 1024;
+
+/// Grid step of [`LogProducts`], in natural logarithm.
+const LOG_STEP: f64 = 1.0 / 128.0;
 
 /// Smallest `ln(mu)` the calibration tries: `mu` stays a positive normal `f64`.
 const MIN_LOG_MU: f64 = -708.0;
@@ -198,8 +201,12 @@ fn connection_prob(dtheta: f64, ku: f64, kv: f64, radius_s1: f64, mu: f64, beta:
     if denom.is_infinite() {
         return 1.0;
     }
-    let log_ratio = (radius_s1 * dtheta / denom).ln();
-    let exponent = beta * log_ratio;
+    link(beta * (radius_s1 * dtheta / denom).ln())
+}
+
+/// `1 / (1 + exp(exponent))`, without overflow.
+#[inline]
+fn link(exponent: f64) -> f64 {
     if exponent >= 700.0 {
         0.0
     } else if exponent <= -700.0 {
@@ -264,52 +271,10 @@ fn calibration_pivots(kappas: &[f64]) -> Vec<(usize, f64)> {
         .collect()
 }
 
-/// Build an unbiased target sample for `n > 4096` so `calibrate_log_mu` stays
-/// `O(1024 * 2048)` at `N = 1M` instead of `O(1024 * N)` while keeping `n <= 4096` exact.
-fn calibration_targets(n: usize, hubs_and_pivots: &[(usize, f64)]) -> Option<Vec<(usize, f64)>> {
-    const TARGET_BUDGET: usize = 2048;
-    if n <= 4096 {
-        return None;
-    }
-    let n_hubs = CALIBRATION_PIVOTS / 8;
-    let mut hubs: Vec<usize> = hubs_and_pivots
-        .iter()
-        .take(n_hubs)
-        .map(|&(u, _)| u)
-        .collect();
-    hubs.sort_unstable();
-    let rest = n - n_hubs;
-    let stride = rest.div_ceil(TARGET_BUDGET - n_hubs);
-    let mut next_hub = hubs.iter().copied().peekable();
-    let mut sampled: Vec<usize> = Vec::with_capacity(TARGET_BUDGET - n_hubs);
-    let mut non_hub_idx = 0usize;
-    for u in 0..n {
-        if next_hub.next_if_eq(&u).is_some() {
-            continue;
-        }
-        if non_hub_idx.is_multiple_of(stride) {
-            sampled.push(u);
-        }
-        non_hub_idx += 1;
-    }
-    let w_rest = count_to_f64(rest) / count_to_f64(sampled.len().max(1));
-    Some(
-        hubs.into_iter()
-            .map(|u| (u, 1.0))
-            .chain(sampled.into_iter().map(|u| (u, w_rest)))
-            .collect(),
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal hyperbolic expected-degree and slope evaluator"
-)]
 fn eval_degree_and_slope(
     angles: &[f64],
     kappas: &[f64],
     pivots: &[(usize, f64)],
-    targets: Option<&[(usize, f64)]>,
     radius_s1: f64,
     beta: f64,
     log_mu: f64,
@@ -321,35 +286,17 @@ fn eval_degree_and_slope(
     for &(u, weight) in pivots {
         let (tu, ku) = (angles[u], kappas[u]);
         let (mut deg, mut d_deg) = (0.0_f64, 0.0_f64);
-        if let Some(t_list) = targets {
-            for &(v, vw) in t_list {
-                if v == u {
-                    continue;
-                }
-                let p = connection_prob(
-                    angular_dist(tu, angles[v]),
-                    ku,
-                    kappas[v],
-                    radius_s1,
-                    mu,
-                    beta,
-                );
-                deg = vw.mul_add(p, deg);
-                d_deg = (vw * p).mul_add(1.0 - p, d_deg);
-            }
-        } else {
-            for v in (0..n).filter(|&v| v != u) {
-                let p = connection_prob(
-                    angular_dist(tu, angles[v]),
-                    ku,
-                    kappas[v],
-                    radius_s1,
-                    mu,
-                    beta,
-                );
-                deg += p;
-                d_deg = p.mul_add(1.0 - p, d_deg);
-            }
+        for v in (0..n).filter(|&v| v != u) {
+            let p = connection_prob(
+                angular_dist(tu, angles[v]),
+                ku,
+                kappas[v],
+                radius_s1,
+                mu,
+                beta,
+            );
+            deg += p;
+            d_deg = p.mul_add(1.0 - p, d_deg);
         }
         total = weight.mul_add(deg, total);
         slope = weight.mul_add(d_deg, slope);
@@ -357,10 +304,87 @@ fn eval_degree_and_slope(
     (total / n_f, beta * slope / n_f)
 }
 
+/// Ordered pairs of distinct nodes counted by `ln(kappa_u * kappa_v)`, on a grid of
+/// [`LOG_STEP`].
+///
+/// Angles are uniform and independent. A pair therefore links with probability
+/// `M(x)`, the mean of `1 / (1 + t^beta)` for `t` in `[0, x]`, where
+/// `x = N / (2 mu kappa_u kappa_v)`. All pairs count, at a cost that does not grow with `N`.
+struct LogProducts {
+    n_nodes: f64,
+    /// `ln(kappa_u * kappa_v)` of the first entry of `counts`.
+    ln_min: f64,
+    counts: Vec<f64>,
+}
+
+impl LogProducts {
+    fn new(kappas: &[f64]) -> Self {
+        let ln_kappa_min = kappas.iter().copied().fold(f64::INFINITY, f64::min).ln();
+        let mut nodes: Vec<f64> = Vec::new();
+        for kappa in kappas {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "non-negative, and at most 37 / LOG_STEP for a Pareto draw"
+            )]
+            let bin = ((kappa.ln() - ln_kappa_min) / LOG_STEP).round() as usize;
+            if bin >= nodes.len() {
+                nodes.resize(bin + 1, 0.0);
+            }
+            nodes[bin] += 1.0;
+        }
+        let mut counts = vec![0.0_f64; 2 * nodes.len()];
+        for (i, &first) in nodes.iter().enumerate().filter(|&(_, &first)| first > 0.0) {
+            for (count, &second) in counts[i..].iter_mut().zip(&nodes) {
+                *count = first.mul_add(second, *count);
+            }
+            // A node does not pair with itself.
+            counts[2 * i] -= first;
+        }
+        Self {
+            n_nodes: count_to_f64(kappas.len()),
+            ln_min: 2.0 * ln_kappa_min,
+            counts,
+        }
+    }
+
+    /// Expected mean degree and its derivative with respect to `ln(mu)`.
+    ///
+    /// With `y = ln x`, `dM/dy = link(beta * y) - M`: `M` is an exponential moving average of
+    /// the link along `y`, so one sweep towards larger `y` gives it at every grid point.
+    fn degree_and_slope(&self, beta: f64, log_mu: f64) -> (f64, f64) {
+        // A steeper link would fall between two grid points.
+        let beta = beta.min(2.0 / LOG_STEP);
+        let ln_x_first = (self.n_nodes / 2.0).ln() - log_mu - self.ln_min;
+        let ln_x = |i: usize| count_to_f64(i).mul_add(-LOG_STEP, ln_x_first);
+        // Start where the link is still flat: there M is known in closed form.
+        let start = ln_x(self.counts.len() - 1).min(-4.0 * (1.0 / beta).min(100.0));
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "non-negative, and at most a few thousand / LOG_STEP"
+        )]
+        let first = ((ln_x_first - start) / LOG_STEP).ceil() as usize;
+        let keep = (-LOG_STEP).exp();
+        let mut mean = 1.0 / (1.0 + (beta * (ln_x(first) - LOG_STEP)).exp() / (1.0 + beta));
+        let (mut degree, mut slope) = (0.0_f64, 0.0_f64);
+        for i in (0..=first).rev() {
+            let middle = link(beta * (ln_x(i) - LOG_STEP / 2.0));
+            mean = keep.mul_add(mean, (1.0 - keep) * middle);
+            if let Some(&count) = self.counts.get(i) {
+                degree = count.mul_add(mean, degree);
+                slope = count.mul_add(mean - link(beta * ln_x(i)), slope);
+            }
+        }
+        (degree / self.n_nodes, slope / self.n_nodes)
+    }
+}
+
 /// Calibrate `ln(mu)` so the finite-`N` expected mean degree is `avg_degree`.
 ///
-/// The expected mean degree `S` is summed over [`calibration_pivots`]. The root
-/// is bracketed by doubling steps, then refined by Newton steps on `ln S`
+/// The expected mean degree `S` is summed over [`calibration_pivots`] given the drawn
+/// angles, or, above 4096 nodes, over every pair of [`LogProducts`] for uniform angles.
+/// The root is bracketed by doubling steps, then refined by Newton steps on `ln S`
 /// (nearly linear in `ln mu`), with bisection when a step leaves the bracket.
 ///
 /// # Errors
@@ -375,18 +399,14 @@ fn calibrate_log_mu(
 ) -> Result<f64, SynthGraphError> {
     let n = angles.len();
     let beta = 1.0 / temperature;
-    let pivots = calibration_pivots(kappas);
-    let targets = calibration_targets(n, &pivots);
-    let degree_and_slope = |log_mu: f64| -> (f64, f64) {
-        eval_degree_and_slope(
-            angles,
-            kappas,
-            &pivots,
-            targets.as_deref(),
-            radius_s1,
-            beta,
-            log_mu,
-        )
+    let degree_and_slope: Box<dyn Fn(f64) -> (f64, f64)> = if n > 4096 {
+        let products = LogProducts::new(kappas);
+        Box::new(move |log_mu| products.degree_and_slope(beta, log_mu))
+    } else {
+        let pivots = calibration_pivots(kappas);
+        Box::new(move |log_mu| {
+            eval_degree_and_slope(angles, kappas, &pivots, radius_s1, beta, log_mu)
+        })
     };
 
     // Largest ln(mu) keeping mu * kappa_u * kappa_v finite for every pair.
@@ -963,5 +983,24 @@ mod tests {
             "expected mean degree near 6.0 for N=5000 heavy-tail, got {mean_deg}"
         );
         assert!(res.radii.iter().all(|&r| r.is_finite()));
+    }
+
+    #[test]
+    fn hyperbolic_large_graphs_reach_their_mean_degree() {
+        let mean_degree = |gamma: f64, temperature: f64, seed: u64| {
+            let graph = generate_hyperbolic_core(20_000, 10.0, gamma, temperature, Some(seed));
+            2.0 * count_to_f64(graph.unwrap().edges.len()) / 20_000.0
+        };
+        // The second has a link narrower than the calibration grid; in the third the degrees
+        // are so even that the grid ends before the link flattens.
+        for (gamma, temperature, seeds) in [(2.5, 0.3, 0..8), (2.5, 1e-4, 0..2), (6.0, 0.3, 0..2)] {
+            for seed in seeds {
+                let mean = mean_degree(gamma, temperature, seed);
+                assert!(
+                    (mean - 10.0).abs() < 0.15,
+                    "gamma = {gamma}, T = {temperature}, seed {seed}: mean degree {mean}"
+                );
+            }
+        }
     }
 }

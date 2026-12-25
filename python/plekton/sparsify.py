@@ -71,7 +71,9 @@ def _warn_unconverged(
     msg = (
         f"{caller}: Jacobi-preconditioned CG did not converge on "
         f"{unconverged_cols}/{projection_dim} projected columns within "
-        f"max_cg_iters={max_cg_iters}; raise max_cg_iters or pass return_diagnostics=True"
+        f"max_cg_iters={max_cg_iters}; raise max_cg_iters, raise cg_tol if it is below 1e-12, or "
+        "narrow the range of the weights (double precision cannot resolve weight ratios beyond "
+        "about 1e10, or 1e8 on large graphs)"
     )
     warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
@@ -171,13 +173,16 @@ def approx_effective_resistance(  # noqa: PLR0913 - graph, optional weights, JL 
     used automatically.
 
     ``epsilon`` controls the Johnson-Lindenstrauss approximation error;
-    ``max_dim`` optionally caps the projection dimension ``k``. When
-    ``return_diagnostics=True``, returns ``(scores, diagnostics)`` where
+    ``max_dim`` optionally caps the projection dimension ``k``. The solver goes below
+    ``cg_tol`` when weights are unequal, or the graph very large, so as not to miss a
+    weak link. When ``return_diagnostics=True``, returns ``(scores, diagnostics)`` where
     ``diagnostics`` reports ``converged``, ``unconverged_cols``,
     ``max_iters_reached``, ``projection_dim``, and
     ``total_effective_resistance`` (``None`` when disconnected or ``n < 2``).
     When ``return_diagnostics=False``, emits a ``RuntimeWarning`` if any PCG
-    column did not converge within ``max_cg_iters``.
+    column missed its accuracy target: too few ``max_cg_iters``, or weights whose
+    ratio exceeds about ``1e10`` (``1e8`` on large graphs). A resistance spoiled by
+    such weights is usually reported this way, not always.
     """
     iters = check_int("max_cg_iters", max_cg_iters, minimum=1)
     dim = None if max_dim is None else check_int("max_dim", max_dim, minimum=1)
@@ -493,6 +498,11 @@ def metric_backbone_mask(
     similarity scores (inverted via ``similarity_transform="linear"`` for
     ``1 - s / s_max`` or ``"inverse"`` for Simas & Rocha's ``s_max / s - 1``,
     where zero similarity maps to ``+inf`` and is excluded from the backbone).
+    ``epsilon`` is a relative tolerance: an edge of distance ``w`` is kept when
+    ``w <= d + epsilon * w``, with ``d`` the shortest-path distance between its
+    endpoints. With similarity scores it is ``w <= d + epsilon * max(w, 1)``: the
+    rounding of ``s / s_max`` does not shrink with ``w``. The default only absorbs
+    rounding.
     The retained fraction is determined by graph structure, not a ratio.
     """
     g = as_graph(graph, n_nodes, caller="sparsify.metric_backbone_mask")

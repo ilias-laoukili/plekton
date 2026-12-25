@@ -492,8 +492,34 @@ def generate_temporal_snapshots(
     when a node switches community, the pairs whose block type changed are
     re-coupled to their new density (an edge survives with ``p_new / p_old`` when
     the density drops; a pair gains an edge with ``(p_new - p_old) / (1 - p_old)``
-    when it rises). Deterministic per ``seed``.
+    when it rises). Communities have equal sizes (to one node). Deterministic per
+    ``seed``.
     """
+    return _generate_snapshots(
+        n_nodes,
+        n_communities,
+        n_steps,
+        p_in=p_in,
+        p_out=p_out,
+        p_stay=p_stay,
+        label_switch_prob=label_switch_prob,
+        seed=seed,
+    )
+
+
+def _generate_snapshots(  # noqa: PLR0913 - generate_temporal_snapshots plus the group sizes
+    n_nodes: int,
+    n_communities: int,
+    n_steps: int,
+    *,
+    p_in: float,
+    p_out: float,
+    p_stay: float,
+    label_switch_prob: float,
+    seed: int | None,
+    block_sizes: list[int] | None = None,
+) -> SnapshotGraph:
+    """Generate snapshots on groups of ``block_sizes``, or on equal groups when ``None``."""
     n = check_int("n_nodes", n_nodes, minimum=1)
     k = check_int("n_communities", n_communities, minimum=1)
     steps = check_int("n_steps", n_steps, minimum=1)
@@ -511,7 +537,19 @@ def generate_temporal_snapshots(
         pstay,
         pswitch,
         resolved,
+        block_sizes,
     )
+    metadata: dict[str, Any] = {
+        "model": "temporal_snapshots",
+        "n_communities": k,
+        "p_in": pin,
+        "p_out": pout,
+        "p_stay": pstay,
+        "label_switch_prob": pswitch,
+        "seed": resolved,
+    }
+    if block_sizes is not None:
+        metadata["block_sizes"] = block_sizes
     return _trusted_snapshot_graph(
         n_nodes=n,
         edges=edges,
@@ -521,13 +559,5 @@ def generate_temporal_snapshots(
         node_x=None,
         node_labels=labels_per_step,
         directed=False,
-        metadata={
-            "model": "temporal_snapshots",
-            "n_communities": k,
-            "p_in": pin,
-            "p_out": pout,
-            "p_stay": pstay,
-            "label_switch_prob": pswitch,
-            "seed": resolved,
-        },
+        metadata=metadata,
     )

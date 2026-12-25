@@ -37,8 +37,9 @@ pub struct Overlapping {
 /// Detects overlapping communities with SLPA.
 ///
 /// `threshold` is the share of a node's memory a label needs for the node to
-/// belong to that community, in `(0, 1]`: `0.5` allows at most one community
-/// per node, `0.1` up to ten. It is clamped into that range.
+/// belong to that community, in `(0, 1]`: above `0.5` a node has at most one
+/// community, at `0.5` two (each with exactly half of the memory), at `0.1` up
+/// to ten. It is clamped into that range.
 #[must_use]
 pub fn detect_overlapping(
     edges: &[(usize, usize)],
@@ -64,7 +65,7 @@ pub fn detect_overlapping(
     let mut tied: Vec<usize> = Vec::new();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
-    for _ in 0..rounds {
+    for _ in (0..rounds).take_while(|_| !crate::stop::raised()) {
         order.shuffle(&mut rng);
         for &listener in &order {
             if adjacency[listener].is_empty() {

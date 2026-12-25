@@ -81,8 +81,5 @@ def test_every_preset_generates_a_valid_graph() -> None:
     for name in list_presets():
         cfg = get_preset(name)
         cfg["seed"] = 0
-        # Cap large presets so the test stays sub-second while exercising every model path.
-        if cfg["parameters"]["n_nodes"] > 200:
-            cfg["parameters"]["n_nodes"] = 100
         doc = json.loads(plekton.generate_from_config(json.dumps(cfg)))
         assert doc["metadata"]["n_nodes"] == cfg["parameters"]["n_nodes"]

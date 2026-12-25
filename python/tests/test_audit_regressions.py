@@ -312,7 +312,7 @@ def test_temporal_regressions() -> None:
 
     eg = temporal.EventGraph([[0, 1], [1, 2]], [0.0, 0.9], n_nodes=3)
     sg = eg.to_snapshot_graph(window_size=0.3)
-    assert sg.n_steps == 3
+    assert sg.n_steps == 4  # the event at 0.9 starts its own window
     assert sg.total_edges == 2
 
     base_g = plekton.generate_sbm(30, 2, 0.3, 0.05, seed=3)

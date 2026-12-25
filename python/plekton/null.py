@@ -121,7 +121,8 @@ def configuration_model_simple(
 
     Validates graphicability via :func:`is_graphical` before allocating edges,
     builds a simple realisation via Havel-Hakimi, and mixes uniformly via
-    Maslov-Sneppen double-edge swaps (defaulting to ``10 * E`` swap attempts).
+    Maslov-Sneppen double-edge swaps (``10 * E`` swap attempts by default, at
+    most ``max(10**8, 1000 * E)``).
     """
     degs, exceeded = _check_degrees(degrees)
     swaps = _check_nonneg_int("n_swaps", n_swaps, minimum=0)
@@ -150,6 +151,8 @@ def rewire_degree_preserving(
     296(5569), 910-913, 2002, https://doi.org/10.1126/science.1065103), keeping
     the graph simple (no self-loops or parallel edges). Node labels and features
     are preserved; edge weights and per-edge attributes are dropped.
+    ``n_swaps`` counts swap attempts: ``10 * E`` by default, at most
+    ``max(10**8, 1000 * E)``.
     """
     g = as_graph(graph, n_nodes, caller="null.rewire_degree_preserving")
     swaps = _check_nonneg_int("n_swaps", n_swaps, minimum=0)
@@ -197,6 +200,8 @@ def null_distribution(
 
     Replica ``r`` draws from stream ``r`` of ``ChaCha8Rng::seed_from_u64(seed)``,
     so results are bit-identical regardless of ``RAYON_NUM_THREADS``.
+    ``n_swaps`` applies to each replica, with the default and the ceiling of
+    :func:`rewire_degree_preserving`.
 
     Returns a dictionary containing:
     ``observed``, ``samples`` (``float64[n_samples]``, ``NaN`` where undefined),
@@ -204,8 +209,7 @@ def null_distribution(
     ``std == 0``), ``p_two_sided``, ``p_greater``, ``p_less``, and ``seed``.
     """
     g = as_graph(graph, n_nodes, caller="null.null_distribution")
-    checked_samples = _check_nonneg_int("n_samples", n_samples, minimum=1)
-    assert checked_samples is not None  # noqa: S101 - guaranteed by non-None n_samples
+    checked_samples = check_int("n_samples", n_samples, minimum=1)
     swaps = _check_nonneg_int("n_swaps", n_swaps, minimum=0)
     resolved = resolve_seed(seed)
 

@@ -84,7 +84,8 @@ pub use approx_er::{
     ApproxErOutput, MAX_PROJECTION_COLS, MAX_PROJECTION_ENTRIES,
 };
 pub use backbone::{
-    metric_backbone, proximity_to_distance, proximity_to_distance_with, ProximityTransform,
+    metric_backbone, proximity_backbone, proximity_to_distance, proximity_to_distance_with,
+    ProximityTransform,
 };
 pub use disparity::{disparity_filter, DisparityResult, MultipleTestingCorrection};
 pub use spectral::{sparsify_spectral, SpectralMode, SpectralSparsifyResult, MAX_SPECTRAL_SAMPLES};
@@ -158,8 +159,9 @@ pub enum SparsifyError {
         /// Expected length `n_nodes * feat_dim`.
         expected: usize,
     },
-    /// An edge weight was non-finite or `<= 0`.
-    #[error("edge weight must be finite and > 0, got {0}")]
+    /// An edge weight was non-finite or `<= 0`, or too large to be divided by its
+    /// keep probability in [`sparsify_spectral`].
+    #[error("edge weight must be > 0, finite, and small enough to be reweighted, got {0:?}")]
     InvalidWeight(f64),
     /// The `weights` slice length did not match the number of edges.
     #[error("weights length ({weights}) does not match edge count ({edges})")]
@@ -218,7 +220,8 @@ pub(crate) fn check_edge_bounds(
     reason = "ratio ∈ (0,1] so the floored product is ≤ n_edges and non-negative"
 )]
 fn num_to_keep(n_edges: usize, retention_ratio: f64) -> usize {
-    (count_to_f64(n_edges) * retention_ratio).floor() as usize
+    // `100 * 0.29` is `28.999999999999996` in `f64`: undo that rounding before the floor.
+    (count_to_f64(n_edges) * retention_ratio * (1.0 + f64::EPSILON)).floor() as usize
 }
 
 /// Compute per-edge scores with a [`plekton_metrics::similarity`] metric.
@@ -397,7 +400,7 @@ pub fn sparsify_resistance_sampled(
 /// only shortest-path-preserving edges.
 ///
 /// The retained fraction is determined by graph structure, not a ratio (see
-/// [`backbone::metric_backbone`]). All [`Metric`] variants are similarities, so
+/// [`backbone::proximity_backbone`]). All [`Metric`] variants are similarities, so
 /// the [`proximity_to_distance`] inversion uses the similarity form.
 ///
 /// # Errors
@@ -415,7 +418,7 @@ pub fn sparsify_metric_backbone(
     }
     let scores = score_edges(metric, n_nodes, edges, features, ignore_self_loops)?;
     let distances = proximity_to_distance(&scores, false);
-    metric_backbone(n_nodes, edges, &distances, epsilon)
+    backbone::backbone_above(1.0, n_nodes, edges, &distances, epsilon)
 }
 
 /// [`Guard::Isolates`]: restore one incident edge for every node that the
@@ -652,6 +655,37 @@ mod tests {
         };
         let result = sparsify(4, &EDGES, &scores, &strategy, Guard::Off).unwrap();
         assert_eq!(result.kept_edges, EDGES.to_vec());
+    }
+
+    #[test]
+    fn the_kept_count_is_not_short_by_one() {
+        // The floating-point products are just below 29 and 57.
+        assert_eq!(num_to_keep(100, 0.29), 29);
+        assert_eq!(num_to_keep(100, 0.57), 57);
+        assert_eq!(num_to_keep(39, 0.5), 19);
+        assert_eq!(num_to_keep(7, 1.0), 7);
+    }
+
+    #[test]
+    fn a_raised_stop_flag_ends_the_long_selections() {
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let triangle = [(0, 1), (0, 2), (1, 2)];
+        let config = ApproxErConfig::default();
+        let draws = SpectralMode::WithReplacement {
+            n_samples: Some(10),
+        };
+        plekton_metrics::stop::set(Arc::new(AtomicBool::new(true)));
+        let resistance = approx_er_scores_weighted(3, &triangle, None, &config);
+        let backbone = metric_backbone(3, &triangle, &[1.0; 3], 1e-9);
+        let spectral = sparsify_spectral(3, &triangle, None, 0.5, draws, &config);
+        plekton_metrics::stop::set(Arc::default());
+
+        let diagnostics = resistance.unwrap().diagnostics;
+        assert!(!diagnostics.converged);
+        assert_eq!(diagnostics.unconverged_cols, diagnostics.projection_dim);
+        assert_eq!(backbone.unwrap().kept_mask, [false; 3]);
+        assert_eq!(spectral.unwrap().kept_mask, [false; 3]);
     }
 
     #[test]

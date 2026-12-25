@@ -19,6 +19,7 @@ use pyo3::{prelude::*, types::PyModule};
 use crate::{
     edges_py::{to_i64, usize_edges_to_array2_synth as usize_edges_to_array2},
     err as map_err,
+    interrupt::interruptible,
 };
 
 #[pyfunction]
@@ -29,13 +30,12 @@ fn generate_bter(
     clustering_by_degree: Vec<(usize, f64)>,
     seed: u64,
 ) -> PyResult<(Bound<'_, PyArray2<i64>>, usize)> {
-    let (edges, n_nodes) = py
-        .allow_threads(|| {
-            let res = generate_bter_core(&degree_counts, &clustering_by_degree, Some(seed))?;
-            let arr = usize_edges_to_array2(res.edges)?;
-            Ok::<_, SynthGraphError>((arr, res.n_nodes))
-        })
-        .map_err(map_err)?;
+    let (edges, n_nodes) = interruptible(py, || {
+        let res = generate_bter_core(&degree_counts, &clustering_by_degree, Some(seed))?;
+        let arr = usize_edges_to_array2(res.edges)?;
+        Ok::<_, SynthGraphError>((arr, res.n_nodes))
+    })?
+    .map_err(map_err)?;
     Ok((edges.into_pyarray(py), n_nodes))
 }
 

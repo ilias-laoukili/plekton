@@ -10,14 +10,13 @@
 use ndarray::Array1;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use plekton_sparsify::{
-    approx_er_scores_weighted, disparity_filter as disparity_select,
-    metric_backbone as backbone_select, proximity_to_distance_with, score_edges, sparsify,
-    sparsify_spectral, ApproxErConfig, Guard, Metric, MultipleTestingCorrection,
-    ProximityTransform, SparsifyError, SpectralMode, Strategy,
+    approx_er_scores_weighted, disparity_filter as disparity_select, metric_backbone,
+    proximity_backbone, score_edges, sparsify, sparsify_spectral, ApproxErConfig, Guard, Metric,
+    MultipleTestingCorrection, ProximityTransform, SparsifyError, SpectralMode, Strategy,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, Bound};
 
-use crate::edges_py::read_edges;
+use crate::{edges_py::read_edges, interrupt::interruptible};
 
 fn map_err(error: &SparsifyError) -> PyErr {
     PyValueError::new_err(error.to_string())
@@ -131,11 +130,10 @@ fn approx_effective_resistance_weighted<'py>(
         cg_tol,
         max_dim,
     };
-    let out = py
-        .allow_threads(|| {
-            approx_er_scores_weighted(n_nodes, &edge_pairs, weight_vec.as_deref(), &config)
-        })
-        .map_err(|e| map_err(&e))?;
+    let out = interruptible(py, || {
+        approx_er_scores_weighted(n_nodes, &edge_pairs, weight_vec.as_deref(), &config)
+    })?
+    .map_err(|e| map_err(&e))?;
     let diag = out.diagnostics;
     Ok((
         Array1::from(out.scores).into_pyarray(py),
@@ -211,18 +209,17 @@ fn spectral_sparsify<'py>(
         cg_tol,
         max_dim,
     };
-    let res = py
-        .allow_threads(|| {
-            sparsify_spectral(
-                n_nodes,
-                &edge_pairs,
-                weight_vec.as_deref(),
-                retention_ratio,
-                spectral_mode,
-                &config,
-            )
-        })
-        .map_err(|e| map_err(&e))?;
+    let res = interruptible(py, || {
+        sparsify_spectral(
+            n_nodes,
+            &edge_pairs,
+            weight_vec.as_deref(),
+            retention_ratio,
+            spectral_mode,
+            &config,
+        )
+    })?
+    .map_err(|e| map_err(&e))?;
     let diag = res.diagnostics;
     Ok((
         Array1::from(res.kept_mask).into_pyarray(py),
@@ -365,18 +362,14 @@ fn metric_backbone_mask<'py>(
         }
     };
 
-    let result = py
-        .allow_threads(|| {
-            let owned;
-            let weights: &[f64] = if distances_are_similarity {
-                owned = proximity_to_distance_with(&raw, transform)?;
-                &owned
-            } else {
-                &raw
-            };
-            backbone_select(n_nodes, &edge_pairs, weights, epsilon)
-        })
-        .map_err(|e| map_err(&e))?;
+    let result = interruptible(py, || {
+        if distances_are_similarity {
+            proximity_backbone(n_nodes, &edge_pairs, &raw, transform, epsilon)
+        } else {
+            metric_backbone(n_nodes, &edge_pairs, &raw, epsilon)
+        }
+    })?
+    .map_err(|e| map_err(&e))?;
 
     Ok(Array1::from(result.kept_mask).into_pyarray(py))
 }

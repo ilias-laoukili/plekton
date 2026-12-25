@@ -254,7 +254,7 @@ class metrics:  # noqa: N801 - mirrors PyO3 submodule name
 
     @staticmethod
     def transitivity(n_nodes: int, edges: NDArray[np.int64]) -> float | None:
-        """Global transitivity (3 * triangles / open_triplets), or ``None`` if undefined."""
+        """Global transitivity, or ``None`` if undefined or above 20,000 nodes."""
 
     @staticmethod
     def assortativity(n_nodes: int, edges: NDArray[np.int64]) -> float | None:
@@ -449,8 +449,12 @@ class temporal:  # noqa: N801 - mirrors PyO3 submodule name
         hawkes_decay: float | None,
         directed: bool,
         seed: int,
+        block_sizes: Sequence[int] | None = None,
     ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float64], NDArray[np.int64]]:
-        """Generate continuous-time ADN + Hawkes events ``(event_ids, edges, timestamps, node_labels)``."""
+        """Generate continuous-time ADN + Hawkes events ``(event_ids, edges, timestamps, node_labels)``.
+
+        ``block_sizes``, when given, replaces ``n_nodes`` and ``n_communities``.
+        """
 
     @staticmethod
     def generate_temporal_snapshots(
@@ -462,8 +466,12 @@ class temporal:  # noqa: N801 - mirrors PyO3 submodule name
         p_stay: float,
         label_switch_prob: float,
         seed: int,
+        block_sizes: Sequence[int] | None = None,
     ) -> tuple[NDArray[np.float64], NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
-        """Generate dynamic SBM snapshots ``(times, edges, offsets, labels_per_step)``."""
+        """Generate dynamic SBM snapshots ``(times, edges, offsets, labels_per_step)``.
+
+        ``block_sizes``, when given, replaces ``n_nodes`` and ``n_communities``.
+        """
 
     @staticmethod
     def fit_hawkes_params(
@@ -472,7 +480,7 @@ class temporal:  # noqa: N801 - mirrors PyO3 submodule name
         timestamps: NDArray[np.float64],
         duration: float,
     ) -> tuple[float, float | None]:
-        """Estimate exponential Hawkes ``(burstiness, hawkes_decay)`` via exact Ogata MLE."""
+        """Estimate exponential Hawkes ``(burstiness, hawkes_decay)`` via adjusted Ogata likelihood."""
 
     @staticmethod
     def fit_hawkes_params_undirected(

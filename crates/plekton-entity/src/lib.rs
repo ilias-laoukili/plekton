@@ -20,8 +20,9 @@
 //!
 //! # Honesty travels with the data
 //!
-//! [`build`] returns [`Diagnostics`] alongside the graph: records skipped and why, exact
-//! counts per kind, duplicate ids, and relations naming entities that were never declared.
+//! [`build`] returns [`Diagnostics`] alongside the graph: records skipped and why, mapped parts
+//! that were not found or not used, exact counts per kind, duplicate ids, and relations naming
+//! entities that were never declared.
 //! Those last are **dropped**, because inventing the missing endpoint would fabricate
 //! structure no record supports — and dropping them silently would leave a graph that looks
 //! complete and is not. A metric without its coverage is not evidence.

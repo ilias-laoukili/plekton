@@ -61,6 +61,9 @@ pub fn usize_edges_to_array2_synth(
 
 /// Read an `[E, 2]` int64 edge array into `(usize, usize)` pairs, validating
 /// that every endpoint lies in `[0, n_nodes)`.
+///
+/// Every binding that takes a graph comes through here, so a node count above
+/// [`plekton::MAX_NODES`] is refused before anything is allocated per node.
 #[allow(
     clippy::cast_sign_loss,
     clippy::cast_possible_truncation,
@@ -70,6 +73,12 @@ pub fn read_edges(
     edges: &PyReadonlyArray2<'_, i64>,
     n_nodes: usize,
 ) -> PyResult<Vec<(usize, usize)>> {
+    if n_nodes > plekton::MAX_NODES {
+        return Err(PyValueError::new_err(format!(
+            "n_nodes ({n_nodes}) exceeds MAX_NODES ({})",
+            plekton::MAX_NODES
+        )));
+    }
     let view = edges.as_array();
     if view.ncols() != 2 {
         return Err(PyValueError::new_err(format!(

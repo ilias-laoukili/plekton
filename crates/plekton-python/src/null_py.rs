@@ -25,6 +25,7 @@ use pyo3::{
 use crate::{
     edges_py::{read_edges, read_labels, usize_edges_to_array2_synth as edges_to_array2},
     err as map_err,
+    interrupt::interruptible,
 };
 
 fn read_degrees(degrees: &PyReadonlyArray1<'_, i64>) -> PyResult<Vec<usize>> {
@@ -82,12 +83,11 @@ fn configuration_model_simple<'py>(
     seed: u64,
 ) -> PyResult<Bound<'py, PyArray2<i64>>> {
     let degs = read_degrees(&degrees)?;
-    let arr = py
-        .allow_threads(|| {
-            let edges = cm_simple(&degs, n_swaps, Some(seed))?;
-            edges_to_array2(edges)
-        })
-        .map_err(map_err)?;
+    let arr = interruptible(py, || {
+        let edges = cm_simple(&degs, n_swaps, Some(seed))?;
+        edges_to_array2(edges)
+    })?
+    .map_err(map_err)?;
     Ok(arr.into_pyarray(py))
 }
 
@@ -101,12 +101,11 @@ fn rewire_degree_preserving<'py>(
     seed: u64,
 ) -> PyResult<Bound<'py, PyArray2<i64>>> {
     let edge_pairs = read_edges(&edges, n_nodes)?;
-    let arr = py
-        .allow_threads(|| {
-            let rewired = rewire_core(n_nodes, &edge_pairs, n_swaps, Some(seed))?;
-            edges_to_array2(rewired)
-        })
-        .map_err(map_err)?;
+    let arr = interruptible(py, || {
+        let rewired = rewire_core(n_nodes, &edge_pairs, n_swaps, Some(seed))?;
+        edges_to_array2(rewired)
+    })?
+    .map_err(map_err)?;
     Ok(arr.into_pyarray(py))
 }
 
@@ -122,22 +121,21 @@ fn rewire_degree_preserving_batch<'py>(
     stream_offset: u64,
 ) -> PyResult<Bound<'py, PyList>> {
     let edge_pairs = read_edges(&edges, n_nodes)?;
-    let arrays = py
-        .allow_threads(|| {
-            let batch = rewire_batch_offset_core(
-                n_nodes,
-                &edge_pairs,
-                n_samples,
-                n_swaps,
-                seed,
-                stream_offset,
-            )?;
-            batch
-                .into_iter()
-                .map(edges_to_array2)
-                .collect::<Result<Vec<Array2<i64>>, SynthGraphError>>()
-        })
-        .map_err(map_err)?;
+    let arrays = interruptible(py, || {
+        let batch = rewire_batch_offset_core(
+            n_nodes,
+            &edge_pairs,
+            n_samples,
+            n_swaps,
+            seed,
+            stream_offset,
+        )?;
+        batch
+            .into_iter()
+            .map(edges_to_array2)
+            .collect::<Result<Vec<Array2<i64>>, SynthGraphError>>()
+    })?
+    .map_err(map_err)?;
     let list = PyList::empty(py);
     for arr in arrays {
         list.append(arr.into_pyarray(py))?;
@@ -178,19 +176,18 @@ fn null_distribution<'py>(
     };
     let edge_pairs = read_edges(&edges, n_nodes)?;
     let lbls = labels.as_ref().map(read_labels).transpose()?;
-    let res = py
-        .allow_threads(|| {
-            null_dist_core(
-                n_nodes,
-                &edge_pairs,
-                lbls.as_deref(),
-                parsed_metric,
-                n_samples,
-                n_swaps,
-                seed,
-            )
-        })
-        .map_err(map_err)?;
+    let res = interruptible(py, || {
+        null_dist_core(
+            n_nodes,
+            &edge_pairs,
+            lbls.as_deref(),
+            parsed_metric,
+            n_samples,
+            n_swaps,
+            seed,
+        )
+    })?
+    .map_err(map_err)?;
     null_result_to_dict(py, res, seed)
 }
 

@@ -266,3 +266,26 @@ fn a_detected_partition_also_completes_the_loop() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_star_regenerates_its_edges_on_average() -> TestResult {
+    // A fit that forgot the pairs it cannot use gave 75 edges back out of 99.
+    let star: Vec<(usize, usize)> = (1..100).map(|leaf| (0, leaf)).collect();
+    let fitted = fit(&star, 100, declared(&[100]))?;
+    let mut edges = 0u32;
+    for seed in 0..200 {
+        let generated = generate_sbm_from_fit(
+            100,
+            &SbmFit {
+                assignment: BlockAssignment::Sizes(&fitted.block_sizes),
+                connection: BlockConnection::Matrix(&fitted.b_matrix),
+                degree_correction: DegreeCorrection::Supplied(&fitted.theta),
+            },
+            Some(seed),
+        )?;
+        edges += u32::try_from(generated.canonical_edges.len())?;
+    }
+    let mean = f64::from(edges) / 200.0;
+    assert!((mean - 99.0).abs() < 3.0, "{mean}");
+    Ok(())
+}
